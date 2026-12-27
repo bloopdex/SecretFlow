@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Operator walkthrough (docs/project/operator-walkthrough.md), using only documented commands. Disposable values only;
 # tokens and values are captured into variables and never printed. Needs node >= 22 (node:sqlite) for the tamper step.
-# Usage: scripts/operator-walkthrough.sh NEW_BINARY GUARDCHANGE_1_0_0_BINARY EMPTY_WORK_DIR
+# Usage: scripts/operator-walkthrough.sh NEW_BINARY SECRETFLOW_1_0_0_BINARY EMPTY_WORK_DIR
 set -u
 NEW="$1"      # release build of the current tree
 OLD="$2"      # published 1.0.0 binary
 W="$3"        # empty work dir
 BASH_EXE="$(command -v bash)"; command -v cygpath >/dev/null && BASH_EXE="$(cygpath -w "$BASH_EXE")"
 perms() { if command -v icacls >/dev/null; then icacls "$1" | head -2; else ls -ld "$1"; fi; }   # owner-only check, by eye
-cd "$W" || exit 1
+mkdir -p "$W" && cd "$W" || exit 1
 mkdir -p bin keys
 cp "$NEW" bin/guardchange.exe
 SF="$W/bin/guardchange.exe"
@@ -185,4 +185,5 @@ mkdir -p "$W/bad"; printf 'not a database at all, just bytes' > "$W/bad/guardcha
 expect 1 "a corrupted file is refused without a panic" -- "$SF" server check --data-dir "$W/bad" --master-key-file "$UK"
 
 echo; echo "RESULT: $PASS passed, $FAIL failed"
-grep -c . "$W/server.log" >/dev/null && { for t in "$ROOT" "$ALICE" "$APP" "$CI" walkthrough-pg-pass-1 upgrade-value-1; do grep -qF "$t" "$W/server.log" && echo "LEAK in server log"; done; echo "server log checked for tokens and values"; }
+grep -c . "$W/server.log" >/dev/null && { for t in "$ROOT" "$ALICE" "$APP" "$CI" walkthrough-pg-pass-1 upgrade-value-1; do grep -qF "$t" "$W/server.log" && { echo "LEAK in server log"; FAIL=$((FAIL + 1)); }; done; echo "server log checked for tokens and values"; }
+[ "$FAIL" -eq 0 ]   # a failed check fails the run
