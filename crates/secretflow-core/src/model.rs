@@ -144,6 +144,24 @@ pub struct Secret {
     pub current_version: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Revocation and forced completion need a second identity's approval (ADR-011).
+    pub approval_required: bool,
+}
+
+/// A request for a second identity to approve a protected operation. `state`: pending, executed, rejected, expired.
+#[derive(Debug, Clone, Serialize)]
+pub struct Approval {
+    pub id: i64,
+    pub path: SecretPath,
+    pub operation: String,
+    pub version: Option<i64>,
+    pub reason: String,
+    pub requested_by: String,
+    pub state: String,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -3,7 +3,7 @@
 
 use secretflow_core::crypto::{Keyring, MasterKey};
 use secretflow_core::model::{Action, IdentityKind, RotationState, VersionState};
-use secretflow_core::service::{CreateSecret, NewGrant, NewValue, Principal, RotateRequest, Service};
+use secretflow_core::service::{CreateSecret, NewApproval, NewGrant, NewValue, Principal, RotateRequest, Service};
 use std::path::PathBuf;
 
 const VALUE: &str = "pg-password-c4f1d9e2b7a8";
@@ -621,6 +621,119 @@ fn reading_a_staged_version_is_not_adoption() {
     assert!(e.svc.describe(&e.admin, "db/main").unwrap().consumers.is_empty());
     e.svc.fetch_value(&bot, "db/main", None).unwrap(); // a current read does register it
     assert_eq!(e.svc.describe(&e.admin, "db/main").unwrap().consumers.len(), 1);
+}
+
+#[test]
+fn protected_secrets_need_a_second_identity_or_audited_break_glass() {
+    let mut e = Env::new();
+    for p in ["db/main", "db/other", "db/third"] {
+        e.create(p, VALUE);
+    }
+    let alice = e.identity(
+        "alice",
+        IdentityKind::User,
+        &[(&[Action::Revoke, Action::List], "db/**", None)],
+    );
+    let bob = e.identity(
+        "bob",
+        IdentityKind::User,
+        &[(&[Action::Revoke, Action::List, Action::Admin], "db/**", None)],
+    );
+    let carol = e.identity(
+        "carol",
+        IdentityKind::User,
+        &[(&[Action::Revoke, Action::List], "web/**", None)],
+    );
+    assert_eq!(e.svc.protect(&alice, "db/main").unwrap_err().code, "forbidden");
+    for p in ["db/main", "db/other", "db/third"] {
+        e.svc.protect(&e.admin, p).unwrap();
+    }
+    assert_eq!(
+        e.svc.revoke_secret(&alice, "db/main", "leak").unwrap_err().code,
+        "approval_required"
+    );
+    assert_eq!(
+        e.svc
+            .complete_rotation(&alice, "db/main", true, "stuck")
+            .unwrap_err()
+            .code,
+        "approval_required"
+    );
+
+    let req = |path: &str, operation: &str| NewApproval {
+        path: path.into(),
+        operation: operation.into(),
+        version: None,
+        reason: "leaked in CI logs".into(),
+    };
+    let a = e.svc.request_approval(&alice, req("db/main", "secret.revoke")).unwrap();
+    assert_eq!(a.state, "pending");
+    assert_eq!(e.svc.approve(&alice, a.id).unwrap_err().code, "self_approval");
+    assert_eq!(e.svc.approve(&carol, a.id).unwrap_err().code, "not_found", "no oracle");
+    assert!(e.svc.list_approvals(&carol).unwrap().is_empty());
+    let done = e.svc.approve(&bob, a.id).unwrap();
+    assert_eq!(
+        (done.state.as_str(), done.decided_by.as_deref()),
+        ("executed", Some("bob"))
+    );
+    assert_eq!(
+        e.svc.fetch_value(&e.admin, "db/main", None).unwrap_err().code,
+        "secret_revoked"
+    );
+    assert_eq!(e.svc.approve(&bob, a.id).unwrap_err().code, "approval_decided");
+
+    // Unprotecting is itself protected; it needs admin on both sides.
+    assert_eq!(
+        e.svc
+            .request_approval(&alice, req("db/third", "secret.unprotect"))
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    let u = e
+        .svc
+        .request_approval(&e.admin, req("db/third", "secret.unprotect"))
+        .unwrap();
+    e.svc.approve(&bob, u.id).unwrap();
+    assert!(!e.svc.describe(&e.admin, "db/third").unwrap().secret.approval_required);
+
+    // Requests expire.
+    let b = e
+        .svc
+        .request_approval(&alice, req("db/other", "secret.revoke"))
+        .unwrap();
+    e.svc.fixed_now = Some(model_now() + 2 * 86_400);
+    assert_eq!(e.svc.approve(&bob, b.id).unwrap_err().code, "approval_decided");
+    assert_eq!(e.svc.list_approvals(&bob).unwrap()[0].state, "expired");
+
+    // Break-glass: admin on the path and a reason; recorded before the operation.
+    let glass = |e: &mut Env, who: &Principal| {
+        let who2 = who.clone();
+        e.svc
+            .break_glass(who, "db/other", "secret.revoke", "incident 42", move |s| {
+                s.revoke_secret(&who2, "db/other", "incident 42")
+            })
+    };
+    assert_eq!(glass(&mut e, &alice).unwrap_err().code, "forbidden");
+    let admin = e.admin.clone();
+    glass(&mut e, &admin).unwrap();
+    let actions: Vec<_> = e
+        .svc
+        .audit_list(&e.admin, 0, 1000, None)
+        .unwrap()
+        .into_iter()
+        .map(|a| a.action)
+        .collect();
+    for want in [
+        "secret.protect",
+        "approval.request",
+        "approval.approve",
+        "secret.unprotect",
+        "approval.bypassed",
+    ] {
+        assert!(actions.iter().any(|a| a == want), "missing {want}");
+    }
+    assert!(e.svc.audit_verify(&e.admin, None).unwrap().ok);
 }
 
 #[test]

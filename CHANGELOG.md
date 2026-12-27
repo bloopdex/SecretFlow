@@ -32,6 +32,9 @@ there is no compatibility promise.
   `PROVIDER verify` with the value on stdin, then promotes. A failure leaves the version staged; rerunning resumes
   with the same value. Never cancels on its own.
 - Reading a staged version no longer registers the reader as a consumer (it is not adoption).
+- Protected secrets and two-person approval (ADR-011): `secret protect`, `approval request|list|approve|reject`;
+  revoke, forced completion and unprotect need another identity's approval. Admin break-glass (`--break-glass`) with
+  a mandatory reason, audited as `approval.bypassed`. Schema 3 (in-place upgrade).
 - `secretflow agent`: keeps files in sync with secrets, runs a reload command, and acknowledges a version only after
   the reload succeeds. `--once` for cron/timers.
 - Dependencies: RustCrypto chacha20poly1305 0.11, hkdf 0.13, hmac 0.13, sha2 0.11; getrandom 0.4; base64 0.23. The

@@ -54,6 +54,9 @@ enum Cmd {
     Secret(SecretCmd),
     #[command(subcommand)]
     Rotation(RotationCmd),
+    /// Two-person approval for protected secrets (ADR-011).
+    #[command(subcommand)]
+    Approval(ApprovalCmd),
     #[command(subcommand)]
     Consumer(ConsumerCmd),
     #[command(subcommand)]
@@ -265,6 +268,13 @@ enum SecretCmd {
         version: Option<i64>,
         #[arg(long)]
         reason: String,
+        /// Emergency access on a protected secret: needs admin on the path; audited as approval.bypassed.
+        #[arg(long)]
+        break_glass: bool,
+    },
+    /// Require a second identity's approval for revocation, forced completion and unprotecting.
+    Protect {
+        path: String,
     },
     /// Tell the server this identity has loaded a version (adoption evidence).
     Ack {
@@ -294,6 +304,9 @@ enum RotationCmd {
         force: bool,
         #[arg(long, default_value = "")]
         reason: String,
+        /// Emergency access on a protected secret: needs admin on the path; audited as approval.bypassed.
+        #[arg(long, requires = "force")]
+        break_glass: bool,
     },
     Cancel {
         path: String,
@@ -314,6 +327,29 @@ enum RotationCmd {
         /// The provider command (after `--`); `apply` or `verify` is appended as its last argument.
         #[arg(required = true, last = true)]
         provider: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalCmd {
+    /// Ask another identity to approve an operation on a protected secret.
+    Request {
+        path: String,
+        /// secret.revoke, version.revoke, rotation.force_complete or secret.unprotect
+        #[arg(long)]
+        operation: String,
+        #[arg(long)]
+        version: Option<i64>,
+        #[arg(long)]
+        reason: String,
+    },
+    List,
+    /// Approve and run the operation now (you cannot approve your own request).
+    Approve {
+        id: i64,
+    },
+    Reject {
+        id: i64,
     },
 }
 
@@ -544,6 +580,51 @@ fn run(cli: Cli) -> Result<(), CliError> {
         }
         Cmd::Secret(cmd) => secret_cmd(&c, cmd, &out)?,
         Cmd::Rotation(cmd) => rotation_cmd(&c, cmd, &out)?,
+        Cmd::Approval(cmd) => {
+            let v = match cmd {
+                ApprovalCmd::Request {
+                    path,
+                    operation,
+                    version,
+                    reason,
+                } => c.post(
+                    "/v1/approvals",
+                    &json!({"path": path, "operation": operation, "version": version, "reason": reason}),
+                )?,
+                ApprovalCmd::List => c.get("/v1/approvals")?,
+                ApprovalCmd::Approve { id } => c.post(&format!("/v1/approvals/{id}:approve"), &json!({}))?,
+                ApprovalCmd::Reject { id } => c.post(&format!("/v1/approvals/{id}:reject"), &json!({}))?,
+            };
+            let rows = if v.is_array() { v.clone() } else { json!([v]) };
+            out.show(&v, |_| {
+                table(
+                    &[
+                        "ID",
+                        "PATH",
+                        "OPERATION",
+                        "STATE",
+                        "REQUESTED BY",
+                        "DECIDED BY",
+                        "EXPIRES",
+                    ],
+                    &rows,
+                    |a| {
+                        vec![
+                            a["id"].to_string(),
+                            s(&a["path"]),
+                            match a["version"].as_i64() {
+                                Some(n) => format!("{} v{n}", s(&a["operation"])),
+                                None => s(&a["operation"]),
+                            },
+                            s(&a["state"]),
+                            s(&a["requested_by"]),
+                            a["decided_by"].as_str().unwrap_or("-").to_owned(),
+                            ts(&a["expires_at"]),
+                        ]
+                    },
+                )
+            });
+        }
         Cmd::Consumer(cmd) => match cmd {
             ConsumerCmd::List { path } => {
                 let v = c.get(&format!("/v1/secrets/{}", q(&path)))?;
@@ -883,10 +964,21 @@ fn secret_cmd(c: &Client, cmd: SecretCmd, out: &Out) -> Result<(), CliError> {
             let v = c.post(&format!("/v1/secrets/{}:rotate", q(&path)), &body)?;
             out.show(&v, rotation_text);
         }
-        SecretCmd::Revoke { path, version, reason } => {
+        SecretCmd::Protect { path } => {
+            c.post(&format!("/v1/secrets/{}:protect", q(&path)), &json!({}))?;
+            out.show(&json!({"protected": true}), |_| {
+                format!("{path} is protected: revocation and forced completion now need a second approver")
+            });
+        }
+        SecretCmd::Revoke {
+            path,
+            version,
+            reason,
+            break_glass,
+        } => {
             c.post(
                 &format!("/v1/secrets/{}:revoke", q(&path)),
-                &json!({"version": version, "reason": reason}),
+                &json!({"version": version, "reason": reason, "break_glass": break_glass}),
             )?;
             out.show(&json!({"revoked": true}), |_| match version {
                 Some(n) => format!("revoked {path} v{n}"),
@@ -922,9 +1014,14 @@ fn rotation_cmd(c: &Client, cmd: RotationCmd, out: &Out) -> Result<(), CliError>
             return Ok(());
         }
         RotationCmd::Promote { path } => c.post(&format!("/v1/secrets/{}:promote", q(&path)), &json!({}))?,
-        RotationCmd::Complete { path, force, reason } => c.post(
+        RotationCmd::Complete {
+            path,
+            force,
+            reason,
+            break_glass,
+        } => c.post(
             &format!("/v1/secrets/{}:complete", q(&path)),
-            &json!({"force": force, "reason": reason}),
+            &json!({"force": force, "reason": reason, "break_glass": break_glass}),
         )?,
         RotationCmd::Cancel { path, reason } => {
             c.post(&format!("/v1/secrets/{}:cancel", q(&path)), &json!({"reason": reason}))?

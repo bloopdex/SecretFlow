@@ -40,6 +40,10 @@ secretflow secret ack PATH --version N
 secretflow rotation status PATH | list [--limit N] | promote PATH
 secretflow rotation complete PATH [--force --reason T]     # exit 5 while consumers have not adopted
 secretflow rotation cancel PATH --reason T
+secretflow secret protect PATH                              # revoke/force/unprotect now need a second approver
+secretflow approval request PATH --operation OP [--version N] --reason T | list | approve ID | reject ID
+secretflow secret revoke PATH … --break-glass               # admin only, audited as approval.bypassed
+secretflow rotation complete PATH --force --reason T --break-glass
 secretflow rotation run PATH [--generate LEN] [--reason T] [--adopt-within-days N] -- PROVIDER [ARGS...]
 
 secretflow consumer list PATH | add PATH IDENTITY | remove PATH IDENTITY --reason T

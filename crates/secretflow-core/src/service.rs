@@ -32,6 +32,8 @@ pub struct Service {
     keys: Keyring,
     /// Tests pin the clock; production reads the system clock.
     pub fixed_now: Option<Timestamp>,
+    /// Set only while an approved or break-glass operation runs on this path (ADR-011).
+    bypass: Option<SecretPath>,
 }
 
 /// Days before `expires_at` at which a current version is reported as expiring.
@@ -42,6 +44,17 @@ pub const STUCK_ROTATION_DAYS: i64 = 7;
 pub const INACTIVE_CONSUMER_DAYS: i64 = 30;
 const DAY: i64 = 86_400;
 pub const GENERATED_VALUE_LEN: usize = 32;
+/// How long an approval request stays open.
+pub const APPROVAL_TTL_DAYS: i64 = 1;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewApproval {
+    pub path: String,
+    /// `secret.revoke`, `version.revoke`, `rotation.force_complete` or `secret.unprotect`.
+    pub operation: String,
+    pub version: Option<i64>,
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewValue {
@@ -207,6 +220,7 @@ impl Service {
             conn,
             keys,
             fixed_now: None,
+            bypass: None,
         };
         let now = svc.now();
         let tx = svc.conn.transaction()?;
@@ -253,6 +267,7 @@ impl Service {
             conn,
             keys,
             fixed_now: None,
+            bypass: None,
         })
     }
 
@@ -758,6 +773,9 @@ impl Service {
             require_reason(reason)?;
         }
         let secret = self.load(p, path, Action::Revoke, "rotation.complete")?;
+        if force {
+            self.guard(p, &secret, "rotation.force_complete")?;
+        }
         let path = secret.path;
         let actor = p.name.clone();
         let reason = reason.to_owned();
@@ -845,6 +863,7 @@ impl Service {
     pub fn revoke_version(&mut self, p: &Principal, path: &str, number: i64, reason: &str) -> Result<()> {
         require_reason(reason)?;
         let secret = self.load(p, path, Action::Revoke, "version.revoke")?;
+        self.guard(p, &secret, "version.revoke")?;
         let path = secret.path;
         let actor = p.name.clone();
         let reason = reason.to_owned();
@@ -889,6 +908,7 @@ impl Service {
     pub fn revoke_secret(&mut self, p: &Principal, path: &str, reason: &str) -> Result<()> {
         require_reason(reason)?;
         let secret = self.load(p, path, Action::Revoke, "secret.revoke")?;
+        self.guard(p, &secret, "secret.revoke")?;
         let path = secret.path;
         let actor = p.name.clone();
         let reason = reason.to_owned();
@@ -913,6 +933,201 @@ impl Service {
             )?;
             Ok(())
         })
+    }
+
+    // ----- protection, approvals and break-glass (ADR-011) ------------------------------------------------------
+
+    /// Refuses a protected operation unless it runs under an approval or break-glass.
+    fn guard(&mut self, p: &Principal, secret: &Secret, op: &str) -> Result<()> {
+        if !secret.approval_required || self.bypass.as_ref() == Some(&secret.path) {
+            return Ok(());
+        }
+        let err = Error::conflict(
+            "approval_required",
+            "this secret is protected: another identity must approve (`secretflow approval request`), or use \
+             break-glass",
+        );
+        Err(self.record_failure(&p.name, op, secret.path.as_str(), &err, json!({})))
+    }
+
+    fn set_protection(&mut self, p: &Principal, path: &str, on: bool) -> Result<()> {
+        let op = if on { "secret.protect" } else { "secret.unprotect" };
+        let secret = self.load(p, path, Action::Admin, op)?;
+        if !on {
+            self.guard(p, &secret, op)?;
+        }
+        let path = secret.path;
+        let actor = p.name.clone();
+        self.write(p, op, path.as_str(), |tx, keys, now| {
+            tx.execute(
+                "UPDATE secrets SET approval_required = ?2, updated_at = ?3 WHERE path = ?1",
+                params![path.as_str(), on, now],
+            )?;
+            audit::append(tx, keys, now, &actor, op, path.as_str(), "ok", json!({}))?;
+            Ok(())
+        })
+    }
+
+    /// Protects a secret: revocation, forced completion and unprotecting then need a second identity's approval.
+    pub fn protect(&mut self, p: &Principal, path: &str) -> Result<()> {
+        self.set_protection(p, path, true)
+    }
+
+    fn approval_view(&self, id: i64) -> Result<Approval> {
+        let mut a = store::approval(&self.conn, id)?.ok_or_else(|| Error::not_found("approval"))?;
+        if a.state == "pending" && a.expires_at <= self.now() {
+            a.state = "expired".into();
+        }
+        Ok(a)
+    }
+
+    /// Loads an approval for a decision: the caller needs the operation's action on its path.
+    fn decidable(&mut self, p: &Principal, id: i64, op: &str) -> Result<Approval> {
+        let a = self.approval_view(id)?;
+        self.load(p, a.path.as_str(), approval_action(&a.operation)?, op)?;
+        if a.state != "pending" {
+            let err = Error::conflict("approval_decided", format!("approval {id} is {}", a.state));
+            return Err(self.record_failure(&p.name, op, a.path.as_str(), &err, json!({"approval": id})));
+        }
+        Ok(a)
+    }
+
+    pub fn request_approval(&mut self, p: &Principal, req: NewApproval) -> Result<Approval> {
+        let action = approval_action(&req.operation)?;
+        require_reason(&req.reason)?;
+        if (req.operation == "version.revoke") != req.version.is_some() {
+            return Err(Error::invalid(
+                "version is required for version.revoke, and only for it",
+            ));
+        }
+        let secret = self.load(p, &req.path, action, "approval.request")?;
+        if !secret.approval_required {
+            return Err(Error::invalid(
+                "this secret is not protected; run the operation directly",
+            ));
+        }
+        let path = secret.path;
+        let actor = p.name.clone();
+        let id = self.write(p, "approval.request", path.as_str(), |tx, keys, now| {
+            tx.execute(
+                "INSERT INTO approvals (path, operation, version, reason, requested_by, state, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
+                params![
+                    path.as_str(),
+                    req.operation,
+                    req.version,
+                    req.reason,
+                    actor,
+                    now,
+                    now + APPROVAL_TTL_DAYS * DAY
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let detail =
+                json!({"approval": id, "operation": req.operation, "version": req.version, "reason": req.reason});
+            audit::append(tx, keys, now, &actor, "approval.request", path.as_str(), "ok", detail)?;
+            Ok(id)
+        })?;
+        self.approval_view(id)
+    }
+
+    /// A second identity approves: the operation runs now, as the approver, and both names are on the record.
+    pub fn approve(&mut self, p: &Principal, id: i64) -> Result<Approval> {
+        let a = self.decidable(p, id, "approval.approve")?;
+        if a.requested_by == p.name {
+            let err = Error::new(
+                Kind::Forbidden,
+                "self_approval",
+                "a request needs another identity's approval",
+            );
+            return Err(self.record_failure(
+                &p.name,
+                "approval.approve",
+                a.path.as_str(),
+                &err,
+                json!({"approval": id}),
+            ));
+        }
+        let path = a.path.as_str().to_owned();
+        self.bypass = Some(a.path.clone());
+        let done = match a.operation.as_str() {
+            "secret.revoke" => self.revoke_secret(p, &path, &a.reason),
+            "version.revoke" => self.revoke_version(p, &path, a.version.unwrap_or_default(), &a.reason),
+            "rotation.force_complete" => self.complete_rotation(p, &path, true, &a.reason).map(|_| ()),
+            _ => self.set_protection(p, &path, false),
+        };
+        self.bypass = None;
+        done?;
+        self.decide(p, &a, "executed", "approval.approve")
+    }
+
+    /// Rejects a pending request; the requester may withdraw their own.
+    pub fn reject(&mut self, p: &Principal, id: i64) -> Result<Approval> {
+        let a = self.decidable(p, id, "approval.reject")?;
+        self.decide(p, &a, "rejected", "approval.reject")
+    }
+
+    fn decide(&mut self, p: &Principal, a: &Approval, state: &str, op: &str) -> Result<Approval> {
+        let actor = p.name.clone();
+        self.write(p, op, a.path.as_str(), |tx, keys, now| {
+            tx.execute(
+                "UPDATE approvals SET state = ?2, decided_by = ?3, decided_at = ?4 WHERE id = ?1",
+                params![a.id, state, actor, now],
+            )?;
+            let detail = json!({"approval": a.id, "operation": a.operation, "requested_by": a.requested_by});
+            audit::append(tx, keys, now, &actor, op, a.path.as_str(), "ok", detail)?;
+            Ok(())
+        })?;
+        self.approval_view(a.id)
+    }
+
+    /// Recent requests on secrets the caller can list, newest first.
+    pub fn list_approvals(&self, p: &Principal) -> Result<Vec<Approval>> {
+        let visible: std::collections::HashSet<_> = self.list_secrets(p)?.into_iter().map(|s| s.path).collect();
+        let now = self.now();
+        Ok(store::approvals(&self.conn, 200)?
+            .into_iter()
+            .filter(|a| visible.contains(&a.path))
+            .map(|mut a| {
+                if a.state == "pending" && a.expires_at <= now {
+                    a.state = "expired".into();
+                }
+                a
+            })
+            .collect())
+    }
+
+    /// Emergency access: runs a protected operation without a second approver. Needs `admin` on the path and a
+    /// reason, and is recorded as `approval.bypassed` before the operation runs.
+    pub fn break_glass<T>(
+        &mut self,
+        p: &Principal,
+        path: &str,
+        operation: &str,
+        reason: &str,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        require_reason(reason)?;
+        let secret = self.load(p, path, Action::Admin, "approval.bypass")?;
+        let actor = p.name.clone();
+        self.write(p, "approval.bypass", secret.path.as_str(), |tx, keys, now| {
+            let detail = json!({"operation": operation, "reason": reason});
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "approval.bypassed",
+                secret.path.as_str(),
+                "ok",
+                detail,
+            )?;
+            Ok(())
+        })?;
+        self.bypass = Some(secret.path);
+        let r = f(self);
+        self.bypass = None;
+        r
     }
 
     // ----- identities, tokens and grants ------------------------------------------------------------------------
@@ -1586,6 +1801,16 @@ fn validate_description(s: &str) -> Result<()> {
         ))
     } else {
         Ok(())
+    }
+}
+
+fn approval_action(op: &str) -> Result<Action> {
+    match op {
+        "secret.revoke" | "version.revoke" | "rotation.force_complete" => Ok(Action::Revoke),
+        "secret.unprotect" => Ok(Action::Admin),
+        _ => Err(Error::invalid(
+            "operation must be secret.revoke, version.revoke, rotation.force_complete or secret.unprotect",
+        )),
     }
 }
 

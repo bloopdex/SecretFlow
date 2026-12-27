@@ -21,7 +21,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use secretflow_core::Error;
 use secretflow_core::model::IdentityKind;
-use secretflow_core::service::{CreateSecret, NewGrant, Principal, RotateRequest, Service};
+use secretflow_core::service::{CreateSecret, NewApproval, NewGrant, Principal, RotateRequest, Service};
 
 type Shared = Arc<Mutex<Service>>;
 
@@ -98,6 +98,8 @@ fn router(st: Shared) -> Router {
         .route("/v1/secrets", get(list_secrets).post(create_secret))
         .route("/v1/secrets/{*rest}", get(secret_get).post(secret_post))
         .route("/v1/rotations", get(list_rotations))
+        .route("/v1/approvals", get(list_approvals).post(request_approval))
+        .route("/v1/approvals/{rest}", post(approval_post))
         .route("/v1/identities", get(list_identities).post(create_identity))
         .route("/v1/identities/{name}", post(identity_post))
         .route("/v1/identities/{name}/tokens", get(list_tokens).post(create_token))
@@ -177,6 +179,8 @@ struct VerbBody {
     force: bool,
     version: Option<i64>,
     identity: Option<String>,
+    /// Emergency access on a protected secret (ADR-011): needs admin on the path and a reason.
+    break_glass: bool,
 }
 
 async fn secret_post(
@@ -205,9 +209,21 @@ async fn secret_post(
             ok(with_principal(&st, &h, move |s, p| s.rotate(p, &path, req)).await?)
         }
         Some("promote") => ok(with_principal(&st, &h, move |s, p| s.promote(p, &path)).await?),
+        Some("protect") => {
+            with_principal(&st, &h, move |s, p| s.protect(p, &path)).await?;
+            ok(json!({"protected": true}))
+        }
         Some("complete") => {
             let b = parse(&body)?;
-            ok(with_principal(&st, &h, move |s, p| s.complete_rotation(p, &path, b.force, &b.reason)).await?)
+            ok(with_principal(&st, &h, move |s, p| {
+                let run = |s: &mut Service| s.complete_rotation(p, &path, b.force, &b.reason);
+                if b.break_glass {
+                    s.break_glass(p, &path, "rotation.force_complete", &b.reason, run)
+                } else {
+                    run(s)
+                }
+            })
+            .await?)
         }
         Some("cancel") => {
             let b = parse(&body)?;
@@ -215,9 +231,21 @@ async fn secret_post(
         }
         Some("revoke") => {
             let b = parse(&body)?;
-            with_principal(&st, &h, move |s, p| match b.version {
-                Some(v) => s.revoke_version(p, &path, v, &b.reason),
-                None => s.revoke_secret(p, &path, &b.reason),
+            with_principal(&st, &h, move |s, p| {
+                let run = |s: &mut Service| match b.version {
+                    Some(v) => s.revoke_version(p, &path, v, &b.reason),
+                    None => s.revoke_secret(p, &path, &b.reason),
+                };
+                if b.break_glass {
+                    let op = if b.version.is_some() {
+                        "version.revoke"
+                    } else {
+                        "secret.revoke"
+                    };
+                    s.break_glass(p, &path, op, &b.reason, run)
+                } else {
+                    run(s)
+                }
             })
             .await?;
             ok(json!({"revoked": true}))
@@ -252,6 +280,24 @@ struct Limit {
 
 async fn list_rotations(State(st): State<Shared>, h: HeaderMap, Query(q): Query<Limit>) -> ApiResult {
     ok(with_principal(&st, &h, move |s, p| s.list_rotations(p, q.limit.unwrap_or(50))).await?)
+}
+
+async fn list_approvals(State(st): State<Shared>, h: HeaderMap) -> ApiResult {
+    ok(with_principal(&st, &h, |s, p| s.list_approvals(p)).await?)
+}
+
+async fn request_approval(State(st): State<Shared>, h: HeaderMap, body: axum::Json<NewApproval>) -> ApiResult {
+    ok(with_principal(&st, &h, move |s, p| s.request_approval(p, body.0)).await?)
+}
+
+async fn approval_post(State(st): State<Shared>, h: HeaderMap, Path(rest): Path<String>) -> ApiResult {
+    let (id, verb) = split_verb(&rest);
+    let id: i64 = id.parse().map_err(|_| Error::invalid("approval id must be a number"))?;
+    match verb.as_deref() {
+        Some("approve") => ok(with_principal(&st, &h, move |s, p| s.approve(p, id)).await?),
+        Some("reject") => ok(with_principal(&st, &h, move |s, p| s.reject(p, id)).await?),
+        _ => Err(Error::not_found("operation").into()),
+    }
 }
 
 async fn list_identities(State(st): State<Shared>, h: HeaderMap) -> ApiResult {

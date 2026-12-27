@@ -50,7 +50,8 @@ Versions are milestones, not promises: a major version is cut only at a real com
 
 - ~~Native TLS listener~~ — DONE 2026-12-27 (ADR-009)
 - PostgreSQL dynamic credentials with leases (create role with `VALID UNTIL`, renew, revoke) — feasibility probe first
-- Approval workflow for `revoke`/`complete --force`/grant changes on sensitive paths (two-person rule)
+- ~~Approval workflow~~ — DONE 2026-12-27 (ADR-011): protected secrets, two-person approval for revoke, forced
+  completion and unprotect; audited break-glass. Approvals for grant changes not built (no requester yet)
 - ~~Agent~~ — DONE 2026-12-27: `secretflow agent` (render → reload → acknowledge). First because it strengthens the
   adoption evidence the core differentiator depends on, client-side only
 - SDK: a small Rust crate and a TypeScript client over the documented API
@@ -69,5 +70,5 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 6: the approval workflow (two-person rule for forced completion and secret revocation), then the SDKs.
+Phase 6: the SDKs (Rust crate over the API, TypeScript client).
 Dynamic PostgreSQL credentials need a database to test against (CI service container): probe after the approvals.

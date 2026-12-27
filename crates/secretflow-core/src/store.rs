@@ -102,6 +102,22 @@ CREATE TABLE audit (
 ALTER TABLE rotations ADD COLUMN adopt_by INTEGER;
 ALTER TABLE rotations ADD COLUMN deadline_reported_at INTEGER;
 "#,
+    r#"
+ALTER TABLE secrets ADD COLUMN approval_required INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE approvals (
+    id           INTEGER PRIMARY KEY,
+    path         TEXT NOT NULL REFERENCES secrets(path),
+    operation    TEXT NOT NULL,
+    version      INTEGER,
+    reason       TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    decided_by   TEXT,
+    decided_at   INTEGER
+) STRICT;
+"#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -190,7 +206,8 @@ pub fn map_grant(r: &Row) -> rusqlite::Result<Grant> {
 }
 
 const SECRET_COLS: &str = "s.path, s.environment, s.description, s.owner, s.state, s.max_age_days, \
-     (SELECT number FROM versions v WHERE v.path = s.path AND v.state = 'current'), s.created_at, s.updated_at";
+     (SELECT number FROM versions v WHERE v.path = s.path AND v.state = 'current'), s.created_at, s.updated_at, \
+     s.approval_required";
 
 pub fn secret(conn: &Connection, path: &str) -> Result<Option<Secret>> {
     Ok(conn
@@ -219,6 +236,44 @@ fn map_secret(r: &Row) -> rusqlite::Result<Secret> {
         current_version: r.get(6)?,
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
+        approval_required: r.get(9)?,
+    })
+}
+
+const APPROVAL_COLS: &str =
+    "id, path, operation, version, reason, requested_by, state, created_at, expires_at, decided_by, decided_at";
+
+pub fn approval(conn: &Connection, id: i64) -> Result<Option<Approval>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {APPROVAL_COLS} FROM approvals WHERE id = ?1"),
+            [id],
+            map_approval,
+        )
+        .optional()?)
+}
+
+pub fn approvals(conn: &Connection, limit: i64) -> Result<Vec<Approval>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {APPROVAL_COLS} FROM approvals ORDER BY id DESC LIMIT ?1"
+    ))?;
+    let rows = st.query_map([limit], map_approval)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn map_approval(r: &Row) -> rusqlite::Result<Approval> {
+    Ok(Approval {
+        id: r.get(0)?,
+        path: parse_col(r, 1, SecretPath::parse)?,
+        operation: r.get(2)?,
+        version: r.get(3)?,
+        reason: r.get(4)?,
+        requested_by: r.get(5)?,
+        state: r.get(6)?,
+        created_at: r.get(7)?,
+        expires_at: r.get(8)?,
+        decided_by: r.get(9)?,
+        decided_at: r.get(10)?,
     })
 }
 

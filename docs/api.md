@@ -30,9 +30,10 @@ Secret paths appear in URLs as-is (`database/production`). Operations on a secre
 | `POST /v1/secrets/<path>:rotate` | `rotate` | `{value? \| generate_length?, reason?, idempotency_key?, stage_only?, adopt_within_days?}` | rotation view |
 | `POST /v1/secrets/<path>:promote` | `rotate` | — | rotation view |
 | `GET /v1/secrets/<path>:rotation` | `list` | — | open (or latest) rotation, adoption recomputed |
-| `POST /v1/secrets/<path>:complete` | `revoke` | `{force?, reason?}` (reason required with force) | rotation view |
+| `POST /v1/secrets/<path>:complete` | `revoke` | `{force?, reason?, break_glass?}` (reason required with force) | rotation view |
 | `POST /v1/secrets/<path>:cancel` | `rotate` | `{reason}` | rotation view |
-| `POST /v1/secrets/<path>:revoke` | `revoke` | `{reason, version?}` — without `version`, the whole secret | `{revoked: true}` |
+| `POST /v1/secrets/<path>:revoke` | `revoke` | `{reason, version?, break_glass?}` — without `version`, the whole secret | `{revoked: true}` |
+| `POST /v1/secrets/<path>:protect` | `admin` | — | `{protected: true}` |
 | `POST /v1/secrets/<path>:ack` | `read` | `{version}` | consumer view |
 | `POST /v1/secrets/<path>:register` | `write` | `{identity}` | `{ok: true}` |
 | `POST /v1/secrets/<path>:deregister` | `write` | `{identity, reason}` | `{ok: true}` |
@@ -61,6 +62,18 @@ environment. Any identity may create, list and revoke its own tokens and inspect
 | `POST /v1/grants` | `admin` | `{identity, actions: [...], path, environment?, expires_at?}` |
 | `DELETE /v1/grants/<id>` | `admin` | — |
 | `GET /v1/access/<identity>` | `admin` or self | `?path=` → grants and a decision with reason for every action |
+
+## Approvals (ADR-011)
+
+On a protected secret, revoke, forced complete and unprotect answer `409 approval_required` unless approved or run
+with `break_glass: true` (needs `admin` on the path and a reason).
+
+| Request | Permission | Body | Response |
+|---|---|---|---|
+| `POST /v1/approvals` | the operation's action | `{path, operation, version?, reason}`; operation is `secret.revoke`, `version.revoke`, `rotation.force_complete` or `secret.unprotect` | approval |
+| `GET /v1/approvals` | `list` on the path | — | recent approvals (state `pending`, `executed`, `rejected`, `expired`) |
+| `POST /v1/approvals/<id>:approve` | the operation's action; not the requester | — | approval (`executed`) |
+| `POST /v1/approvals/<id>:reject` | the operation's action | — | approval (`rejected`) |
 
 ## Audit and status
 

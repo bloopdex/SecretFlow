@@ -267,6 +267,58 @@ fn full_lifecycle_over_http() {
     assert_eq!(cli.ok(&root, &["secret", "get", "provider/db"]).trim(), provided);
     assert_eq!(cli.code(&root, &run), 5, "already promoted");
 
+    // Two-person rule on a protected secret, and audited break-glass.
+    cli.ok(&root, &["identity", "create", "ops", "--kind", "user"]);
+    cli.ok(
+        &root,
+        &[
+            "grant",
+            "add",
+            "ops",
+            "--actions",
+            "list,revoke",
+            "--path",
+            "guarded/**",
+        ],
+    );
+    let ops = cli.ok(&root, &["token", "create", "ops"]).trim().to_owned();
+    for p in ["guarded/a", "guarded/b"] {
+        cli.ok(
+            &root,
+            &["secret", "create", p, "--env", "production", "--generate", "16"],
+        );
+        cli.ok(&root, &["secret", "protect", p]);
+    }
+    assert_eq!(
+        cli.code(&root, &["secret", "revoke", "guarded/a", "--reason", "leak"]),
+        5
+    );
+    let req = [
+        "approval",
+        "request",
+        "guarded/a",
+        "--operation",
+        "secret.revoke",
+        "--reason",
+        "leak",
+        "--json",
+    ];
+    let id = serde_json::from_str::<serde_json::Value>(&cli.ok(&root, &req)).unwrap()["id"].to_string();
+    assert_eq!(
+        cli.code(&root, &["approval", "approve", &id]),
+        3,
+        "self-approval is refused"
+    );
+    assert!(cli.ok(&ops, &["approval", "approve", &id]).contains("executed"));
+    assert_ne!(cli.code(&root, &["secret", "get", "guarded/a"]), 0);
+    let glass = ["secret", "revoke", "guarded/b", "--reason", "incident", "--break-glass"];
+    assert_eq!(cli.code(&ops, &glass), 3, "break-glass needs admin");
+    cli.ok(&root, &glass);
+    assert!(
+        cli.ok(&root, &["audit", "list", "--limit", "1000"])
+            .contains("approval.bypassed")
+    );
+
     // Access explanation, audit, verification.
     let inspect = cli.ok(&root, &["access", "inspect", "api", "--path", "database/production"]);
     assert!(
