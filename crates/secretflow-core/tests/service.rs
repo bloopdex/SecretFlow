@@ -1261,6 +1261,37 @@ fn revoking_a_token_revokes_the_tokens_it_issued_for_itself() {
 }
 
 #[test]
+fn pending_approval_requests_are_capped_per_requester() {
+    // Review finding C6: each request grows the sealed state, so one identity cannot add without bound.
+    use secretflow_core::service::MAX_PENDING_APPROVALS;
+    let mut e = Env::new();
+    e.create("db/main", VALUE);
+    e.svc.protect(&e.admin, "db/main").unwrap();
+    let alice = e.identity(
+        "alice",
+        IdentityKind::User,
+        &[(&[Action::Revoke, Action::List], "db/**", None)],
+    );
+    let req = || NewApproval {
+        path: "db/main".into(),
+        operation: "secret.revoke".into(),
+        version: None,
+        reason: "leaked in CI logs".into(),
+    };
+    let mut first = None;
+    for _ in 0..MAX_PENDING_APPROVALS {
+        first.get_or_insert(e.svc.request_approval(&alice, req()).unwrap().id);
+    }
+    assert_eq!(
+        e.svc.request_approval(&alice, req()).unwrap_err().code,
+        "too_many_approvals"
+    );
+    // Withdrawing one (a requester may reject their own request) frees a slot.
+    e.svc.reject(&alice, first.unwrap()).unwrap();
+    e.svc.request_approval(&alice, req()).unwrap();
+}
+
+#[test]
 fn failed_authentication_floods_are_summarized_not_written_one_by_one() {
     use secretflow_core::service::AUTH_FAILURES_AUDITED_PER_MINUTE as LIMIT;
     let mut e = Env::new();
