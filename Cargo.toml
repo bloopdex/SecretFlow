@@ -20,7 +20,7 @@ hkdf = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
 zeroize = { version = "1", features = ["serde"] }
-getrandom = "0.3"
+getrandom = "0.4"
 base64 = "0.23"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 clap = { version = "4", features = ["derive", "env"] }

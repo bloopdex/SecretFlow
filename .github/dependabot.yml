@@ -5,6 +5,9 @@ updates:
     schedule: { interval: weekly }
     open-pull-requests-limit: 5
     groups:
+      # hmac, hkdf, sha2 and chacha20poly1305 share digest/cipher traits: they only build when bumped together.
+      rustcrypto:
+        patterns: [aead, chacha20poly1305, digest, hkdf, hmac, sha2]
       cargo-minor:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
