@@ -118,6 +118,9 @@ CREATE TABLE approvals (
     decided_at   INTEGER
 ) STRICT;
 "#,
+    r#"
+ALTER TABLE approvals ADD COLUMN rotation_id INTEGER;
+"#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -240,8 +243,7 @@ fn map_secret(r: &Row) -> rusqlite::Result<Secret> {
     })
 }
 
-const APPROVAL_COLS: &str =
-    "id, path, operation, version, reason, requested_by, state, created_at, expires_at, decided_by, decided_at";
+const APPROVAL_COLS: &str = "id, path, operation, version, reason, requested_by, state, created_at, expires_at, decided_by, decided_at, rotation_id";
 
 pub fn approval(conn: &Connection, id: i64) -> Result<Option<Approval>> {
     Ok(conn
@@ -274,6 +276,7 @@ fn map_approval(r: &Row) -> rusqlite::Result<Approval> {
         expires_at: r.get(8)?,
         decided_by: r.get(9)?,
         decided_at: r.get(10)?,
+        rotation_id: r.get(11)?,
     })
 }
 

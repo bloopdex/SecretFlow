@@ -162,6 +162,8 @@ pub struct Approval {
     pub expires_at: Timestamp,
     pub decided_by: Option<String>,
     pub decided_at: Option<Timestamp>,
+    /// For rotation operations: the rotation the request was made for. Approving fails if it is no longer open.
+    pub rotation_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

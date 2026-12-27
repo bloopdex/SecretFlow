@@ -252,7 +252,15 @@ async fn secret_post(
         }
         Some("cancel") => {
             let b = parse(&body)?;
-            ok(with_principal(&st, &h, move |s, p| s.cancel_rotation(p, &path, &b.reason)).await?)
+            ok(with_principal(&st, &h, move |s, p| {
+                let run = |s: &mut Service| s.cancel_rotation(p, &path, &b.reason);
+                if b.break_glass {
+                    s.break_glass(p, &path, "rotation.cancel", &b.reason, run)
+                } else {
+                    run(s)
+                }
+            })
+            .await?)
         }
         Some("revoke") => {
             let b = parse(&body)?;
@@ -287,6 +295,10 @@ async fn secret_post(
             with_principal(&st, &h, move |s, p| {
                 if register {
                     s.register_consumer(p, &path, &id)
+                } else if b.break_glass {
+                    s.break_glass(p, &path, "consumer.deregister", &b.reason, |s| {
+                        s.deregister_consumer(p, &path, &id, &b.reason)
+                    })
                 } else {
                     s.deregister_consumer(p, &path, &id, &b.reason)
                 }

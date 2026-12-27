@@ -65,12 +65,16 @@ environment. Any identity may create, list and revoke its own tokens and inspect
 
 ## Approvals (ADR-011)
 
-On a protected secret, revoke, forced complete and unprotect answer `409 approval_required` unless approved or run
-with `break_glass: true` (needs `admin` on the path and a reason).
+On a protected secret, revoke, forced complete, cancelling a promoted rotation, consumer deregistration and unprotect
+answer `409 approval_required` unless approved or run with `break_glass: true` (needs `admin` on the path and a
+reason). Deregistration has no approval request (it names an identity); use break-glass, or unprotect by approval.
+
+An approval for a `rotation.*` operation is bound to the rotation open when it was requested, and approving
+re-checks that the requester is still enabled and still holds the action: otherwise `409 approval_stale`.
 
 | Request | Permission | Body | Response |
 |---|---|---|---|
-| `POST /v1/approvals` | the operation's action | `{path, operation, version?, reason}`; operation is `secret.revoke`, `version.revoke`, `rotation.force_complete` or `secret.unprotect` | approval |
+| `POST /v1/approvals` | the operation's action | `{path, operation, version?, reason}`; operation is `secret.revoke`, `version.revoke`, `rotation.force_complete`, `rotation.cancel` or `secret.unprotect` | approval |
 | `GET /v1/approvals` | `list` on the path | — | recent approvals (state `pending`, `executed`, `rejected`, `expired`) |
 | `POST /v1/approvals/<id>:approve` | the operation's action; not the requester | — | approval (`executed`) |
 | `POST /v1/approvals/<id>:reject` | the operation's action | — | approval (`rejected`) |

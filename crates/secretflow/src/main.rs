@@ -272,7 +272,8 @@ enum SecretCmd {
         #[arg(long)]
         break_glass: bool,
     },
-    /// Require a second identity's approval for revocation, forced completion and unprotecting.
+    /// Require a second identity's approval for revocation, forced completion, cancelling a promoted rotation,
+    /// removing a consumer and unprotecting.
     Protect {
         path: String,
     },
@@ -312,6 +313,9 @@ enum RotationCmd {
         path: String,
         #[arg(long)]
         reason: String,
+        /// Emergency access on a protected secret: needs admin on the path; audited as approval.bypassed.
+        #[arg(long)]
+        break_glass: bool,
     },
     /// Rotate through a provider plug-in: stage a generated value, run `PROVIDER... apply` then `PROVIDER... verify`
     /// with the new value on stdin, and promote when both succeed. After a failure the version stays staged: rerun to
@@ -368,6 +372,9 @@ enum ConsumerCmd {
         identity: String,
         #[arg(long)]
         reason: String,
+        /// Emergency access on a protected secret: needs admin on the path; audited as approval.bypassed.
+        #[arg(long)]
+        break_glass: bool,
     },
 }
 
@@ -639,10 +646,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     format!("{identity} is a registered consumer of {path}")
                 });
             }
-            ConsumerCmd::Remove { path, identity, reason } => {
+            ConsumerCmd::Remove {
+                path,
+                identity,
+                reason,
+                break_glass,
+            } => {
                 c.post(
                     &format!("/v1/secrets/{}:deregister", q(&path)),
-                    &json!({"identity": identity, "reason": reason}),
+                    &json!({"identity": identity, "reason": reason, "break_glass": break_glass}),
                 )?;
                 out.show(&json!({"ok": true}), |_| {
                     format!("{identity} removed from the consumers of {path}")
@@ -1023,9 +1035,14 @@ fn rotation_cmd(c: &Client, cmd: RotationCmd, out: &Out) -> Result<(), CliError>
             &format!("/v1/secrets/{}:complete", q(&path)),
             &json!({"force": force, "reason": reason, "break_glass": break_glass}),
         )?,
-        RotationCmd::Cancel { path, reason } => {
-            c.post(&format!("/v1/secrets/{}:cancel", q(&path)), &json!({"reason": reason}))?
-        }
+        RotationCmd::Cancel {
+            path,
+            reason,
+            break_glass,
+        } => c.post(
+            &format!("/v1/secrets/{}:cancel", q(&path)),
+            &json!({"reason": reason, "break_glass": break_glass}),
+        )?,
         RotationCmd::Run {
             path,
             generate,

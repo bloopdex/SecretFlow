@@ -48,4 +48,10 @@ there is no compatibility promise.
 - Dependencies: RustCrypto chacha20poly1305 0.11, hkdf 0.13, hmac 0.13, sha2 0.11; getrandom 0.4; base64 0.23. The
   known-answer tests pass unchanged, so stored data and audit chains stay readable.
 - Tests for rotation steps surviving a restart between them (stage, retry with the idempotency key, promote, complete).
+
+### Security
+
+- Protected secrets: removing a consumer and cancelling a promoted rotation now need approval or break-glass; both
+  were ways around the forced-completion rule. Rotation approvals are bound to their rotation, and approving re-checks
+  the requester's access (`approval_stale`). Schema 4 (in-place upgrade).
 - CI: fmt, clippy, tests on Linux/Windows/macOS, cargo-deny, gitleaks, CodeQL; tag-driven release workflow.

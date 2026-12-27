@@ -50,7 +50,7 @@ pub const APPROVAL_TTL_DAYS: i64 = 1;
 #[derive(Debug, Clone, Deserialize)]
 pub struct NewApproval {
     pub path: String,
-    /// `secret.revoke`, `version.revoke`, `rotation.force_complete` or `secret.unprotect`.
+    /// `secret.revoke`, `version.revoke`, `rotation.force_complete`, `rotation.cancel` or `secret.unprotect`.
     pub operation: String,
     pub version: Option<i64>,
     pub reason: String,
@@ -649,6 +649,8 @@ impl Service {
     pub fn deregister_consumer(&mut self, p: &Principal, path: &str, identity: &str, reason: &str) -> Result<()> {
         require_reason(reason)?;
         let secret = self.load(p, path, Action::Write, "consumer.deregister")?;
+        // Removing a straggler would let the adoption gate pass without a second person (ADR-011).
+        self.guard(p, &secret, "consumer.deregister")?;
         let path = secret.path;
         let actor = p.name.clone();
         let identity = identity.to_owned();
@@ -826,6 +828,10 @@ impl Service {
     pub fn cancel_rotation(&mut self, p: &Principal, path: &str, reason: &str) -> Result<RotationView> {
         require_reason(reason)?;
         let secret = self.load(p, path, Action::Rotate, "rotation.cancel")?;
+        // Cancelling a promoted rotation brings the old (possibly compromised) version back: protected.
+        if store::open_rotation(&self.conn, secret.path.as_str())?.is_some_and(|r| r.state != RotationState::Staged) {
+            self.guard(p, &secret, "rotation.cancel")?;
+        }
         let path = secret.path;
         let actor = p.name.clone();
         let reason = reason.to_owned();
@@ -1007,11 +1013,19 @@ impl Service {
             ));
         }
         let path = secret.path;
+        let rotation_id = if req.operation.starts_with("rotation.") {
+            let r =
+                store::open_rotation(&self.conn, path.as_str())?.ok_or_else(|| Error::not_found("open rotation"))?;
+            Some(r.id)
+        } else {
+            None
+        };
         let actor = p.name.clone();
         let id = self.write(p, "approval.request", path.as_str(), |tx, keys, now| {
             tx.execute(
-                "INSERT INTO approvals (path, operation, version, reason, requested_by, state, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
+                "INSERT INTO approvals (path, operation, version, reason, requested_by, state, created_at, expires_at,
+                                        rotation_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8)",
                 params![
                     path.as_str(),
                     req.operation,
@@ -1019,7 +1033,8 @@ impl Service {
                     req.reason,
                     actor,
                     now,
-                    now + APPROVAL_TTL_DAYS * DAY
+                    now + APPROVAL_TTL_DAYS * DAY,
+                    rotation_id
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1048,12 +1063,48 @@ impl Service {
                 json!({"approval": id}),
             ));
         }
+        let stale = match a.rotation_id {
+            Some(rid) => store::open_rotation(&self.conn, a.path.as_str())?.is_none_or(|r| r.id != rid),
+            None => false,
+        };
+        // The requester must still be enabled and still hold the action: an approval adds a second person, it does
+        // not revive access taken away after the request.
+        let action = approval_action(&a.operation)?;
+        let requester_ok = match store::identity(&self.conn, &a.requested_by)? {
+            Some(i) if !i.disabled => {
+                let secret = store::secret(&self.conn, a.path.as_str())?.ok_or_else(|| Error::not_found("secret"))?;
+                let res = Resource {
+                    path: Some(secret.path.as_str()),
+                    environment: Some(&secret.environment),
+                };
+                policy::authorize(&store::grants_of(&self.conn, &i.name)?, action, res, self.now()).allowed
+            }
+            _ => false,
+        };
+        if stale || !requester_ok {
+            let err = Error::conflict(
+                "approval_stale",
+                if stale {
+                    "the rotation this request was made for is no longer open"
+                } else {
+                    "the requester no longer holds this permission"
+                },
+            );
+            return Err(self.record_failure(
+                &p.name,
+                "approval.approve",
+                a.path.as_str(),
+                &err,
+                json!({"approval": id}),
+            ));
+        }
         let path = a.path.as_str().to_owned();
         self.bypass = Some(a.path.clone());
         let done = match a.operation.as_str() {
             "secret.revoke" => self.revoke_secret(p, &path, &a.reason),
             "version.revoke" => self.revoke_version(p, &path, a.version.unwrap_or_default(), &a.reason),
             "rotation.force_complete" => self.complete_rotation(p, &path, true, &a.reason).map(|_| ()),
+            "rotation.cancel" => self.cancel_rotation(p, &path, &a.reason).map(|_| ()),
             _ => self.set_protection(p, &path, false),
         };
         self.bypass = None;
@@ -1807,9 +1858,11 @@ fn validate_description(s: &str) -> Result<()> {
 fn approval_action(op: &str) -> Result<Action> {
     match op {
         "secret.revoke" | "version.revoke" | "rotation.force_complete" => Ok(Action::Revoke),
+        "rotation.cancel" => Ok(Action::Rotate),
         "secret.unprotect" => Ok(Action::Admin),
         _ => Err(Error::invalid(
-            "operation must be secret.revoke, version.revoke, rotation.force_complete or secret.unprotect",
+            "operation must be secret.revoke, version.revoke, rotation.force_complete, rotation.cancel or \
+             secret.unprotect",
         )),
     }
 }

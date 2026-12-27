@@ -737,6 +737,65 @@ fn protected_secrets_need_a_second_identity_or_audited_break_glass() {
 }
 
 #[test]
+fn approvals_cover_every_protected_path_and_go_stale() {
+    let mut e = Env::new();
+    e.create("db/main", VALUE);
+    e.identity("app", IdentityKind::Service, &[(&[Action::Read], "db/**", None)]);
+    e.svc.register_consumer(&e.admin, "db/main", "app").unwrap();
+    let alice = e.identity(
+        "alice",
+        IdentityKind::User,
+        &[(&[Action::Rotate, Action::List], "db/**", None)],
+    );
+    let bob = e.identity(
+        "bob",
+        IdentityKind::User,
+        &[(&[Action::Rotate, Action::List], "db/**", None)],
+    );
+    e.svc.protect(&e.admin, "db/main").unwrap();
+
+    // Neither removing a consumer nor cancelling a promoted rotation slips past the guard.
+    assert_eq!(
+        e.svc
+            .deregister_consumer(&e.admin, "db/main", "app", "gone")
+            .unwrap_err()
+            .code,
+        "approval_required"
+    );
+    e.rotate_to("db/main", "second-value");
+    assert_eq!(
+        e.svc.cancel_rotation(&alice, "db/main", "oops").unwrap_err().code,
+        "approval_required"
+    );
+
+    let req = || NewApproval {
+        path: "db/main".into(),
+        operation: "rotation.cancel".into(),
+        version: None,
+        reason: "bad value".into(),
+    };
+    // An approval is bound to the rotation it was asked for.
+    let stale = e.svc.request_approval(&alice, req()).unwrap();
+    let admin = e.admin.clone();
+    e.svc
+        .break_glass(&admin, "db/main", "rotation.cancel", "incident 7", |s| {
+            s.cancel_rotation(&admin, "db/main", "incident 7")
+        })
+        .unwrap();
+    e.rotate_to("db/main", "third-value");
+    assert_eq!(e.svc.approve(&bob, stale.id).unwrap_err().code, "approval_stale");
+
+    // The requester must still hold the permission when the approval lands.
+    let a = e.svc.request_approval(&alice, req()).unwrap();
+    e.svc.set_identity_disabled(&e.admin, "alice", true).unwrap();
+    assert_eq!(e.svc.approve(&bob, a.id).unwrap_err().code, "approval_stale");
+    e.svc.set_identity_disabled(&e.admin, "alice", false).unwrap();
+    let done = e.svc.approve(&bob, a.id).unwrap();
+    assert_eq!(done.state, "executed");
+    assert!(e.svc.describe(&e.admin, "db/main").unwrap().rotation.is_none());
+}
+
+#[test]
 fn corrupted_storage_fails_closed_and_is_reported() {
     let mut e = Env::new();
     e.create("db/main", VALUE);
