@@ -16,3 +16,4 @@
 | [012](012-sealed-authorization-state.md) | One keyed MAC over the authorization state, bound to the audit chain; fail closed on tampering |
 | [013](013-windows-acls.md) | Owner-only ACLs on Windows (icacls), set before any content is written |
 | [014](014-rename-to-guardchange.md) | Rename SecretFlow to GuardChange; format identifiers kept, legacy names supported through 1.x |
+| [015](015-external-audit-anchor.md) | Optional anchor file outside the database; the server refuses a database rolled back behind it |

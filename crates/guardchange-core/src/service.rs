@@ -1983,6 +1983,16 @@ impl Service {
         Ok(reported)
     }
 
+    /// The whole chain, verified; its head is what an anchor records (ADR-015).
+    pub fn verify_audit_chain(&self) -> Result<audit::Verification> {
+        audit::verify(&self.conn, &self.keys, None, None)
+    }
+
+    /// Whether the log extends an anchor written earlier (ADR-015); see `audit::check_anchor`.
+    pub fn check_anchor(&self, a: &audit::Anchor, full: bool) -> Result<audit::Verification> {
+        audit::check_anchor(&self.conn, &self.keys, a, full)
+    }
+
     pub fn record_system_event(&mut self, action: &str, detail: Value) -> Result<()> {
         let now = self.now();
         let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;

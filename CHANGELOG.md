@@ -5,6 +5,17 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+### Added
+
+- Audit anchor file (ADR-015): `server anchor` records the audit head outside the database; `server run
+  --anchor-file` (or `GUARDCHANGE_ANCHOR_FILE`) refuses a database rolled back behind it and keeps it current;
+  `server check` and `server rotate-master-key` take it too. A deliberate restore is accepted with `server anchor
+  --reset --reason`, audited as `system.anchor_reset`.
+
+### Fixed
+
+- The refusal message of `server run` on a broken authorization seal contained a run of spaces.
+
 ## 1.2.0 - 2026-12-27
 
 SecretFlow is now **GuardChange** (ADR-014). The name collided with Ant Group's SecretFlow framework and blocked

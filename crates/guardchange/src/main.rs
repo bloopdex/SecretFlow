@@ -1,6 +1,7 @@
 //! `guardchange`: the server (`guardchange server …`) and the client CLI in one binary (ADR-002). CLI reference:
 //! docs/cli.md.
 
+mod anchor;
 mod client;
 mod compat;
 mod server;
@@ -139,6 +140,10 @@ enum ServerCmd {
         /// PEM private key for --tls-cert.
         #[arg(long, env = "GUARDCHANGE_TLS_KEY", requires = "tls_cert")]
         tls_key: Option<PathBuf>,
+        /// Audit anchor file (ADR-015): refuse to start on a database rolled back behind it, and keep it current.
+        /// Keep it where whoever can replace the database cannot. Create it first with `server anchor`.
+        #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
+        anchor_file: Option<PathBuf>,
     },
     /// Write a consistent copy of the database. Values stay sealed; the master key is NOT included.
     Backup {
@@ -151,6 +156,23 @@ enum ServerCmd {
     Check {
         #[command(flatten)]
         loc: DataLoc,
+        /// Audit anchor file (ADR-015). Keep it where whoever can replace the database cannot.
+        #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
+        anchor_file: Option<PathBuf>,
+    },
+    /// Verify the audit chain and record its head in an anchor file outside the database (ADR-015). An existing anchor
+    /// must be extended by the database; --reset accepts a database that does not (after a deliberate restore).
+    Anchor {
+        #[command(flatten)]
+        loc: DataLoc,
+        /// Keep it where whoever can replace the database cannot.
+        #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
+        anchor_file: PathBuf,
+        /// Accept the current database although it does not extend the anchor (server stopped). Audited.
+        #[arg(long, requires = "reason")]
+        reset: bool,
+        #[arg(long, requires = "reset")]
+        reason: Option<String>,
     },
     /// Offline recovery (server stopped): issue a token for an existing identity using the master key and the
     /// database directly. Audited. For a lost admin token or after `server check` reports failed tokens.
@@ -178,6 +200,9 @@ enum ServerCmd {
         /// Where to write the new key (must not exist).
         #[arg(long)]
         new_master_key_file: PathBuf,
+        /// Check this audit anchor before, and anchor the re-chained log after (ADR-015).
+        #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
+        anchor_file: Option<PathBuf>,
     },
 }
 
@@ -1401,6 +1426,8 @@ pub fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), C
         std::process::id()
     ));
     let io = |e: std::io::Error| CliError::new(exit::FAILED, format!("cannot write {}: {e}", path.display()));
+    // Left by a process with this pid that was killed mid-write (a container restarts as the same pid).
+    let _ = std::fs::remove_file(&tmp);
     // Owner-only before anything is written (ADR-013); the rename keeps the mode or ACL.
     let mut f = guardchange_core::store::create_private(&tmp).map_err(io)?;
     let r = f.write_all(bytes).and_then(|_| f.sync_all());
@@ -1526,6 +1553,7 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             behind_tls_proxy,
             tls_cert,
             tls_key,
+            anchor_file,
         } => {
             init_logging();
             server::check_listen(listen, tls_cert.is_some(), *behind_tls_proxy)?;
@@ -1538,17 +1566,22 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 return Err(CliError::new(
                     exit::FAILED,
                     format!(
-                        "refusing to start: {p}. Restore a backup, or review identities, grants and tokens and run                          `guardchange server reseal --reason ...` (docs/operations.md)"
+                        "refusing to start: {p}. Restore a backup, or review identities, grants and tokens and run \
+                         `guardchange server reseal --reason ...` (docs/operations.md)"
                     ),
                 ));
             }
+            let anchor = match anchor_file {
+                Some(p) => Some((p.clone(), anchor::require(&svc, p)?)),
+                None => None,
+            };
             svc.record_system_event(
                 "system.start",
                 json!({"listen": listen.to_string(), "tls": tls.is_some(), "version": env!("CARGO_PKG_VERSION")}),
             )?;
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| CliError::new(exit::FAILED, format!("cannot start runtime: {e}")))?;
-            rt.block_on(server::serve(svc, *listen, tls))
+            rt.block_on(server::serve(svc, *listen, tls, anchor))
                 .map_err(|e| CliError::new(exit::FAILED, format!("server error: {e}")))
         }
         ServerCmd::Backup { loc, out: dest } => {
@@ -1559,24 +1592,41 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             });
             Ok(())
         }
-        ServerCmd::Check { loc } => {
+        ServerCmd::Check { loc, anchor_file } => {
             let svc = loc.open()?;
             let r = svc.check_integrity()?;
-            let v = serde_json::to_value(&r).expect("JSON");
+            let anchored = match anchor_file {
+                Some(p) => Some(match anchor::read(p)? {
+                    Some(a) => svc.check_anchor(&a, true)?.problem,
+                    None => Some(format!("{} does not exist", p.display())),
+                }),
+                None => None,
+            };
+            let ok = r.ok && anchored.as_ref().is_none_or(Option::is_none);
+            let mut v = serde_json::to_value(&r).expect("JSON");
+            v["ok"] = json!(ok);
+            if let Some(a) = &anchored {
+                v["anchor"] = json!({"ok": a.is_none(), "problem": a});
+            }
             out.show(&v, |_| {
                 format!(
                     "{}: {} versions opened, {} failed; audit chain {} ({} events); {} token rows failed their \
-                     integrity check; authorization seal {}",
-                    if r.ok { "OK" } else { "FAILED" },
+                     integrity check; authorization seal {}{}",
+                    if ok { "OK" } else { "FAILED" },
                     r.versions_checked,
                     r.versions_failed.len(),
                     if r.audit.ok { "intact" } else { "BROKEN" },
                     r.audit.events,
                     r.tokens_failed.len(),
-                    r.authz.map_or("intact".to_owned(), |p| format!("BROKEN ({p})"))
+                    r.authz.map_or("intact".to_owned(), |p| format!("BROKEN ({p})")),
+                    match &anchored {
+                        None => String::new(),
+                        Some(None) => "; audit anchor extended".to_owned(),
+                        Some(Some(p)) => format!("; audit anchor NOT extended ({p})"),
+                    }
                 )
             });
-            if r.ok {
+            if ok {
                 Ok(())
             } else {
                 Err(CliError::new(exit::FAILED, "integrity check failed"))
@@ -1608,15 +1658,82 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             });
             Ok(())
         }
+        ServerCmd::Anchor {
+            loc,
+            anchor_file,
+            reset,
+            reason,
+        } => {
+            let mut svc = loc.open()?;
+            let chain = svc.verify_audit_chain()?;
+            if !chain.ok {
+                return Err(CliError::new(
+                    exit::FAILED,
+                    format!(
+                        "audit chain broken at event {}: {}. Not anchoring; restore a backup (docs/operations.md)",
+                        chain.first_failure.unwrap_or_default(),
+                        chain.problem.as_deref().unwrap_or_default()
+                    ),
+                ));
+            }
+            if reason.as_deref().is_some_and(|r| r.trim().is_empty()) {
+                return Err(CliError::new(exit::USAGE, "--reason must say why the anchor is reset"));
+            }
+            let previous = if *reset {
+                // Whatever the file holds, even nothing or garbage, is recorded with the reason, so that an accepted
+                // rollback or a lost anchor stays visible in the log.
+                let (old, problem) = match anchor::read(anchor_file) {
+                    Ok(Some(old)) => {
+                        let problem = svc
+                            .check_anchor(&old, false)
+                            .map_or_else(|e| Some(e.to_string()), |v| v.problem);
+                        (Some(old), problem)
+                    }
+                    Ok(None) => (None, Some("no anchor file".to_owned())),
+                    Err(e) => (None, Some(e.message)),
+                };
+                svc.record_system_event(
+                    "system.anchor_reset",
+                    json!({"reason": reason, "previous_seq": old.as_ref().map(|a| a.seq),
+                           "previous_mac": old.as_ref().map(|a| &a.mac), "problem": problem}),
+                )?;
+                old
+            } else {
+                let old = anchor::read(anchor_file)?;
+                match &old {
+                    Some(a) => {
+                        let v = svc.check_anchor(a, false)?;
+                        if !v.ok {
+                            return Err(anchor::refused(anchor_file, &v));
+                        }
+                    }
+                    // A first anchor is on record too: one deleted and recreated without --reset shows up.
+                    None => svc.record_system_event("system.anchor_created", json!({}))?,
+                }
+                old
+            };
+            let a = anchor::write(anchor_file, &svc.verify_audit_chain()?, *reset)?;
+            out.show(
+                &json!({"anchor_file": anchor_file, "seq": a.seq, "previous_seq": previous.map(|p| p.seq)}),
+                |_| format!("audit head {} anchored in {}", a.seq, anchor_file.display()),
+            );
+            Ok(())
+        }
         ServerCmd::RotateMasterKey {
             loc,
             new_master_key_file,
+            anchor_file,
         } => {
             let old = MasterKey::read(&loc.key())?;
             let new = MasterKey::generate();
+            // One connection checks the anchor and rotates: a database swapped in between would otherwise be
+            // re-chained and anchored, its rollback laundered.
+            let mut svc = Service::open(&loc.db(), Keyring::new(&new, &[old]))?;
+            if let Some(p) = anchor_file {
+                anchor::require(&svc, p)?;
+            }
             new.write_new(new_master_key_file)?;
-            let result = Service::open(&loc.db(), Keyring::new(&new, &[old])).and_then(|mut s| s.rotate_master_key());
-            let r = match result {
+            let r = match svc.rotate_master_key() {
                 Ok(r) => r,
                 Err(e) => {
                     // The transaction rolled back: the new key protects nothing yet, so removing it loses nothing.
@@ -1624,6 +1741,22 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                     return Err(e.into());
                 }
             };
+            if let Some(p) = anchor_file {
+                // Rotation appends an event, so the re-chained head is past the old anchor; write refuses otherwise.
+                svc.verify_audit_chain()
+                    .map_err(CliError::from)
+                    .and_then(|v| anchor::write(p, &v, false))
+                    .map_err(|e| {
+                    CliError::new(
+                        e.code,
+                        format!(
+                            "master key rotated, but the audit anchor was not updated ({}); run `guardchange server \
+                             anchor --reset --reason 'master key rotation'` with the new key",
+                            e.message
+                        ),
+                    )
+                })?;
+            }
             out.show(&serde_json::to_value(&r).expect("JSON"), |_| {
                 format!(
                     "master key rotated (key id {}): {} versions re-wrapped, {} audit events re-chained.\n\

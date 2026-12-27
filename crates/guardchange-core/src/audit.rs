@@ -2,11 +2,11 @@
 //! event commit together. Callers must never put values, keys or tokens in `detail`.
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::crypto::{Keyring, hex};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::{AuditEvent, Timestamp};
 
 /// The bytes covered by the MAC. `serde_json::Map` is ordered by key, so `detail` serializes canonically.
@@ -68,6 +68,62 @@ pub fn verify(
 /// this proves the events from `from` on were neither edited, removed nor reordered, not that the earlier ones were not.
 pub fn verify_from(conn: &Connection, keys: &Keyring, from: i64) -> Result<Verification> {
     verify_range(conn, keys, from.max(1), None, None)
+}
+
+pub const ANCHOR_FORMAT: &str = "guardchange-audit-anchor/v1";
+
+/// The newest audit head, kept outside the database so that a database rolled back behind it is refused (ADR-015).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Anchor {
+    pub format: String,
+    pub seq: i64,
+    pub mac: String,
+    pub at: Timestamp,
+}
+
+impl Anchor {
+    pub fn of(v: &Verification, at: Timestamp) -> Self {
+        Self {
+            format: ANCHOR_FORMAT.to_owned(),
+            seq: v.head_seq,
+            mac: v.head_mac.clone(),
+            at,
+        }
+    }
+}
+
+/// Whether the log extends `a`: the event at `a.seq` still has `a.mac`, and the events after it chain. `full` also
+/// recomputes every event up to `a.seq`; without it only the stored MAC there is compared (the server's periodic
+/// re-anchor, after a full check at startup).
+pub fn check_anchor(conn: &Connection, keys: &Keyring, a: &Anchor, full: bool) -> Result<Verification> {
+    if a.format != ANCHOR_FORMAT || a.seq < 1 {
+        return Err(Error::invalid("not a guardchange audit anchor"));
+    }
+    if full {
+        return verify(conn, keys, Some(a.seq), Some(&a.mac));
+    }
+    let stored: Option<Vec<u8>> = conn
+        .query_row("SELECT mac FROM audit WHERE seq = ?1", [a.seq], |r| r.get(0))
+        .optional()?;
+    let problem = match stored {
+        None => format!(
+            "log ends at {}, anchor expects at least {}: rolled back or truncated",
+            head_seq(conn)?,
+            a.seq
+        ),
+        Some(m) if !hex(&m).eq_ignore_ascii_case(a.mac.trim()) => {
+            "MAC differs from the anchor: the log was rewritten or rolled back from here".to_owned()
+        }
+        Some(_) => return verify_from(conn, keys, a.seq + 1),
+    };
+    Ok(Verification {
+        ok: false,
+        events: head_seq(conn)?,
+        head_seq: head_seq(conn)?,
+        head_mac: String::new(),
+        first_failure: Some(a.seq),
+        problem: Some(problem),
+    })
 }
 
 pub fn head_seq(conn: &Connection) -> Result<i64> {

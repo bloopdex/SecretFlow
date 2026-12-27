@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,6 +21,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use guardchange_core::Error;
+use guardchange_core::audit::Anchor;
 use guardchange_core::model::IdentityKind;
 use guardchange_core::service::{CreateSecret, NewApproval, NewGrant, Principal, RotateRequest, Service};
 
@@ -587,11 +589,82 @@ async fn sweep_deadlines(st: Shared) {
     }
 }
 
-pub async fn serve(svc: Service, addr: SocketAddr, tls: Option<Arc<ServerConfig>>) -> std::io::Result<()> {
+/// Re-anchors the audit head when it moved (ADR-015), checking only the events since the last anchor. A database that
+/// no longer extends the anchor stops the server, as it would refuse to start: it never anchors over it.
+fn reanchor(svc: &Service, path: &std::path::Path, last: &Mutex<Anchor>) {
+    let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match svc.check_anchor(&last, false) {
+        Ok(v) if v.ok && v.head_seq > last.seq => match crate::anchor::write(path, &v, false) {
+            Ok(a) => *last = a,
+            Err(e) => {
+                tracing::error!(target: "guardchange::server", error = %e.message, "cannot write the audit anchor")
+            }
+        },
+        Ok(v) if v.ok => {}
+        Ok(v) => {
+            tracing::error!(
+                target: "guardchange::server",
+                code = "anchor_mismatch",
+                problem = v.problem.as_deref().unwrap_or_default(),
+                "the database no longer extends the audit anchor (rolled back or rewritten under the server); stopping"
+            );
+            std::process::exit(1);
+        }
+        Err(e) => tracing::error!(target: "guardchange::server", code = e.code, "audit anchor check failed"),
+    }
+}
+
+async fn keep_anchor(st: Shared, path: PathBuf, last: Arc<Mutex<Anchor>>) {
+    let mut tick = tokio::time::interval(ANCHOR_INTERVAL);
+    loop {
+        tick.tick().await;
+        let (path, last) = (path.clone(), last.clone());
+        if call(&st, move |svc| {
+            reanchor(svc, &path, &last);
+            Ok(())
+        })
+        .await
+        .is_err()
+        {
+            tracing::error!(target: "guardchange::server", "audit anchor task failed");
+        }
+    }
+}
+
+/// How stale the anchor may be while the server runs; a rollback within this window goes unnoticed (ADR-015).
+const ANCHOR_INTERVAL: Duration = Duration::from_secs(10);
+
+pub async fn serve(
+    svc: Service,
+    addr: SocketAddr,
+    tls: Option<Arc<ServerConfig>>,
+    anchor: Option<(PathBuf, Anchor)>,
+) -> std::io::Result<()> {
     let tcp = TcpListener::bind(addr).await?;
     tracing::info!(target: "guardchange::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
     let st: Shared = Arc::new(Mutex::new(svc));
     tokio::spawn(sweep_deadlines(st.clone()));
+    let anchor = anchor.map(|(p, a)| (p, Arc::new(Mutex::new(a))));
+    if let Some((p, a)) = &anchor {
+        tokio::spawn(keep_anchor(st.clone(), p.clone(), a.clone()));
+    }
+    let served = serve_until_shutdown(st.clone(), tcp, tls).await;
+    if let Some((p, a)) = anchor {
+        // A clean shutdown leaves no window: the anchor holds the final head.
+        if call(&st, move |svc| {
+            reanchor(svc, &p, &a);
+            Ok(())
+        })
+        .await
+        .is_err()
+        {
+            tracing::error!(target: "guardchange::server", "final audit anchor failed");
+        }
+    }
+    served
+}
+
+async fn serve_until_shutdown(st: Shared, tcp: TcpListener, tls: Option<Arc<ServerConfig>>) -> std::io::Result<()> {
     match tls {
         Some(cfg) => {
             axum::serve(TlsListener::new(tcp, cfg)?, router(st))
