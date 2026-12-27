@@ -124,6 +124,14 @@ ALTER TABLE approvals ADD COLUMN rotation_id INTEGER;
     r#"
 ALTER TABLE tokens ADD COLUMN mac BLOB;
 "#,
+    // ADR-012: one row, pointing at the authz.sealed audit event that carries the same MAC.
+    r#"
+CREATE TABLE authz_seal (
+    id   INTEGER PRIMARY KEY CHECK (id = 1),
+    seq  INTEGER NOT NULL,
+    mac  BLOB NOT NULL
+) STRICT;
+"#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

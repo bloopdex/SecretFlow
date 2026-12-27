@@ -36,6 +36,8 @@ pub struct Service {
     bypass: Option<SecretPath>,
     /// Failed authentications in the current minute: (minute, seen, not individually audited).
     auth_failures: (i64, u32, u32),
+    /// `PRAGMA data_version` at the last authorization-seal check, and whether the seal verified (ADR-012).
+    authz: (i64, bool),
 }
 
 /// Failed authentications audited one by one per minute; beyond this they are counted and summarized, so a client
@@ -236,6 +238,7 @@ impl Service {
         validate_identity_name(admin)?;
         let mut conn = store::open(db)?;
         store::migrate(&mut conn)?;
+        conn.execute_batch(&authz_triggers())?;
         let initialized: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM identities)", [], |r| r.get(0))?;
         if initialized {
             return Err(Error::conflict(
@@ -243,14 +246,9 @@ impl Service {
                 "this database is already initialized",
             ));
         }
-        let mut svc = Self {
-            conn,
-            keys,
-            fixed_now: None,
-            bypass: None,
-            auth_failures: (0, 0, 0),
-        };
+        let mut svc = Self::assemble(conn, keys)?;
         let now = svc.now();
+        // A plain transaction: there is no seal to check yet; commit() creates the first one.
         let tx = svc.conn.transaction()?;
         tx.execute(
             "INSERT INTO identities (name, kind, created_at) VALUES (?1, 'user', ?2)",
@@ -271,7 +269,7 @@ impl Service {
             "ok",
             json!({"admin": admin, "token": token.id, "tokens_sealed": true}),
         )?;
-        tx.commit()?;
+        commit(tx, &svc.keys, now)?;
         Ok((svc, token))
     }
 
@@ -292,46 +290,76 @@ impl Service {
             ));
         }
         store::migrate(&mut conn)?;
-        // Tokens from before schema 5 had no MAC: seal them once. Databases created with MACs say so in their
-        // system.init event; others get a system.tokens_sealed event. Keyed on those audit events rather than on the
-        // migration, so an interrupted upgrade still seals on the next open.
-        let sealed: bool = conn.query_row(
+        conn.execute_batch(&authz_triggers())?;
+        let exists = |sql: &str| -> Result<bool> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
+        // Tokens from before schema 5 had no MAC, and nothing before schema 6 had an authorization seal: seal them
+        // once. Keyed on audit events rather than on the migration, so an interrupted upgrade still seals on the next
+        // open. Databases created with token MACs say so in their system.init event.
+        let tokens_sealed = exists(
             "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed'
                 OR (action = 'system.init' AND json_extract(detail, '$.tokens_sealed') = 1))",
-            [],
-            |r| r.get(0),
         )?;
-        if !sealed {
-            // A database writer could have removed the marker to get a planted row sealed: only seal over an intact
-            // chain. (Truncating the tail back past the marker is caught only by an exported anchor.)
+        let has_seal = exists("SELECT EXISTS (SELECT 1 FROM authz_seal)")?;
+        let ever_sealed = exists("SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'authz.sealed')")?;
+        // A seal that existed and is gone is tampering, not an upgrade: open anyway, so that `authz_problem` reports it,
+        // requests are refused and `server reseal` can recover.
+        if !has_seal && !ever_sealed {
+            // A database writer could have removed the markers to get planted rows sealed: only seal over an intact
+            // chain. (Truncating the tail back past a marker is caught only by an exported anchor.)
             let chain = audit::verify(&conn, &keys, None, None)?;
             if !chain.ok {
                 return Err(Error::integrity(format!(
-                    "audit chain is broken at event {:?}; refusing to seal token rows over it",
+                    "audit chain is broken at event {:?}; refusing to seal authorization rows over it",
                     chain.first_failure
                 )));
             }
             let tx = conn.transaction()?;
-            let n = seal_tokens(&tx, &keys, None, false)?;
-            audit::append(
-                &tx,
-                &keys,
-                now(),
-                "system",
-                "system.tokens_sealed",
-                "-",
-                "ok",
-                json!({"tokens": n}),
-            )?;
+            if !tokens_sealed {
+                let n = seal_tokens(&tx, &keys, None, false)?;
+                let detail = json!({"tokens": n});
+                audit::append(&tx, &keys, now(), "system", "system.tokens_sealed", "-", "ok", detail)?;
+            }
+            seal_authz(&tx, &keys, now(), json!({"initial": true}))?;
             tx.commit()?;
         }
+        Self::assemble(conn, keys)
+    }
+
+    /// `conn` has the authorization triggers installed.
+    fn assemble(conn: Connection, keys: Keyring) -> Result<Self> {
         Ok(Self {
             conn,
             keys,
             fixed_now: None,
             bypass: None,
             auth_failures: (0, 0, 0),
+            // No data_version is negative: the first request verifies the seal.
+            authz: (-1, false),
         })
+    }
+
+    /// Why the sealed authorization state does not verify (ADR-012), or `None` when it does.
+    pub fn authz_problem(&self) -> Result<Option<&'static str>> {
+        authz_problem(&self.conn, &self.keys)
+    }
+
+    /// Offline recovery after `authz_problem` reported tampering: accepts the current authorization rows as they are
+    /// and seals them, audited with the operator's reason. Review identities, grants and tokens first, or restore a
+    /// backup instead. Token rows that fail their own MAC stay refused.
+    pub fn reseal_authz(&mut self, reason: &str) -> Result<()> {
+        require_reason(reason)?;
+        let now = self.now();
+        let problem = authz_problem(&self.conn, &self.keys)?;
+        let tx = self.conn.transaction()?;
+        seal_authz(
+            &tx,
+            &self.keys,
+            now,
+            json!({"resealed_by_operator": true, "reason": reason, "problem": problem}),
+        )?;
+        tx.commit()?;
+        self.authz = (-1, false);
+        Ok(())
     }
 
     pub fn now(&self) -> Timestamp {
@@ -342,8 +370,10 @@ impl Service {
 
     pub fn authenticate(&mut self, token: &str) -> Result<Principal> {
         let now = self.now();
-        let found = self
-            .conn
+        // One read snapshot for the token row, the seal check and the grants: a write by another connection lands
+        // either before all three or after them.
+        let tx = self.conn.transaction()?;
+        let found = tx
             .query_row(
                 "SELECT t.id, t.identity, t.expires_at, t.revoked, i.kind, i.disabled, t.digest, t.mac
                  FROM tokens t JOIN identities i ON i.name = t.identity WHERE t.digest = ?1",
@@ -365,6 +395,7 @@ impl Service {
                 },
             )
             .optional()?;
+        check_authz(&tx, &self.keys, &mut self.authz)?;
         let reason = match &found {
             None => "unknown token",
             Some(None) => "token failed its integrity check",
@@ -374,9 +405,15 @@ impl Service {
             Some(Some(_)) => "",
         };
         // A row that fails its MAC names no one: its identity column is not trustworthy.
-        match found.flatten() {
+        let found = found.flatten();
+        let grants = match &found {
+            Some((_, name, ..)) if reason.is_empty() => store::grants_of(&tx, name)?,
+            _ => Vec::new(),
+        };
+        tx.commit()?;
+        match found {
             Some((id, name, _, _, kind, _)) if reason.is_empty() => Ok(Principal {
-                grants: store::grants_of(&self.conn, &name)?,
+                grants,
                 kind: IdentityKind::parse(&kind)?,
                 name,
                 token_id: id,
@@ -502,11 +539,9 @@ impl Service {
         let now = self.now();
         // IMMEDIATE takes the write lock up front: concurrent writers queue (busy timeout) instead of failing on
         // a read-to-write upgrade, so check-then-insert sequences see each other's commits.
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let result = f(&tx, &self.keys, now).and_then(|v| {
-            tx.commit()?;
+        let result = begin(&mut self.conn, &self.keys, &mut self.authz).and_then(|tx| {
+            let v = f(&tx, &self.keys, now)?;
+            commit(tx, &self.keys, now)?;
             Ok(v)
         });
         result.map_err(|e| {
@@ -844,9 +879,9 @@ impl Service {
         let secret = self.load(p, path, Action::List, "rotation.status")?;
         let path = secret.path;
         let now = self.now();
-        let tx = self.conn.transaction()?;
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
         refresh_rotation(&tx, &self.keys, now, path.as_str())?;
-        tx.commit()?;
+        commit(tx, &self.keys, now)?;
         let r = store::rotations(&self.conn, Some(path.as_str()), 1)?
             .pop()
             .ok_or_else(|| Error::not_found("rotation"))?;
@@ -1761,11 +1796,13 @@ impl Service {
                 tokens_failed.push(id);
             }
         }
+        let authz = authz_problem(&self.conn, &self.keys)?;
         Ok(IntegrityReport {
-            ok: failed.is_empty() && audit.ok && tokens_failed.is_empty(),
+            ok: failed.is_empty() && audit.ok && tokens_failed.is_empty() && authz.is_none(),
             versions_checked: checked,
             versions_failed: failed,
             tokens_failed,
+            authz,
             audit,
         })
     }
@@ -1784,11 +1821,12 @@ impl Service {
             Some(_) => return Err(Error::invalid("identity is disabled")),
             None => return Err(Error::not_found("identity")),
         }
-        let tx = self.conn.transaction()?;
+        // Refused over a tampered authorization state: sealing a new token would also seal the tampering.
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
         let t = insert_token(&tx, &self.keys, identity, "offline recovery token", expires_at)?;
         let detail = json!({"token": t.id, "expires_at": t.expires_at, "offline": true});
         audit::append(&tx, &self.keys, now, "system", "token.create", identity, "ok", detail)?;
-        tx.commit()?;
+        commit(tx, &self.keys, now)?;
         Ok(t)
     }
 
@@ -1799,9 +1837,8 @@ impl Service {
     /// the old one.
     pub fn rotate_master_key(&mut self) -> Result<RekeyReport> {
         let now = self.now();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Verifies the authorization seal under the old key first: re-sealing must not legitimize tampering.
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
         let before = audit::verify(&tx, &self.keys, None, None)?;
         if !before.ok {
             return Err(Error::integrity(format!(
@@ -1845,7 +1882,8 @@ impl Service {
             json!({"new_key_id": active, "versions_rewrapped": rows.len(), "events_rechained": events, "tokens_resealed": tokens,
                    "previous_head_seq": before.head_seq, "previous_head_mac": before.head_mac}),
         )?;
-        tx.commit()?;
+        seal_authz(&tx, &self.keys, now, json!({}))?;
+        commit(tx, &self.keys, now)?;
         Ok(RekeyReport {
             new_key_id: active,
             versions_rewrapped: rows.len(),
@@ -1882,9 +1920,7 @@ impl Service {
     /// consumers still pending. Revokes nothing: that stays an operator decision (`complete --force`).
     pub fn sweep_deadlines(&mut self) -> Result<usize> {
         let now = self.now();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
         let paths: Vec<String> = tx
             .prepare(
                 "SELECT path FROM rotations WHERE state IN ('staged', 'adopting', 'adopted')
@@ -1919,7 +1955,7 @@ impl Service {
             )?;
             reported += 1;
         }
-        tx.commit()?;
+        commit(tx, &self.keys, now)?;
         Ok(reported)
     }
 
@@ -1944,6 +1980,8 @@ pub struct IntegrityReport {
     pub versions_failed: Vec<String>,
     /// Token rows whose MAC does not verify: planted or altered in the database file. They are refused.
     pub tokens_failed: Vec<i64>,
+    /// Why the authorization seal does not verify (ADR-012); `None` when it does.
+    pub authz: Option<&'static str>,
     pub audit: audit::Verification,
 }
 
@@ -1999,6 +2037,167 @@ fn seal_tokens(conn: &Connection, keys: &Keyring, only: Option<i64>, check: bool
         n += 1;
     }
     Ok(n)
+}
+
+// ----- authorization seal (ADR-012) ---------------------------------------------------------------------------
+
+/// The rows that decide who may do what. Sealed together, so a database writer without the master key can neither
+/// change one nor put back an older copy of one (that would need the newer seal's audit event removed too).
+const AUTHZ_ROWS: &[&str] = &[
+    "SELECT 'identity', name, kind, disabled FROM identities ORDER BY name",
+    "SELECT 'grant', id, identity, actions, path, environment, expires_at FROM grants ORDER BY id",
+    "SELECT 'token', id, identity, digest, expires_at, revoked FROM tokens ORDER BY id",
+    "SELECT 'approval', id, path, operation, version, reason, requested_by, state, expires_at, decided_by, rotation_id
+     FROM approvals ORDER BY id",
+    "SELECT 'protected', path FROM secrets WHERE approval_required ORDER BY path",
+];
+
+/// Connection-local triggers that flag any change to those rows, so every commit that made one re-seals, whichever
+/// operation it was. Another connection does not have them: what it changes stays unsealed and fails the check.
+fn authz_triggers() -> String {
+    let mut sql = String::from("CREATE TEMP TABLE authz_dirty (x INTEGER PRIMARY KEY);\n");
+    let flag = "BEGIN INSERT OR IGNORE INTO authz_dirty VALUES (1); END;\n";
+    for table in ["identities", "grants", "tokens", "approvals"] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            sql += &format!("CREATE TEMP TRIGGER authz_{table}_{event} AFTER {event} ON main.{table} {flag}");
+        }
+    }
+    sql +=
+        &format!("CREATE TEMP TRIGGER authz_protect_i AFTER INSERT ON main.secrets WHEN new.approval_required {flag}");
+    sql += &format!("CREATE TEMP TRIGGER authz_protect_u AFTER UPDATE OF approval_required ON main.secrets {flag}");
+    sql +=
+        &format!("CREATE TEMP TRIGGER authz_protect_d AFTER DELETE ON main.secrets WHEN old.approval_required {flag}");
+    sql
+}
+
+/// The canonical text the seal covers: a version line, the seal's audit sequence number, then one JSON array per row.
+fn authz_state(conn: &Connection, seq: i64) -> Result<String> {
+    use rusqlite::types::ValueRef;
+    let mut out = format!("secretflow/authz/v1\n{seq}\n");
+    for sql in AUTHZ_ROWS {
+        let mut st = conn.prepare_cached(sql)?;
+        let n = st.column_count();
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let mut cols = Vec::with_capacity(n);
+            for i in 0..n {
+                cols.push(match r.get_ref(i)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(v) => v.into(),
+                    ValueRef::Text(t) => std::str::from_utf8(t)
+                        .map_err(|_| Error::integrity("an authorization row is not valid UTF-8"))?
+                        .into(),
+                    // STRICT tables cannot hold these in the sealed columns.
+                    ValueRef::Real(_) | ValueRef::Blob(_) => {
+                        return Err(Error::integrity("an authorization row has an unexpected type"));
+                    }
+                });
+            }
+            out.push_str(&Value::Array(cols).to_string());
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// Seals the current authorization state inside the caller's transaction: an `authz.sealed` audit event carrying
+/// the MAC, and the seal row pointing at that event.
+fn seal_authz(tx: &Connection, keys: &Keyring, now: Timestamp, mut detail: Value) -> Result<()> {
+    let seq = audit::head_seq(tx)? + 1;
+    let mac = keys.authz_mac(&authz_state(tx, seq)?);
+    detail["seal"] = crypto::hex(&mac).into();
+    if audit::append(tx, keys, now, "system", "authz.sealed", "-", "ok", detail)? != seq {
+        return Err(Error::internal("the audit sequence moved while sealing"));
+    }
+    tx.execute(
+        "INSERT INTO authz_seal (id, seq, mac) VALUES (1, ?1, ?2)
+         ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, mac = excluded.mac",
+        params![seq, mac],
+    )?;
+    tx.execute("DELETE FROM authz_dirty", [])?;
+    Ok(())
+}
+
+fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static str>> {
+    let seal: Option<(i64, Vec<u8>)> = conn
+        .query_row("SELECT seq, mac FROM authz_seal WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((seq, mac)) = seal else {
+        return Ok(Some("the authorization seal is missing"));
+    };
+    if !keys.authz_mac_matches(&authz_state(conn, seq)?, &mac) {
+        return Ok(Some(
+            "identities, grants, tokens, approvals or secret protection were changed outside SecretFlow",
+        ));
+    }
+    let event: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT action, json_extract(detail, '$.seal') FROM audit WHERE seq = ?1",
+            [seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if event != Some(("authz.sealed".into(), Some(crypto::hex(&mac)))) {
+        return Ok(Some("the authorization seal does not match its audit event"));
+    }
+    // Putting back an older seal (with the rows it covered) needs every later seal event gone: the chain from the
+    // seal on must verify and contain no newer seal. Only truncating the whole tail gets past this, and an exported
+    // audit anchor catches that (ADR-007).
+    if !audit::verify_from(conn, keys, seq)?.ok {
+        return Ok(Some("the audit chain after the authorization seal does not verify"));
+    }
+    let newer: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit WHERE seq > ?1 AND action = 'authz.sealed')",
+        [seq],
+        |r| r.get(0),
+    )?;
+    if newer {
+        return Ok(Some("the authorization state was rolled back to an older seal"));
+    }
+    Ok(None)
+}
+
+/// Re-verifies the seal only when another connection has committed since the last check: this connection's own
+/// commits re-seal, so they do not change `data_version` and need no check. A failed check stays failed until the
+/// data changes again.
+fn check_authz(conn: &Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    if version != seen.0 {
+        let problem = authz_problem(conn, keys)?;
+        if let Some(p) = problem {
+            eprintln!("secretflow: authorization integrity check failed: {p}");
+        }
+        *seen = (version, problem.is_none());
+    }
+    if seen.1 {
+        Ok(())
+    } else {
+        Err(Error::new(
+            Kind::Integrity,
+            "authz_tampered",
+            "the authorization state failed its integrity check; restore a backup, or review it and re-seal \
+             (`secretflow server check`, docs/operations.md)",
+        ))
+    }
+}
+
+/// A write transaction (IMMEDIATE: it holds the write lock) over a verified authorization state.
+fn begin<'c>(conn: &'c mut Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Result<rusqlite::Transaction<'c>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    check_authz(&tx, keys, seen)?;
+    Ok(tx)
+}
+
+/// Commits, re-sealing first if the transaction changed the authorization state.
+fn commit(tx: rusqlite::Transaction, keys: &Keyring, now: Timestamp) -> Result<()> {
+    let dirty: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM authz_dirty)", [], |r| r.get(0))?;
+    if dirty {
+        seal_authz(&tx, keys, now, json!({}))?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// The promote step: staged → current, current → previous.

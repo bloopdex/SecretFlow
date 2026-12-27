@@ -1375,6 +1375,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "rcgen",
+ "rusqlite",
  "rustls",
  "secretflow-client",
  "secretflow-core",

@@ -61,11 +61,38 @@ pub fn verify(
     expect_seq: Option<i64>,
     expect_mac: Option<&str>,
 ) -> Result<Verification> {
-    let mut st =
-        conn.prepare("SELECT seq, at, actor, action, target, outcome, detail, key_id, mac FROM audit ORDER BY seq")?;
-    let mut rows = st.query([])?;
-    let mut prev: Vec<u8> = Vec::new();
-    let mut expected = 1;
+    verify_range(conn, keys, 1, expect_seq, expect_mac)
+}
+
+/// Verifies the chain from event `from` to the head. The stored MAC of event `from - 1` is taken as the first link:
+/// this proves the events from `from` on were neither edited, removed nor reordered, not that the earlier ones were not.
+pub fn verify_from(conn: &Connection, keys: &Keyring, from: i64) -> Result<Verification> {
+    verify_range(conn, keys, from.max(1), None, None)
+}
+
+pub fn head_seq(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM audit", [], |r| r.get(0))?)
+}
+
+fn verify_range(
+    conn: &Connection,
+    keys: &Keyring,
+    from: i64,
+    expect_seq: Option<i64>,
+    expect_mac: Option<&str>,
+) -> Result<Verification> {
+    let mut prev: Vec<u8> = if from > 1 {
+        conn.query_row("SELECT mac FROM audit WHERE seq = ?1", [from - 1], |r| r.get(0))
+            .optional()?
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut st = conn.prepare(
+        "SELECT seq, at, actor, action, target, outcome, detail, key_id, mac FROM audit WHERE seq >= ?1 ORDER BY seq",
+    )?;
+    let mut rows = st.query([from])?;
+    let mut expected = from;
     let fail = |seq: i64, why: &str| (Some(seq), Some(why.to_owned()));
     let mut failure = (None, None);
     while let Some(r) = rows.next()? {

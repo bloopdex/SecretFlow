@@ -106,6 +106,8 @@ pub struct Keyring {
     audit_keys: Vec<Zeroizing<[u8; KEY_LEN]>>,
     /// Token row MAC keys, active first.
     token_keys: Vec<Zeroizing<[u8; KEY_LEN]>>,
+    /// Authorization-seal keys (ADR-012), active first.
+    authz_keys: Vec<Zeroizing<[u8; KEY_LEN]>>,
 }
 
 impl fmt::Debug for Keyring {
@@ -140,6 +142,7 @@ impl Keyring {
                 .collect(),
             audit_keys: all.iter().map(|m| derive(m, "secretflow/audit/v1")).collect(),
             token_keys: all.iter().map(|m| derive(m, "secretflow/token/v1")).collect(),
+            authz_keys: all.iter().map(|m| derive(m, "secretflow/authz/v1")).collect(),
         }
     }
 
@@ -219,6 +222,18 @@ impl Keyring {
         self.token_keys
             .iter()
             .any(|k| token_hmac(&**k, row).verify_slice(mac).is_ok())
+    }
+
+    /// HMAC-SHA256 of the canonical authorization state (ADR-012), with the active authorization key.
+    pub fn authz_mac(&self, state: &str) -> Vec<u8> {
+        token_hmac(&*self.authz_keys[0], state).finalize().into_bytes().to_vec()
+    }
+
+    /// Constant-time check against every loaded key (an older one during master-key rotation).
+    pub fn authz_mac_matches(&self, state: &str, mac: &[u8]) -> bool {
+        self.authz_keys
+            .iter()
+            .any(|k| token_hmac(&**k, state).verify_slice(mac).is_ok())
     }
 
     /// Constant-time check. False for an unknown key id.
@@ -380,6 +395,15 @@ mod tests {
         assert!(r.token_mac_matches("token/v1\n1\nalice", &m));
         assert!(!r.token_mac_matches("token/v1\n1\nmallory", &m));
         assert!(!Keyring::new(&MasterKey::generate(), &[]).token_mac_matches("token/v1\n1\nalice", &m));
+    }
+
+    #[test]
+    fn authz_seal_key_is_separate_from_the_token_key() {
+        let r = ring();
+        let m = r.authz_mac("state");
+        assert!(r.authz_mac_matches("state", &m));
+        assert!(!r.authz_mac_matches("state2", &m));
+        assert!(!r.token_mac_matches("state", &m));
     }
 
     #[test]

@@ -160,6 +160,15 @@ enum ServerCmd {
         #[arg(long)]
         ttl_seconds: Option<i64>,
     },
+    /// Offline recovery (server stopped) after `server check` reports a broken authorization seal: accept the current
+    /// identities, grants, tokens, approvals and protection as they are, and seal them. Audited with the reason.
+    /// Review them first, or restore a backup instead. Token rows that fail their own MAC stay refused.
+    Reseal {
+        #[command(flatten)]
+        loc: DataLoc,
+        #[arg(long)]
+        reason: String,
+    },
     /// Replace the master key (server stopped): writes a new key file, re-wraps every data key and re-chains the
     /// audit log in one transaction. --master-key-file names the current key.
     RotateMasterKey {
@@ -1516,6 +1525,14 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 _ => None,
             };
             let mut svc = loc.open()?;
+            if let Some(p) = svc.authz_problem()? {
+                return Err(CliError::new(
+                    exit::FAILED,
+                    format!(
+                        "refusing to start: {p}. Restore a backup, or review identities, grants and tokens and run                          `secretflow server reseal --reason ...` (docs/operations.md)"
+                    ),
+                ));
+            }
             svc.record_system_event(
                 "system.start",
                 json!({"listen": listen.to_string(), "tls": tls.is_some(), "version": env!("CARGO_PKG_VERSION")}),
@@ -1540,13 +1557,14 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             out.show(&v, |_| {
                 format!(
                     "{}: {} versions opened, {} failed; audit chain {} ({} events); {} token rows failed their \
-                     integrity check",
+                     integrity check; authorization seal {}",
                     if r.ok { "OK" } else { "FAILED" },
                     r.versions_checked,
                     r.versions_failed.len(),
                     if r.audit.ok { "intact" } else { "BROKEN" },
                     r.audit.events,
-                    r.tokens_failed.len()
+                    r.tokens_failed.len(),
+                    r.authz.map_or("intact".to_owned(), |p| format!("BROKEN ({p})"))
                 )
             });
             if r.ok {
@@ -1566,6 +1584,19 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 eprintln!("recovery token for '{identity}' (shown once):");
                 println!("{}", t.token.as_str());
             }
+            Ok(())
+        }
+        ServerCmd::Reseal { loc, reason } => {
+            let mut svc = loc.open()?;
+            let before = svc.authz_problem()?;
+            svc.reseal_authz(reason)?;
+            out.show(&json!({"resealed": true, "problem_before": before}), |_| {
+                format!(
+                    "authorization state sealed (before: {}). Run `secretflow server check`: token rows that fail \
+                     their own MAC are still refused; use `server issue-token` for those identities.",
+                    before.unwrap_or("intact")
+                )
+            });
             Ok(())
         }
         ServerCmd::RotateMasterKey {

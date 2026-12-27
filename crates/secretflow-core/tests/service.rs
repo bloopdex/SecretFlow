@@ -403,11 +403,14 @@ fn audit_chain_detects_tampering_and_wrong_keys() {
     let head = v.head_seq;
 
     let conn = rusqlite::Connection::open(&e.db).unwrap();
+    let actor: String = conn
+        .query_row("SELECT actor FROM audit WHERE seq = 2", [], |r| r.get(0))
+        .unwrap();
     conn.execute("UPDATE audit SET actor = 'mallory' WHERE seq = 2", [])
         .unwrap();
     let v = e.svc.audit_verify(&e.admin, None, None).unwrap();
     assert_eq!((v.ok, v.first_failure), (false, Some(2)));
-    conn.execute("UPDATE audit SET actor = 'root' WHERE seq = 2", [])
+    conn.execute("UPDATE audit SET actor = ?1 WHERE seq = 2", [actor])
         .unwrap();
     assert!(e.svc.audit_verify(&e.admin, None, None).unwrap().ok);
 
@@ -429,6 +432,8 @@ fn audit_chain_detects_tampering_and_wrong_keys() {
     let c3 = rusqlite::Connection::open(&e3.db).unwrap();
     let mut svc3 = Service::open(&e3.db, e3.keyring()).unwrap();
     svc3.create_identity(&e3.admin, "x", IdentityKind::User).unwrap();
+    // The newest event must not be an authz.sealed one: removing that is caught by the seal itself (ADR-012).
+    svc3.record_system_event("test.marker", serde_json::json!({})).unwrap();
     for (seq, mac) in [(Some(0), None), (None, Some("00"))] {
         assert_eq!(
             svc3.audit_verify(&e3.admin, seq, mac).unwrap_err().code,
@@ -868,19 +873,134 @@ fn tokens_cannot_outlive_their_issuer_or_probe_other_identities() {
 }
 
 #[test]
-fn a_database_writer_cannot_plant_or_alter_tokens() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("sf.db");
-    let mk = MasterKey::generate();
-    let (mut svc, root) = Service::init(&db, Keyring::new(&mk, &[]), "root").unwrap();
-    let admin = svc.authenticate(&root.token).unwrap();
-    let short = svc.create_token(&admin, "root", Some(60), "short").unwrap();
-    let revoked = svc.create_token(&admin, "root", None, "revoked").unwrap();
-    svc.revoke_token(&admin, revoked.id).unwrap();
-    let raw = rusqlite::Connection::open(&db).unwrap();
+fn a_database_writer_cannot_change_authorization() {
+    // ADR-012. Each edit below is what a writer of the database file can do without the master key. Every one makes
+    // the next request fail closed; putting the row back exactly as it was restores service.
+    let mut e = Env::new();
+    e.create("app/db", VALUE);
+    let reader = e.identity("reader", IdentityKind::Service, &[(&[Action::List], "app/**", None)]);
+    let reader_token = e.svc.create_token(&e.admin, "reader", None, "reader").unwrap();
+    let revoked = e.svc.create_token(&e.admin, "reader", None, "to revoke").unwrap();
+    e.svc.revoke_token(&e.admin, revoked.id).unwrap();
+    e.svc.protect(&e.admin, "app/db").unwrap();
+    assert_eq!(e.svc.authz_problem().unwrap(), None);
+    let raw = rusqlite::Connection::open(&e.db).unwrap();
     let sql = |s: &str| raw.execute_batch(s).unwrap();
+    let tampered = |e: &mut Env, token: &str, why: &str| {
+        let code = e.svc.authenticate(token).err().map(|x| x.code);
+        assert_eq!(code, Some("authz_tampered"), "{why}");
+    };
 
-    // A planted row (the digest of a token the writer chose), even with another row's MAC copied over.
+    // Widening one's own grants: refused at authentication, and for a principal authenticated before.
+    sql(
+        "INSERT INTO grants (identity, actions, path, created_by, created_at) VALUES ('reader', 'admin', '**', 'x', 0)",
+    );
+    tampered(&mut e, &reader_token.token, "case 1");
+    // A principal authenticated before keeps the grants it had; any write, even the admin's, is refused.
+    assert_eq!(
+        e.svc.fetch_value(&reader, "app/db", None).unwrap_err().code,
+        "forbidden"
+    );
+    assert_eq!(
+        e.svc.fetch_value(&e.admin, "app/db", None).unwrap_err().code,
+        "authz_tampered"
+    );
+    assert_eq!(
+        e.svc
+            .create_identity(&e.admin, "later", IdentityKind::User)
+            .unwrap_err()
+            .code,
+        "authz_tampered",
+        "nothing is written, so nothing is sealed over the tampering"
+    );
+    assert!(e.svc.check_integrity().unwrap().authz.is_some());
+    sql("DELETE FROM grants WHERE created_by = 'x'");
+    let p = e.svc.authenticate(&reader_token.token).unwrap();
+    assert_eq!(
+        e.svc.fetch_value(&p, "app/db", None).unwrap_err().code,
+        "forbidden",
+        "only list, as granted"
+    );
+
+    for (edit, undo) in [
+        (
+            "UPDATE grants SET path = '**' WHERE identity = 'reader'",
+            "UPDATE grants SET path = 'app/**' WHERE identity = 'reader'",
+        ),
+        (
+            "UPDATE identities SET kind = 'user' WHERE name = 'reader'",
+            "UPDATE identities SET kind = 'service' WHERE name = 'reader'",
+        ),
+        (
+            "UPDATE identities SET disabled = 1 WHERE name = 'root'",
+            "UPDATE identities SET disabled = 0 WHERE name = 'root'",
+        ),
+        (
+            "UPDATE tokens SET revoked = 0 WHERE description = 'to revoke'",
+            "UPDATE tokens SET revoked = 1 WHERE description = 'to revoke'",
+        ),
+        (
+            "UPDATE tokens SET expires_at = 1 WHERE description = 'reader'",
+            "UPDATE tokens SET expires_at = NULL WHERE description = 'reader'",
+        ),
+        (
+            "UPDATE secrets SET approval_required = 0",
+            "UPDATE secrets SET approval_required = 1",
+        ),
+        (
+            "INSERT INTO approvals (id, path, operation, reason, requested_by, state, created_at, expires_at)
+             VALUES (99, 'app/db', 'secret.revoke', 'x', 'root', 'pending', 0, 9999999999)",
+            "DELETE FROM approvals WHERE id = 99",
+        ),
+    ] {
+        sql(edit);
+        tampered(&mut e, &reader_token.token, edit);
+        sql(undo);
+        assert!(e.svc.authenticate(&reader_token.token).is_ok(), "after undoing: {edit}");
+    }
+
+    // Rollback: an older copy of the rows with the seal that covered them. The newer seal event gives it away.
+    sql("CREATE TABLE old_tokens AS SELECT * FROM tokens; CREATE TABLE old_seal AS SELECT * FROM authz_seal;");
+    let before = e.svc.audit_verify(&e.admin, None, None).unwrap();
+    e.svc.revoke_token(&e.admin, reader_token.id).unwrap();
+    e.svc.fetch_value(&e.admin, "app/db", None).unwrap(); // later activity: the newer seal is not the last event
+    let anchor = e.svc.audit_verify(&e.admin, None, None).unwrap();
+    sql("DELETE FROM tokens; INSERT INTO tokens SELECT * FROM old_tokens;
+         DELETE FROM authz_seal; INSERT INTO authz_seal SELECT * FROM old_seal;");
+    tampered(&mut e, &reader_token.token, "case 3");
+    assert_eq!(
+        e.svc.authz_problem().unwrap(),
+        Some("the authorization state was rolled back to an older seal")
+    );
+    // Removing only the newer seal events breaks the chain after the old seal.
+    sql("DELETE FROM audit WHERE seq > (SELECT seq FROM old_seal) AND action = 'authz.sealed'");
+    tampered(&mut e, &reader_token.token, "case 4");
+    // Truncating the whole tail back to the old seal is the documented limit: only an exported anchor catches it.
+    sql(&format!("DELETE FROM audit WHERE seq > {}", before.head_seq));
+    assert!(e.svc.authenticate(&reader_token.token).is_ok());
+    let v = e
+        .svc
+        .audit_verify(&e.admin, Some(anchor.head_seq), Some(&anchor.head_mac))
+        .unwrap();
+    assert!(!v.ok, "the anchor shows the truncation");
+
+    // A removed seal is reported, not mistaken for an upgrade.
+    sql("DELETE FROM authz_seal");
+    tampered(&mut e, &reader_token.token, "case 5");
+    assert_eq!(
+        e.svc.authz_problem().unwrap(),
+        Some("the authorization seal is missing")
+    );
+}
+
+#[test]
+fn an_operator_reseal_does_not_legitimize_planted_tokens() {
+    let mut e = Env::new();
+    let root = e.svc.create_token(&e.admin, "root", None, "second").unwrap();
+    let revoked = e.svc.create_token(&e.admin, "root", None, "revoked").unwrap();
+    e.svc.revoke_token(&e.admin, revoked.id).unwrap();
+    let raw = rusqlite::Connection::open(&e.db).unwrap();
+    // A planted row (the digest of a token the writer chose) with another row's MAC copied over, and an un-revoke.
     let planted = "sft_planted-by-a-database-writer";
     let digest = secretflow_core::crypto::token_digest(planted);
     raw.execute(
@@ -889,42 +1009,96 @@ fn a_database_writer_cannot_plant_or_alter_tokens() {
         rusqlite::params![digest, root.id],
     )
     .unwrap();
-    assert_eq!(svc.authenticate(planted).unwrap_err().code, "unauthenticated");
-    // Extending a token, or un-revoking one.
-    sql(&format!("UPDATE tokens SET expires_at = NULL WHERE id = {}", short.id));
-    assert_eq!(svc.authenticate(&short.token).unwrap_err().code, "unauthenticated");
-    sql(&format!("UPDATE tokens SET revoked = 0 WHERE id = {}", revoked.id));
-    assert_eq!(svc.authenticate(&revoked.token).unwrap_err().code, "unauthenticated");
-    assert!(svc.authenticate(&root.token).is_ok());
-    drop(svc);
+    raw.execute("UPDATE tokens SET revoked = 0 WHERE id = ?1", [revoked.id])
+        .unwrap();
+    assert_eq!(e.svc.authenticate(&root.token).unwrap_err().code, "authz_tampered");
+    assert_eq!(e.svc.reseal_authz("  ").unwrap_err().code, "invalid_request");
+    e.svc.reseal_authz("reviewed after an incident").unwrap();
+    // The seal accepts the rows; each token row still needs its own MAC.
+    assert!(e.svc.authenticate(&root.token).is_ok());
+    assert_eq!(e.svc.authenticate(planted).unwrap_err().code, "unauthenticated");
+    assert_eq!(e.svc.authenticate(&revoked.token).unwrap_err().code, "unauthenticated");
+    let report = e.svc.check_integrity().unwrap();
+    assert!(!report.ok && report.authz.is_none() && report.tokens_failed.len() == 2);
+    let events = e.svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    assert!(events.iter().any(|a| a.action == "authz.sealed"
+        && a.detail["resealed_by_operator"] == true
+        && a.detail["problem"].is_string()));
+}
 
-    // Upgrading from schema 4 seals existing tokens once; replaying the upgrade does not seal a planted row.
-    // A schema-4 database: no MAC column, and an init event without the tokens_sealed flag (re-chained with the key).
-    let downgrade = "ALTER TABLE tokens DROP COLUMN mac; PRAGMA user_version = 4;";
-    sql(&format!(
-        "DELETE FROM tokens WHERE digest = '{digest}'; {downgrade}
-         UPDATE audit SET detail = json_remove(detail, '$.tokens_sealed') WHERE action = 'system.init';"
-    ));
-    secretflow_core::audit::rechain(&raw, &Keyring::new(&mk, &[])).unwrap();
+#[test]
+fn upgrading_a_1_0_database_seals_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sf.db");
+    let mk = MasterKey::generate();
+    let keys = || Keyring::new(&mk, &[]);
+    let (mut svc, root) = Service::init(&db, keys(), "root").unwrap();
+    let admin = svc.authenticate(&root.token).unwrap();
+    svc.create_identity(&admin, "ci", IdentityKind::Service).unwrap();
+    drop(svc);
+    // A schema-4 database, as 0.x left it: no token MACs, no seal, and audit events without either marker.
+    let downgrade = "DROP TABLE authz_seal; ALTER TABLE tokens DROP COLUMN mac; PRAGMA user_version = 4;";
+    let legacy = |extra: &str| {
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute_batch(&format!(
+            "{downgrade} {extra}
+             CREATE TABLE t AS SELECT * FROM audit WHERE action <> 'authz.sealed';
+             DELETE FROM audit;
+             INSERT INTO audit SELECT row_number() OVER (ORDER BY seq), at, actor, action, target, outcome, detail,
+                 key_id, mac FROM t;
+             DROP TABLE t;"
+        ))
+        .unwrap();
+        secretflow_core::audit::rechain(&raw, &keys()).unwrap();
+    };
+    legacy("UPDATE audit SET detail = json_remove(detail, '$.tokens_sealed') WHERE action = 'system.init';");
     // The wrong key changes nothing, so a later open with the right key still seals.
     let wrong = Keyring::new(&MasterKey::generate(), &[]);
     assert_eq!(Service::open(&db, wrong).unwrap_err().code, "wrong_master_key");
+    let raw = rusqlite::Connection::open(&db).unwrap();
     assert_eq!(secretflow_core::store::schema_version(&raw).unwrap(), 4);
-    let mut svc = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
-    assert!(svc.authenticate(&root.token).is_ok(), "tokens survive the upgrade");
+    drop(raw);
+    let mut svc = Service::open(&db, keys()).unwrap();
+    assert_eq!(svc.authz_problem().unwrap(), None);
+    let admin = svc.authenticate(&root.token).expect("tokens survive the upgrade");
+    let initial: Vec<_> = svc
+        .audit_list(&admin, 0, 1000, None)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.action == "system.tokens_sealed" || a.detail["initial"] == true)
+        .collect();
+    assert_eq!(initial.len(), 2, "{initial:?}");
+    assert_eq!(
+        Service::open(&db, keys())
+            .unwrap()
+            .audit_list(&admin, 0, 1000, None)
+            .unwrap()
+            .len(),
+        svc.audit_list(&admin, 0, 1000, None).unwrap().len(),
+        "a second open seals nothing"
+    );
     drop(svc);
-    // A fresh connection: the first one's cached schema predates the upgrade.
-    rusqlite::Connection::open(&db).unwrap().execute_batch(&format!(
-        "{downgrade} INSERT INTO tokens (identity, digest, description, created_at) VALUES ('root', '{digest}', 'x', 0);"
-    ))
-    .unwrap();
-    let mut svc = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
+
+    // Replaying the downgrade (seal gone, MACs wiped, a planted row) is not an upgrade: the markers are still in
+    // the log. Everything is refused; the operator can re-seal, and then only a recovery token gets in.
+    let planted = "sft_planted-by-a-database-writer";
+    let digest = secretflow_core::crypto::token_digest(planted);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "{downgrade} INSERT INTO tokens (identity, digest, description, created_at) VALUES ('root', '{digest}', 'x', 0);"
+        ))
+        .unwrap();
+    let mut svc = Service::open(&db, keys()).unwrap();
+    assert_eq!(svc.authz_problem().unwrap(), Some("the authorization seal is missing"));
+    assert_eq!(svc.authenticate(&root.token).unwrap_err().code, "authz_tampered");
+    assert_eq!(svc.recovery_token("root", Some(60)).unwrap_err().code, "authz_tampered");
+    svc.reseal_authz("restored by hand").unwrap();
     assert_eq!(svc.authenticate(planted).unwrap_err().code, "unauthenticated");
-    // Wiping the MACs locks everyone out (fail closed); the check names the rows; offline recovery gets back in.
     assert_eq!(svc.authenticate(&root.token).unwrap_err().code, "unauthenticated");
     let report = svc.check_integrity().unwrap();
     assert!(
-        !report.ok && report.tokens_failed.len() == 4,
+        !report.ok && report.tokens_failed.len() == 2,
         "{:?}",
         report.tokens_failed
     );

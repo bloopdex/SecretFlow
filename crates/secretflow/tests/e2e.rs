@@ -364,6 +364,32 @@ fn full_lifecycle_over_http() {
         .unwrap();
     assert!(c.status.success() && String::from_utf8_lossy(&c.stdout).starts_with("OK"));
 
+    // An edit made to the database file directly (ADR-012), here an operator disabling an identity by hand: check
+    // reports it, the server refuses to start, and an audited re-seal after review accepts it.
+    let server_cmd = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("server")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data)
+            .output()
+            .unwrap()
+    };
+    rusqlite::Connection::open(data.join("secretflow.db"))
+        .unwrap()
+        .execute_batch("UPDATE identities SET disabled = 1 WHERE name = 'api'")
+        .unwrap();
+    let c = server_cmd(&["check"]);
+    assert!(!c.status.success() && String::from_utf8_lossy(&c.stdout).contains("authorization seal BROKEN"));
+    let run = server_cmd(&["run", "--listen", "127.0.0.1:0"]);
+    assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains("refusing to start"));
+    assert!(
+        server_cmd(&["reseal", "--reason", "api disabled by hand during an incident"])
+            .status
+            .success()
+    );
+    assert!(server_cmd(&["check"]).status.success());
+
     // Master-key rotation: afterwards only the new key opens the data; a failed attempt leaves no new key file behind.
     let new_key = dir.path().join("new.key");
     let rk = Command::new(BIN)

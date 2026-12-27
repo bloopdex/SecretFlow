@@ -31,5 +31,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
