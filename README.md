@@ -5,8 +5,8 @@ applications, like other secret managers do. What it adds is the **consumer regi
 fetched or acknowledged which version of each secret. A rotation does not revoke the old credential until every
 registered consumer has moved to the new one, unless an operator forces it with a recorded reason.
 
-> **Status: 1.0.0 released; 1.1.0 (sealed authorization state, Windows ACLs) in preparation.** See
-> [CHANGELOG.md](CHANGELOG.md). From 1.0.0 the API, CLI, storage format and SDKs follow [docs/compatibility.md](docs/compatibility.md).
+> **Status: 1.1.0 released** (sealed authorization state, Windows ACLs, independent-review fixes): see
+> [CHANGELOG.md](CHANGELOG.md). Upgrading from 1.0: docs/operations.md (Upgrades). From 1.0.0 the API, CLI, storage format and SDKs follow [docs/compatibility.md](docs/compatibility.md).
 > See [docs/roadmap.md](docs/roadmap.md) and [docs/limitations.md](docs/limitations.md).
 
 ## The problem

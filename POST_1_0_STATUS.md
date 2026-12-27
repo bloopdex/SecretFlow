@@ -14,6 +14,7 @@ Progress and evidence for the post-1.0 phase. Plan: POST_1_0_ROADMAP.md. Startin
 | `a979315` | Docs, operator walkthrough, benchmarks |
 | `adea8c9` | Windows ACL: remove explicit entries for other principals (found by Windows CI); Unix clippy |
 | `8942422` | 1.1.0 version bump, naming recommendation, proposals |
+| `8759019` | Test for the pending-approval cap; this file; handoff. **Tagged `v1.1.0`** |
 
 ## CI evidence
 
@@ -23,6 +24,26 @@ Progress and evidence for the post-1.0 phase. Plan: POST_1_0_ROADMAP.md. Startin
 | 52146442340 | `0639240` | **failed on Windows**: explicit ACEs survived `restrict` (fixed in `adea8c9`) |
 | 52150731708 | `a979315` | **failed**: the same Windows issue, plus a Unix-only clippy warning (fixed in `adea8c9`) |
 | 52151186722 | `adea8c9` | success: lint, test on ubuntu-24.04 / windows-2025 / macos-15, sdk-typescript, supply-chain, secrets-scan |
+| 52154028221 | `8942422` | release dry run (workflow_dispatch): checks, CI, three builds, checksums, notes: success |
+| 52154258016 | `8759019` | success on all jobs and OSes |
+| 52154876886 | tag `v1.1.0` | release: CI, three builds, checksums, GitHub release: success |
+
+## Release 1.1.0
+
+- https://github.com/bloopdex/SecretFlow/releases/tag/v1.1.0. Published 2026-12-27T18:55:08Z; Latest; not a draft or
+  prerelease. Annotated tag on `8759019`.
+- Assets, with the sha256 GitHub records:
+  - `secretflow-1.1.0-x86_64-unknown-linux-gnu.tar.gz` (`ae37e135…`);
+  - `secretflow-1.1.0-aarch64-apple-darwin.tar.gz` (`d21d340b…`);
+  - `secretflow-1.1.0-x86_64-pc-windows-msvc.zip` (`6bb7e750…`);
+  - `SHA256SUMS`.
+- Published-artifact check, done locally:
+  - the Windows zip was downloaded into an empty directory and checked against `SHA256SUMS` (OK);
+  - it reports `secretflow 1.1.0`;
+  - the operator walkthrough passed 61/61 with the **published** binary, including the 1.0.0 → 1.1 upgrade, with no
+    token or value in the log.
+
+  The Linux and macOS archives were built and tested by the release run, but were not run outside CI.
 
 Every test runs, none is skipped or ignored. No scanner finding was suppressed to get green. The CodeQL dismissals
 below were each assessed and given a written reason.

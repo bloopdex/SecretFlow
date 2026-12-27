@@ -19,9 +19,21 @@ and evidence are in POST_1_0_STATUS.md. Versioning rules for the phase:
 | 8 | Naming: alternatives and a recommendation | owner decision | recommendation written |
 | 9 | Proposals: external anchor, OIDC, dynamic PostgreSQL, signed records | later 1.x | written, not implemented |
 | 10 | Documentation matches the implementation | 1.1.0 | done |
-| 11 | GitHub repository quality review | — | see STATUS |
-| 12 | Release 1.1.0 | 1.1.0 | see STATUS |
-| 13 | BloopLab records: Logseq, completion handoff, SOT change proposal | — | see STATUS |
+| 11 | GitHub repository quality review | — | done (below) |
+| 12 | Release 1.1.0 | 1.1.0 | done: tag on `8759019`, run 52154876886, published binary verified |
+| 13 | BloopLab records: Logseq, completion handoff, SOT change proposal | — | done (SOT not edited: proposal only) |
+
+## Repository quality review (2026-12-27)
+
+- Description, topics, Apache-2.0 license, README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY.md (private
+  vulnerability reporting enabled), issue forms and PR template: present. Community profile 100 %.
+- The API reports `issue_template: false`. That is how it reports YAML issue forms; `.github/ISSUE_TEMPLATE/` has
+  bug and feature forms.
+- Secret scanning and push protection are on, Dependabot alerts and security fixes are on, and CodeQL has 0 open
+  alerts.
+- Rulesets: no force-push or deletion on `main`; release tags immutable.
+- SECURITY.md supported versions were stale (0.x) and are now fixed.
+- Not changed, owner's choice: `delete_branch_on_merge` is off, and all three merge methods are allowed.
 
 ## After this phase (each needs the owner's go-ahead)
 

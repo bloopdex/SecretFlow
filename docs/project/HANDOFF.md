@@ -6,8 +6,9 @@ POST_1_0_ROADMAP.md, and the starting state in POST_1_0_AUDIT.md.
 
 ## Status
 
-- **Version:** 1.1.0 (security and stabilization), after 1.0.0 (2026-12-27). Release evidence:
-  POST_1_0_STATUS.md.
+- **Version:** 1.1.0 (security and stabilization), released 2026-12-27: annotated tag `v1.1.0` on `8759019`, release
+  run 52154876886, https://github.com/bloopdex/SecretFlow/releases/tag/v1.1.0. 1.0.0 is tagged on `12bca84`. The
+  published Windows binary was checksum-verified and passed the walkthrough 61/61. Evidence: POST_1_0_STATUS.md.
 - **Stage:** MAINTENANCE, with owner decisions open (below).
 - **Repository:** https://github.com/bloopdex/SecretFlow (public); local `A:\BloopLab\SecretFlow`.
 - **Not published** to crates.io or npm: the name is unresolved (docs/project/naming.md).
