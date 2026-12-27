@@ -36,6 +36,10 @@ pub struct Service {
 
 /// Days before `expires_at` at which a current version is reported as expiring.
 pub const EXPIRY_WARNING_DAYS: i64 = 14;
+/// Posture thresholds: a current version this old, a rotation open this long, a consumer silent this long.
+pub const STALE_SECRET_DAYS: i64 = 90;
+pub const STUCK_ROTATION_DAYS: i64 = 7;
+pub const INACTIVE_CONSUMER_DAYS: i64 = 30;
 const DAY: i64 = 86_400;
 pub const GENERATED_VALUE_LEN: usize = 32;
 
@@ -164,6 +168,17 @@ pub struct Status {
     pub visible_secrets: usize,
     pub open_rotations: Vec<RotationView>,
     pub expiring: Vec<ExpiringVersion>,
+    pub posture: Vec<Finding>,
+}
+
+/// A posture problem: `stale_secret`, `stuck_rotation` or `inactive_consumer`. Never carries values.
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub kind: &'static str,
+    pub path: SecretPath,
+    pub detail: String,
+    /// When the condition started; None for a consumer that has never fetched.
+    pub since: Option<Timestamp>,
 }
 
 impl std::fmt::Debug for Service {
@@ -1203,16 +1218,51 @@ impl Service {
         let secrets = self.list_secrets(p)?;
         let mut expiring = Vec::new();
         let mut open_rotations = Vec::new();
+        let mut posture = Vec::new();
+        let mut find = |kind, path: &SecretPath, detail, since| {
+            posture.push(Finding {
+                kind,
+                path: path.clone(),
+                detail,
+                since,
+            })
+        };
         for s in &secrets {
             if let Some(r) = store::open_rotation(&self.conn, s.path.as_str())? {
-                open_rotations.push(rotation_view(&self.conn, r)?);
+                let view = rotation_view(&self.conn, r)?;
+                let r = &view.rotation;
+                if r.created_at <= now - STUCK_ROTATION_DAYS * DAY {
+                    let detail = format!(
+                        "rotation to v{} {} for {} days, {} consumer(s) pending",
+                        r.to_version,
+                        r.state.as_str(),
+                        (now - r.created_at) / DAY,
+                        view.pending.len()
+                    );
+                    find("stuck_rotation", &s.path, detail, Some(r.created_at));
+                }
+                open_rotations.push(view);
+            }
+            for c in store::consumers(&self.conn, s.path.as_str())? {
+                let last = c.last_fetched_at.max(c.last_acked_at);
+                if last.is_none_or(|t| t <= now - INACTIVE_CONSUMER_DAYS * DAY) {
+                    let detail = match last {
+                        Some(t) => format!("consumer {} has not fetched for {} days", c.identity, (now - t) / DAY),
+                        None => format!("consumer {} has never fetched", c.identity),
+                    };
+                    find("inactive_consumer", &s.path, detail, last);
+                }
             }
             let Some(cur) = s.current_version else { continue };
-            let exp: Option<i64> = self.conn.query_row(
-                "SELECT expires_at FROM versions WHERE path = ?1 AND number = ?2",
+            let (exp, created): (Option<i64>, i64) = self.conn.query_row(
+                "SELECT expires_at, created_at FROM versions WHERE path = ?1 AND number = ?2",
                 params![s.path.as_str(), cur],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            if created <= now - STALE_SECRET_DAYS * DAY {
+                let detail = format!("v{cur} not rotated for {} days", (now - created) / DAY);
+                find("stale_secret", &s.path, detail, Some(created));
+            }
             if let Some(exp) = exp.filter(|e| *e <= now + EXPIRY_WARNING_DAYS * DAY) {
                 expiring.push(ExpiringVersion {
                     path: s.path.clone(),
@@ -1230,6 +1280,7 @@ impl Service {
             visible_secrets: secrets.len(),
             open_rotations,
             expiring,
+            posture,
         })
     }
 

@@ -7,6 +7,7 @@ Current as of the unreleased 0.1 line. Each item says what would change it.
 | No mutual TLS; certificate reload needs a restart | — | mTLS with workload identity (3.x) |
 | Single node, single SQLite writer | No HA; writes serialize | Measure first; PostgreSQL store is a 3.x candidate (ADR-004) |
 | Master key in a file; no KMS/HSM; no unseal | Root of trust is file permissions | KMS/HSM key wrapping (evolution) |
+| Posture thresholds are fixed | 90/7/30 days, not configurable per secret | Per-secret or server-level thresholds when someone needs them |
 | Master-key rotation is offline | The server must be stopped for `server rotate-master-key` | Online re-keying if downtime matters |
 | Windows: `master.key`, `render` output and the CLI profile are not ACL-restricted | Other local users may read them if the directory allows | Set ACLs on Windows |
 | Adoption evidence is delivery, not usage | A consumer that fetched v2 may still hold v1 in memory | Provider-side verification with provider integrations |

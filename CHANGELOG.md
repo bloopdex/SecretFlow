@@ -23,5 +23,7 @@ there is no compatibility promise.
   (RFC 4231), so crypto dependency upgrades are checked against published vectors.
 - `server rotate-master-key`: verifies the audit chain, re-wraps every data key and re-chains the audit log under a new
   master key in one transaction; refuses on a broken chain; removes the unused new key file on failure.
+- `status` posture findings: secrets not rotated for 90 days, rotations open for 7 days, consumers silent for 30 days
+  or never fetched. Scoped to secrets the caller can list; never carries values.
 - Tests for rotation steps surviving a restart between them (stage, retry with the idempotency key, promote, complete).
 - CI: fmt, clippy, tests on Linux/Windows/macOS, cargo-deny, gitleaks, CodeQL; tag-driven release workflow.

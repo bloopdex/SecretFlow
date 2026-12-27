@@ -509,6 +509,46 @@ fn expiring_versions_are_reported() {
 }
 
 #[test]
+fn posture_reports_stale_secrets_stuck_rotations_and_inactive_consumers() {
+    const DAY: i64 = 86_400;
+    let mut e = Env::new();
+    let t0 = model_now();
+    e.svc.fixed_now = Some(t0);
+    e.create("db/main", VALUE);
+    e.create("db/other", VALUE);
+    let app = e.identity("worker", IdentityKind::Application, &[(&[Action::Read], "db/**", None)]);
+    e.svc.fetch_value(&app, "db/main", None).unwrap();
+    e.svc.register_consumer(&e.admin, "db/other", "worker").unwrap();
+    let findings = |e: &mut Env| {
+        let st = e.svc.status(&e.admin).unwrap();
+        assert!(!serde_json::to_string(&st).unwrap().contains(VALUE));
+        let mut k: Vec<_> = st
+            .posture
+            .iter()
+            .map(|f| format!("{} {}", f.kind, f.path.as_str()))
+            .collect();
+        k.sort();
+        k
+    };
+    assert_eq!(findings(&mut e), ["inactive_consumer db/other"]); // registered, never fetched
+
+    e.rotate_to("db/other", "pg-password-0b9e8d7c6a5f");
+    e.svc.fixed_now = Some(t0 + 100 * DAY);
+    assert_eq!(
+        findings(&mut e),
+        [
+            "inactive_consumer db/main",
+            "inactive_consumer db/other",
+            "stale_secret db/main",
+            "stale_secret db/other",
+            "stuck_rotation db/other",
+        ]
+    );
+    e.svc.fetch_value(&app, "db/main", None).unwrap();
+    assert!(!findings(&mut e).contains(&"inactive_consumer db/main".to_string()));
+}
+
+#[test]
 fn emergency_revocation_and_backup_restore() {
     let mut e = Env::new();
     e.create("db/a", VALUE);

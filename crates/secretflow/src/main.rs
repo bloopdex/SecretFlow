@@ -499,6 +499,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
                         ts(&e["expires_at"])
                     );
                 }
+                for f in v["posture"].as_array().into_iter().flatten() {
+                    s += &format!(
+                        "posture   {}: {}\n",
+                        f["path"].as_str().unwrap_or(""),
+                        f["detail"].as_str().unwrap_or("")
+                    );
+                }
                 s.trim_end().to_owned()
             });
         }
