@@ -26,7 +26,7 @@ Versions follow docs/compatibility.md: a major version only when an ADR names a 
 Each milestone has acceptance criteria. A milestone is done only when they hold on hosted CI and the release is
 verified on GitHub.
 
-### M1, 1.2.0: the GuardChange name (ADR-014)
+### M1, 1.2.0: the GuardChange name (ADR-014) (released 2026-12-27, `v1.2.0`)
 
 - Workspace crates, binary, TypeScript package, dashboard, docs and CI renamed. The GitHub repository is renamed;
   GitHub redirects the old URL.
