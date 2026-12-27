@@ -17,7 +17,8 @@ available.
 
 | Version | Supported |
 |---|---|
-| 0.x (pre-release) | latest `main` only; no stability or support promise before 1.0.0 |
+| 1.x | the latest 1.x minor release gets security fixes; upgrade within 1.x is in place (docs/compatibility.md) |
+| 0.x (pre-release) | not supported |
 
 ## Scope
 
@@ -33,3 +34,5 @@ Out of scope: an attacker with root on the SecretFlow host or read access to the
 
 [docs/security/threat-model.md](docs/security/threat-model.md) lists the threats, mitigations and the tested invariants.
 Cryptography: [ADR-003](docs/adr/003-envelope-encryption.md). Audit integrity: [ADR-007](docs/adr/007-audit-hmac-chain.md).
+Authorization integrity: [ADR-012](docs/adr/012-sealed-authorization-state.md). Windows file protection:
+[ADR-013](docs/adr/013-windows-acls.md).

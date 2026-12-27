@@ -86,7 +86,22 @@ Release candidate (workflow_dispatch) green on 12bca84; tag `v1.0.0` released wi
 SHA256SUMS: https://github.com/bloopdex/SecretFlow/releases/tag/v1.0.0. Rulesets: no force-push or deletion on
 `main`; release tags immutable. Compatibility promise: docs/compatibility.md.
 
+## Post-1.0: security and stabilization (1.1.0)
+
+Plan and progress: POST_1_0_ROADMAP.md and POST_1_0_STATUS.md at the repository root. It covers:
+
+- the sealed authorization state (ADR-012), which closes "grants not MACed";
+- Windows ACLs (ADR-013);
+- a second independent review, the operator walkthrough and benchmark revalidation;
+- the naming recommendation (docs/project/naming.md).
+
 ## Next concrete task
 
-Evolution (Phases 11–13). A major version only for a real breaking need, with an ADR. Candidates: dynamic PostgreSQL
-credentials with leases (needs a CI service container), OIDC workload identity, MACs on grants and identities.
+Evolution, in 1.x minor releases. All three candidates are additive, so none justifies a major version
+(docs/project/proposals.md):
+
+1. an external audit anchor;
+2. OIDC workload identity;
+3. dynamic PostgreSQL credentials (needs a CI service container).
+
+Signatures on grants are not recommended: ADR-012 covers what they were meant for.

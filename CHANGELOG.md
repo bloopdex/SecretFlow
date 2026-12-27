@@ -5,7 +5,11 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
-Target 1.1.0. Schema 6: 1.0.x binaries refuse an upgraded database; downgrade by restoring a pre-upgrade backup.
+## 1.1.0 - 2026-12-27
+
+Security and stabilization release. Compatible with 1.0: a 1.0 database is migrated in place to schema 6 and sealed
+once. 1.0.x binaries refuse an upgraded database; to downgrade, restore a pre-upgrade backup. Upgrade steps:
+docs/operations.md (Upgrades).
 
 ### Security
 
