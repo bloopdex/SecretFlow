@@ -235,6 +235,39 @@ fn full_lifecycle_over_http() {
         .unwrap();
     assert!(c.status.success() && String::from_utf8_lossy(&c.stdout).starts_with("OK"));
 
+    // Master-key rotation: afterwards only the new key opens the data; a failed attempt leaves no new key file behind.
+    let new_key = dir.path().join("new.key");
+    let rk = Command::new(BIN)
+        .args(["server", "rotate-master-key", "--data-dir"])
+        .arg(&data)
+        .arg("--new-master-key-file")
+        .arg(&new_key)
+        .output()
+        .unwrap();
+    assert!(rk.status.success(), "{}", String::from_utf8_lossy(&rk.stderr));
+    let check_with = |key: &Path| {
+        Command::new(BIN)
+            .args(["server", "check", "--data-dir"])
+            .arg(&data)
+            .arg("--master-key-file")
+            .arg(key)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(check_with(&new_key));
+    assert!(!check_with(&data.join("master.key")));
+    let again = dir.path().join("again.key");
+    let failed = Command::new(BIN)
+        .args(["server", "rotate-master-key", "--data-dir"])
+        .arg(&data) // the default key is now the wrong one
+        .arg("--new-master-key-file")
+        .arg(&again)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success() && !again.exists());
+
     let logs = std::fs::read_to_string(&log).unwrap();
     assert!(logs.contains("secretflow::access"), "access log missing");
     for leaked in [VALUE, new.as_str(), root.as_str(), api.as_str()] {

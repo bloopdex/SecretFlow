@@ -1,3 +1,5 @@
 # False positives only, each with its reason. Format: commit:file:rule:line (gitleaks fingerprint).
-# The phrase "Authenticated encryption: XChaCha20-Poly1305" (an algorithm name, not a credential) matches generic-api-key.
+# phase-0-research.md line 63 names the AEAD algorithm; generic-api-key mistakes it for a key. Not a credential.
 7227a87375f7f0722feb05485566f9b1ca084fc0:docs/research/phase-0-research.md:generic-api-key:63
+# The first version of this file quoted that line in a comment.
+68eecbf7ad158b328f23bfff72925e01e315377c:.gitleaksignore:generic-api-key:2

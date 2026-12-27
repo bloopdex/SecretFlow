@@ -39,6 +39,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | T15 | Replay of a captured request | TLS prevents capture; operations are idempotent or state-checked | — |
 | T16 | Backups expose plaintext | backup = SQLite copy of sealed data; key not included | backup test |
 | T17 | Lost master key | unrecoverable by design; operations doc requires an offline key backup | documented |
+| T19 | Master key possibly copied (staff change, host incident) | `server rotate-master-key`: verifies the audit chain, re-wraps all data keys, re-chains the audit log, atomically | `master_key_rotation_*` tests, e2e |
 | T18 | Memory disclosure | DEKs and plaintext buffers zeroized after use (best effort; Rust cannot guarantee no copies) | — |
 
 ## Security invariants (tested)

@@ -586,3 +586,115 @@ fn values_are_validated_and_generated() {
         "secret_exists"
     );
 }
+
+#[test]
+fn master_key_rotation_rewraps_rechains_and_retires_the_old_key() {
+    let mut e = Env::new();
+    e.create("db/a", VALUE);
+    e.rotate_to("db/a", "second-value");
+    let old = MasterKey::decode(&e.key).unwrap();
+    let new = MasterKey::generate();
+    let new_text = new.encode().to_string();
+    let anchor = e.svc.audit_verify(&e.admin, None).unwrap().head_seq;
+    drop(e.svc);
+
+    let mut svc = Service::open(&e.db, Keyring::new(&new, &[MasterKey::decode(&e.key).unwrap()])).unwrap();
+    let r = svc.rotate_master_key().unwrap();
+    assert_eq!(r.versions_rewrapped, 2);
+    drop(svc);
+
+    // Only the new key opens it now; values, versions and the whole audit chain are intact.
+    assert_eq!(
+        Service::open(&e.db, Keyring::new(&old, &[])).unwrap_err().code,
+        "wrong_master_key"
+    );
+    let mut svc = Service::open(&e.db, Keyring::new(&MasterKey::decode(&new_text).unwrap(), &[])).unwrap();
+    assert!(svc.check_integrity().unwrap().ok);
+    assert_eq!(*svc.fetch_value(&e.admin, "db/a", Some(1)).unwrap().value, VALUE);
+    let v = svc.audit_verify(&e.admin, Some(anchor)).unwrap();
+    assert!(v.ok && v.head_seq > anchor, "{v:?}");
+    let ev = svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    assert!(ev.iter().any(|a| a.action == "system.master_key_rotated"));
+}
+
+#[test]
+fn master_key_rotation_refuses_a_tampered_audit_log() {
+    let mut e = Env::new();
+    e.create("db/a", VALUE);
+    drop(e.svc);
+    rusqlite::Connection::open(&e.db)
+        .unwrap()
+        .execute("UPDATE audit SET actor = 'mallory' WHERE seq = 1", [])
+        .unwrap();
+    let new = MasterKey::generate();
+    let mut svc = Service::open(&e.db, Keyring::new(&new, &[MasterKey::decode(&e.key).unwrap()])).unwrap();
+    assert_eq!(svc.rotate_master_key().unwrap_err().code, "integrity_error");
+    // Nothing changed: the old key still opens the database.
+    drop(svc);
+    assert!(Service::open(&e.db, Keyring::new(&MasterKey::decode(&e.key).unwrap(), &[])).is_ok());
+}
+
+#[test]
+fn rotation_steps_survive_a_restart_between_them() {
+    // Each step is its own transaction: a process that dies after staging resumes from the persisted state.
+    let mut e = Env::new();
+    e.create("db/a", VALUE);
+    let api = e.identity("api", IdentityKind::Service, &[(&[Action::Read], "db/a", None)]);
+    e.svc.fetch_value(&api, "db/a", None).unwrap();
+    let staged = e
+        .svc
+        .rotate(
+            &e.admin,
+            "db/a",
+            RotateRequest {
+                stage_only: true,
+                idempotency_key: Some("k".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(staged.rotation.state, RotationState::Staged);
+    drop(e.svc);
+
+    let mut svc = Service::open(&e.db, Keyring::new(&MasterKey::decode(&e.key).unwrap(), &[])).unwrap();
+    // Consumers still get v1 while v2 is staged; a retried rotate with the same key is the same rotation.
+    assert_eq!(svc.fetch_value(&api, "db/a", None).unwrap().version, 1);
+    assert_eq!(
+        svc.rotate(
+            &e.admin,
+            "db/a",
+            RotateRequest {
+                idempotency_key: Some("k".into()),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .rotation
+        .id,
+        staged.rotation.id
+    );
+    assert_eq!(
+        svc.complete_rotation(&e.admin, "db/a", true, "x").unwrap_err().code,
+        "not_promoted"
+    );
+    assert_eq!(
+        svc.promote(&e.admin, "db/a").unwrap().rotation.state,
+        RotationState::Adopting
+    );
+    assert_eq!(
+        svc.promote(&e.admin, "db/a").unwrap().rotation.state,
+        RotationState::Adopting,
+        "promote is idempotent"
+    );
+    drop(svc);
+
+    let mut svc = Service::open(&e.db, Keyring::new(&MasterKey::decode(&e.key).unwrap(), &[])).unwrap();
+    assert_eq!(svc.fetch_value(&api, "db/a", None).unwrap().version, 2);
+    assert_eq!(
+        svc.complete_rotation(&e.admin, "db/a", false, "")
+            .unwrap()
+            .rotation
+            .state,
+        RotationState::Completed
+    );
+}

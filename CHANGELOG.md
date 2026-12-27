@@ -21,4 +21,7 @@ there is no compatibility promise.
   `--ca-cert`; the CLI refuses to send tokens over plain HTTP to non-loopback hosts.
 - Known-answer tests for XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha A.3.1), HKDF-SHA256 (RFC 5869) and HMAC-SHA256
   (RFC 4231), so crypto dependency upgrades are checked against published vectors.
+- `server rotate-master-key`: verifies the audit chain, re-wraps every data key and re-chains the audit log under a new
+  master key in one transaction; refuses on a broken chain; removes the unused new key file on failure.
+- Tests for rotation steps surviving a restart between them (stage, retry with the idempotency key, promote, complete).
 - CI: fmt, clippy, tests on Linux/Windows/macOS, cargo-deny, gitleaks, CodeQL; tag-driven release workflow.

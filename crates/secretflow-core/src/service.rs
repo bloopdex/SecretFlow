@@ -1261,6 +1261,66 @@ impl Service {
         })
     }
 
+    /// Master-key rotation (offline, server stopped). The service must be opened with `Keyring::new(new, &[old])`.
+    /// In one transaction: verify the whole audit chain under the old keys (refuse if broken), re-wrap every data key
+    /// under the new KEK (values are not re-encrypted), re-chain the audit log under the new audit key, and record the
+    /// rotation with the old head MAC. Afterwards only the new key opens the database; backups taken before still need
+    /// the old one.
+    pub fn rotate_master_key(&mut self) -> Result<RekeyReport> {
+        let now = self.now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before = audit::verify(&tx, &self.keys, None)?;
+        if !before.ok {
+            return Err(Error::integrity(format!(
+                "audit chain is broken at event {:?}; refusing to re-key (it would hide the tampering)",
+                before.first_failure
+            )));
+        }
+        let active = self.keys.active_key_id().to_owned();
+        let rows: Vec<(String, i64, crypto::Sealed)> = {
+            let mut st = tx.prepare("SELECT path, number, key_id, dek, value FROM versions WHERE key_id <> ?1")?;
+            st.query_map([&active], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    crypto::Sealed {
+                        key_id: r.get(2)?,
+                        dek: r.get(3)?,
+                        value: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        for (path, number, sealed) in &rows {
+            let re = self.keys.rewrap(path, *number, sealed)?;
+            tx.execute(
+                "UPDATE versions SET key_id = ?3, dek = ?4 WHERE path = ?1 AND number = ?2",
+                params![path, number, re.key_id, re.dek],
+            )?;
+        }
+        let events = audit::rechain(&tx, &self.keys)?;
+        audit::append(
+            &tx,
+            &self.keys,
+            now,
+            "system",
+            "system.master_key_rotated",
+            "-",
+            "ok",
+            json!({"new_key_id": active, "versions_rewrapped": rows.len(), "events_rechained": events,
+                   "previous_head_seq": before.head_seq, "previous_head_mac": before.head_mac}),
+        )?;
+        tx.commit()?;
+        Ok(RekeyReport {
+            new_key_id: active,
+            versions_rewrapped: rows.len(),
+            events_rechained: events,
+        })
+    }
+
     /// A consistent copy of the database (values stay sealed; the master key is not included).
     pub fn backup(&self, dest: &Path) -> Result<()> {
         if dest.exists() {
@@ -1281,6 +1341,13 @@ impl Service {
         audit::append(&self.conn, &self.keys, now, "system", action, "-", "ok", detail)?;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RekeyReport {
+    pub new_key_id: String,
+    pub versions_rewrapped: usize,
+    pub events_rechained: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]

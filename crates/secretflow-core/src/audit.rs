@@ -138,6 +138,33 @@ pub fn list(conn: &Connection, after: i64, limit: i64, target_prefix: Option<&st
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Re-computes every MAC with the active key (master-key rotation). The caller must have verified the chain with the
+/// old keys first, in the same transaction: re-chaining an unverified log would launder tampering.
+pub fn rechain(conn: &Connection, keys: &Keyring) -> Result<i64> {
+    let rows: Vec<(i64, i64, [String; 5])> = {
+        let mut st = conn.prepare("SELECT seq, at, actor, action, target, outcome, detail FROM audit ORDER BY seq")?;
+        st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let mut prev: Vec<u8> = Vec::new();
+    for (seq, at, [actor, action, target, outcome, detail]) in &rows {
+        let detail: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let (key_id, mac) = keys.audit_mac(&prev, &message(*seq, *at, actor, action, target, outcome, &detail));
+        conn.execute(
+            "UPDATE audit SET key_id = ?2, mac = ?3 WHERE seq = ?1",
+            params![seq, key_id, mac],
+        )?;
+        prev = mac;
+    }
+    Ok(rows.len() as i64)
+}
+
 /// Checks only the newest event: cheap, run at every open. A wrong master key fails here first.
 pub fn verify_head(conn: &Connection, keys: &Keyring) -> Result<bool> {
     let mut st = conn.prepare(

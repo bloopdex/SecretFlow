@@ -41,8 +41,8 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - [ ] Automatic expiry policy: `max_age_days` drives a rotation-due list; optional scheduled rotation for generated values
 - [ ] `status`/posture: secrets never rotated, consumers inactive for N days, rotations stuck in `adopting` for N days
 - [ ] Consumer adoption deadline per rotation, with an audited timeout outcome (complete forced vs. cancel) chosen by policy
-- [ ] Crash-between-steps tests for `stage_only` + `promote` + `complete` (each step is its own transaction)
-- [ ] Master-key rotation command (`rewrap` exists in `crypto`)
+- [x] Crash-between-steps tests for `stage_only` + `promote` + `complete` (`rotation_steps_survive_a_restart_between_them`)
+- [x] Master-key rotation command (`server rotate-master-key`, 2026-12-27)
 
 ## Phase 6 — Advanced capabilities (candidates, each needs a justification first)
 
@@ -66,5 +66,5 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 5 remaining tasks, starting with the posture/expiry report and crash-between-steps tests; then the master-key
-rotation command.
+Phase 5: the posture report (never-rotated secrets, stuck rotations, inactive consumers), then adoption deadlines, then the
+provider step for staged versions.

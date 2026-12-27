@@ -133,6 +133,15 @@ enum ServerCmd {
         #[command(flatten)]
         loc: DataLoc,
     },
+    /// Replace the master key (server stopped): writes a new key file, re-wraps every data key and re-chains the
+    /// audit log in one transaction. --master-key-file names the current key.
+    RotateMasterKey {
+        #[command(flatten)]
+        loc: DataLoc,
+        /// Where to write the new key (must not exist).
+        #[arg(long)]
+        new_master_key_file: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -1218,6 +1227,35 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             } else {
                 Err(CliError::new(exit::FAILED, "integrity check failed"))
             }
+        }
+        ServerCmd::RotateMasterKey {
+            loc,
+            new_master_key_file,
+        } => {
+            let old = MasterKey::read(&loc.key())?;
+            let new = MasterKey::generate();
+            new.write_new(new_master_key_file)?;
+            let result = Service::open(&loc.db(), Keyring::new(&new, &[old])).and_then(|mut s| s.rotate_master_key());
+            let r = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    // The transaction rolled back: the new key protects nothing yet, so removing it loses nothing.
+                    let _ = std::fs::remove_file(new_master_key_file);
+                    return Err(e.into());
+                }
+            };
+            out.show(&serde_json::to_value(&r).expect("JSON"), |_| {
+                format!(
+                    "master key rotated (key id {}): {} versions re-wrapped, {} audit events re-chained.\n\
+                     Start the server with --master-key-file {}. Keep the old key offline only for backups taken \
+                     before now; otherwise destroy it.",
+                    r.new_key_id,
+                    r.versions_rewrapped,
+                    r.events_rechained,
+                    new_master_key_file.display()
+                )
+            });
+            Ok(())
         }
     }
 }

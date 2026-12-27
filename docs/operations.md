@@ -64,6 +64,27 @@ systemctl start secretflow
 Restoring an older backup brings back versions that were revoked after it was taken: revoke them again (the audit log of
 the running system, if kept, says which).
 
+## Master-key rotation
+
+Rotate the master key on a schedule, when someone who had access leaves, or when the key file may have been copied:
+
+```bash
+systemctl stop secretflow
+secretflow server backup --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key --out /backups/pre-rekey.db
+secretflow server rotate-master-key --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key \
+    --new-master-key-file /etc/secretflow/master.key.new
+mv /etc/secretflow/master.key.new /etc/secretflow/master.key     # after backing the new key up offline
+systemctl start secretflow
+```
+
+In one transaction the command verifies the whole audit chain with the old key (and refuses if it is broken), re-wraps
+every data key under the new key (values are not re-encrypted) and re-chains the audit log; the rotation event records
+the previous chain head. If it fails, nothing changed and the new key file is removed. Afterwards only the new key opens
+the database. Keep the old key offline only as long as you keep backups taken before the rotation.
+
+Rotating the master key does not rotate the secrets themselves: if the key and the database may both have leaked, rotate
+the secrets (`secretflow secret rotate`).
+
 ## Audit anchors
 
 `secretflow audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
