@@ -15,5 +15,7 @@ Current as of the unreleased 0.1 line. Each item says what would change it.
 | No rate limiting on authentication failures | Failed attempts are audited, not throttled (tokens are 256-bit, so guessing is infeasible; the audit log can grow) | Per-source throttling |
 | Audit tail truncation detectable only against an exported anchor | ADR-007 | Signed external anchors |
 | Values are UTF-8 strings ≤ 64 KiB | Binary keys must be base64-encoded by the user | Binary values |
-| No dashboard, SDKs, agent, dynamic credentials, approvals, OIDC | Roadmap phases 6–7 and 2.x/3.x | docs/roadmap.md |
+| No dynamic credentials, OIDC workload identity | Static secrets and bearer tokens only | 2.x/3.x, docs/roadmap.md |
+| Creating a secret answers `secret_exists` for an existing path | An identity with `write` but not `list` on a path learns the path is taken | Inherent to create; grant `write` where `list` is acceptable |
+| Removing a consumer of a protected secret has no approval request | It needs break-glass, or unprotect by approval first | An approval operation carrying the identity, if needed |
 | Name collides with Ant Group's SecretFlow | Not published to package registries | Owner decision (phase-0 §8) |

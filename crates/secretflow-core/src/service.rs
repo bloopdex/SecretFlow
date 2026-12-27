@@ -56,7 +56,7 @@ pub struct NewApproval {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct NewValue {
     /// The new value, or `None` to generate one.
     pub value: Option<String>,
@@ -138,13 +138,34 @@ pub struct SecretView {
     pub rotation: Option<RotationView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct CreatedToken {
     pub id: i64,
     pub identity: String,
     pub expires_at: Option<Timestamp>,
     /// Shown once. Never stored.
     pub token: Zeroizing<String>,
+}
+
+// Hand-written so a stray `{:?}` cannot print a value or a token.
+impl std::fmt::Debug for NewValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewValue")
+            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .field("generate_length", &self.generate_length)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CreatedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedToken")
+            .field("id", &self.id)
+            .field("identity", &self.identity)
+            .field("expires_at", &self.expires_at)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -990,7 +1011,15 @@ impl Service {
     /// Loads an approval for a decision: the caller needs the operation's action on its path.
     fn decidable(&mut self, p: &Principal, id: i64, op: &str) -> Result<Approval> {
         let a = self.approval_view(id)?;
-        self.load(p, a.path.as_str(), approval_action(&a.operation)?, op)?;
+        // Same answer as a missing id, so approval ids do not reveal secrets the caller cannot see.
+        self.load(p, a.path.as_str(), approval_action(&a.operation)?, op)
+            .map_err(|e| {
+                if e.code == "not_found" {
+                    Error::not_found("approval")
+                } else {
+                    e
+                }
+            })?;
         if a.state != "pending" {
             let err = Error::conflict("approval_decided", format!("approval {id} is {}", a.state));
             return Err(self.record_failure(&p.name, op, a.path.as_str(), &err, json!({"approval": id})));
@@ -1186,6 +1215,10 @@ impl Service {
     pub fn create_identity(&mut self, p: &Principal, name: &str, kind: IdentityKind) -> Result<Identity> {
         self.require_system(p, Action::Admin, "identity.create", name)?;
         validate_name("identity name", name)?;
+        if matches!(name, "system" | "anonymous") {
+            // The audit log uses these as actors; an identity with either name could pass as the server.
+            return Err(Error::invalid("identity names system and anonymous are reserved"));
+        }
         let actor = p.name.clone();
         self.write(p, "identity.create", name, |tx, keys, now| {
             if store::identity(tx, name)?.is_some() {
@@ -1260,12 +1293,38 @@ impl Service {
         if ttl_seconds.is_some_and(|t| t <= 0) {
             return Err(Error::invalid("ttl must be positive"));
         }
+        let now = self.now();
+        let expires_at = match ttl_seconds {
+            Some(s) => Some(now.checked_add(s).ok_or_else(|| Error::invalid("ttl is too large"))?),
+            None => None,
+        };
+        let system = Resource {
+            path: None,
+            environment: None,
+        };
+        if identity == p.name && !policy::authorize(&p.grants, Action::Admin, system, now).allowed {
+            // A short-lived credential must not be able to extend itself.
+            let parent: Option<Timestamp> = self
+                .conn
+                .query_row("SELECT expires_at FROM tokens WHERE id = ?1", [p.token_id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            if let Some(limit) = parent
+                && expires_at.is_none_or(|e| e > limit)
+            {
+                return Err(Error::invalid(
+                    "a self-issued token cannot outlive the token that creates it; set a shorter --ttl",
+                ));
+            }
+        }
         let actor = p.name.clone();
         self.write(p, "token.create", identity, |tx, keys, now| {
             if store::identity(tx, identity)?.is_none() {
                 return Err(Error::not_found("identity"));
             }
-            let t = insert_token(tx, identity, description, ttl_seconds.map(|s| now + s))?;
+            let t = insert_token(tx, identity, description, expires_at)?;
             audit::append(
                 tx,
                 keys,
@@ -1307,7 +1366,15 @@ impl Service {
             .optional()?;
         let owner = owner.ok_or_else(|| Error::not_found("token"))?;
         if owner != p.name {
-            self.require_system(p, Action::Admin, "token.revoke", &owner)?;
+            // The denial is audited; the caller sees the same answer as for a missing id.
+            self.require_system(p, Action::Admin, "token.revoke", &owner)
+                .map_err(|e| {
+                    if e.code == "forbidden" {
+                        Error::not_found("token")
+                    } else {
+                        e
+                    }
+                })?;
         }
         let actor = p.name.clone();
         self.write(p, "token.revoke", &owner, |tx, keys, now| {

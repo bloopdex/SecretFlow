@@ -61,7 +61,8 @@ impl Client {
     /// `ca_cert`: trust only the certificates in this PEM file (private CA or self-signed server certificate).
     /// Refuses to send a token over plain HTTP to a non-loopback server.
     pub fn new(server: String, token: Option<String>, ca_cert: Option<&std::path::Path>) -> Result<Self, Error> {
-        if token.is_some() && server.starts_with("http://") && !is_loopback_url(&server) {
+        // Schemes and hosts are case-insensitive: `HTTP://Example.com` is plain HTTP too.
+        if token.is_some() && server.to_ascii_lowercase().starts_with("http://") && !is_loopback_url(&server) {
             return Err(config_error(
                 "refusing to send a token over plain HTTP to a non-loopback server; use https://",
             ));
@@ -165,6 +166,7 @@ impl Client {
 }
 
 pub fn is_loopback_url(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
     let host = url.trim_start_matches("http://").split(['/', '?']).next().unwrap_or("");
     let host = host
         .rsplit_once(':')
@@ -206,6 +208,8 @@ mod tests {
             assert!(!is_loopback_url(bad), "{bad}");
         }
         assert!(Client::new("http://10.0.0.1:8200".into(), Some("t".into()), None).is_err());
+        assert!(Client::new("HTTP://10.0.0.1:8200".into(), Some("t".into()), None).is_err());
+        assert!(Client::new("HTTP://LocalHost:8200".into(), Some("t".into()), None).is_ok());
         assert!(Client::new("https://10.0.0.1:8200".into(), Some("t".into()), None).is_ok());
         assert!(Client::new("http://10.0.0.1:8200".into(), None, None).is_ok());
     }

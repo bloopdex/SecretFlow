@@ -54,4 +54,11 @@ there is no compatibility promise.
 - Protected secrets: removing a consumer and cancelling a promoted rotation now need approval or break-glass; both
   were ways around the forced-completion rule. Rotation approvals are bound to their rotation, and approving re-checks
   the requester's access (`approval_stale`). Schema 4 (in-place upgrade).
+- A self-issued token cannot outlive the token that issues it; token TTLs are overflow-checked.
+- `HTTP://` (any case) counts as plain HTTP for the SDKs' token-over-HTTP refusal.
+- The dashboard checks secret paths in links, so a crafted `#/secret/a%3Avalue` cannot turn into a value read.
+- `Debug` output of new values, created tokens and CLI profiles is redacted.
+- Identity names `system` and `anonymous` are reserved (they are audit actors).
+- Approving an approval on a secret you cannot see, and revoking another identity's token without admin, answer
+  `not_found` like a missing id.
 - CI: fmt, clippy, tests on Linux/Windows/macOS, cargo-deny, gitleaks, CodeQL; tag-driven release workflow.

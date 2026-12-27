@@ -796,6 +796,51 @@ fn approvals_cover_every_protected_path_and_go_stale() {
 }
 
 #[test]
+fn tokens_cannot_outlive_their_issuer_or_probe_other_identities() {
+    let mut e = Env::new();
+    e.identity("alice", IdentityKind::User, &[]);
+    let bob = e.identity("bob", IdentityKind::User, &[]);
+    let short = e.svc.create_token(&e.admin, "alice", Some(3600), "short").unwrap();
+    assert!(
+        !format!("{short:?}").contains(short.token.as_str()),
+        "Debug never prints the token"
+    );
+    let alice = e.svc.authenticate(&short.token).unwrap();
+    for ttl in [None, Some(7200)] {
+        assert_eq!(
+            e.svc.create_token(&alice, "alice", ttl, "x").unwrap_err().code,
+            "invalid_request"
+        );
+    }
+    e.svc.create_token(&alice, "alice", Some(60), "ok").unwrap();
+    assert_eq!(
+        e.svc
+            .create_token(&e.admin, "alice", Some(i64::MAX), "x")
+            .unwrap_err()
+            .code,
+        "invalid_request",
+        "no overflow"
+    );
+    // Someone else's token id answers like a missing one.
+    assert_eq!(e.svc.revoke_token(&bob, short.id).unwrap_err().code, "not_found");
+    assert_eq!(e.svc.revoke_token(&bob, 9_999).unwrap_err().code, "not_found");
+    for name in ["system", "anonymous"] {
+        assert_eq!(
+            e.svc
+                .create_identity(&e.admin, name, IdentityKind::User)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+    let v = NewValue {
+        value: Some(VALUE.into()),
+        generate_length: None,
+    };
+    assert!(!format!("{v:?}").contains(VALUE));
+}
+
+#[test]
 fn corrupted_storage_fails_closed_and_is_reported() {
     let mut e = Env::new();
     e.create("db/main", VALUE);

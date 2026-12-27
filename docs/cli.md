@@ -49,6 +49,7 @@ secretflow rotation run PATH [--generate LEN] [--reason T] [--adopt-within-days 
 secretflow consumer list PATH | add PATH IDENTITY | remove PATH IDENTITY --reason T
 secretflow identity create NAME --kind user|application|service | list | disable NAME | enable NAME
 secretflow token create IDENTITY [--ttl-seconds N] [--description T] | list IDENTITY | revoke ID
+                                       # without admin, only for yourself and never outliving your own token
 secretflow grant add IDENTITY --actions read,list --path 'database/*' [--env production] [--expires-in-seconds N]
 secretflow grant list [IDENTITY] | remove ID
 secretflow access inspect IDENTITY [--path PATH]

@@ -164,7 +164,12 @@ async function secrets() {
   return [el("h1", {}, "Secrets"), el("p", { class: "sub" }, `${list.length} visible`), el("div", { class: "toolbar" }, search), holder];
 }
 
+// The server's path grammar. Checking it here keeps a crafted link (`#/secret/a%3Avalue`) from turning the detail
+// request into a value read.
+const SECRET_PATH = /^(?!\.\.?(\/|$))[a-z0-9_.-]+(\/(?!\.\.?(\/|$))[a-z0-9_.-]+)*$/;
+
 async function secret(path) {
+  if (!SECRET_PATH.test(path)) throw Object.assign(new Error("not a secret path"), { status: 404 });
   const s = await api(`/v1/secrets/${path.split("/").map(encodeURIComponent).join("/")}`);
   const r = s.rotation;
   return [

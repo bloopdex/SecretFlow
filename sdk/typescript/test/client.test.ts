@@ -62,5 +62,6 @@ test("tokens never go over plain HTTP to a remote host", () => {
   assert.ok(isLoopbackUrl("http://127.0.0.1:8200") && isLoopbackUrl("http://localhost"));
   assert.ok(!isLoopbackUrl("http://127.0.0.1.evil.com") && !isLoopbackUrl("http://10.0.0.1"));
   assert.throws(() => new SecretFlowClient({ server: "http://10.0.0.1:8200", token: "t" }), SecretFlowError);
+  assert.throws(() => new SecretFlowClient({ server: "HTTP://10.0.0.1:8200", token: "t" }), SecretFlowError);
   new SecretFlowClient({ server: "https://10.0.0.1:8200", token: "t" });
 });

@@ -43,7 +43,7 @@ export class SecretFlowClient {
   readonly #token: string | undefined;
 
   constructor({ server, token }: ClientOptions) {
-    if (token && server.startsWith("http://") && !isLoopbackUrl(server)) {
+    if (token && server.toLowerCase().startsWith("http://") && !isLoopbackUrl(server)) {
       throw new SecretFlowError(
         undefined,
         "invalid_config",
