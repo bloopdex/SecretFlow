@@ -737,6 +737,45 @@ fn protected_secrets_need_a_second_identity_or_audited_break_glass() {
 }
 
 #[test]
+fn corrupted_storage_fails_closed_and_is_reported() {
+    let mut e = Env::new();
+    e.create("db/main", VALUE);
+    e.create("db/other", VALUE);
+    let raw = rusqlite::Connection::open(&e.db).unwrap();
+    let mut blob: Vec<u8> = raw
+        .query_row("SELECT value FROM versions WHERE path = 'db/main'", [], |r| r.get(0))
+        .unwrap();
+    blob[30] ^= 0x01; // one flipped bit in the stored ciphertext
+    raw.execute("UPDATE versions SET value = ?1 WHERE path = 'db/main'", [blob])
+        .unwrap();
+    drop(raw);
+
+    let err = e.svc.fetch_value(&e.admin, "db/main", None).unwrap_err();
+    assert_eq!(err.code, "integrity_error");
+    assert!(!err.message.contains(VALUE));
+    assert_eq!(
+        *e.svc.fetch_value(&e.admin, "db/other", None).unwrap().value,
+        VALUE,
+        "one bad row is contained"
+    );
+    let report = e.svc.check_integrity().unwrap();
+    assert!(!report.ok && report.versions_failed == ["db/main@1"]);
+    let failures = e.svc.audit_list(&e.admin, 0, 1000, Some("db/main")).unwrap();
+    assert!(
+        failures.iter().any(|a| a.action == "secret.read" && a.outcome != "ok"),
+        "the failed read is audited"
+    );
+
+    // A database file that is not SQLite is refused at open, without a panic.
+    drop(e.svc);
+    std::fs::write(&e.db, b"definitely not a database, just garbage bytes for the header").unwrap();
+    for ext in ["db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(e.db.with_extension(ext));
+    }
+    assert!(Service::open(&e.db, Keyring::new(&MasterKey::decode(&e.key).unwrap(), &[])).is_err());
+}
+
+#[test]
 fn emergency_revocation_and_backup_restore() {
     let mut e = Env::new();
     e.create("db/a", VALUE);
