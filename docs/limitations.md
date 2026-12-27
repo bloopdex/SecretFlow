@@ -1,6 +1,6 @@
 # Known limitations
 
-Current as of the unreleased 0.1 line. Each item says what would change it.
+Current as of 1.0.0. Each item says what would change it.
 
 | Limitation | Consequence | Plan |
 |---|---|---|

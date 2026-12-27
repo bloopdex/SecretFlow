@@ -1369,7 +1369,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "secretflow"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "clap",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "secretflow-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
  "ureq",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "secretflow-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "chacha20poly1305",

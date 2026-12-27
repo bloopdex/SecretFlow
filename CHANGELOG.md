@@ -1,9 +1,16 @@
 # Changelog
 
-All notable changes are recorded here. The project follows [Semantic Versioning](https://semver.org/); before 1.0.0
-there is no compatibility promise.
+All notable changes are recorded here. The project follows [Semantic Versioning](https://semver.org/); what the
+promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
+
+## 1.0.0 - 2026-12-27
+
+First release. Self-hosted secrets lifecycle management with a consumer registry and adoption-gated rotation:
+encrypted, versioned storage; rotation that revokes the old version only when every registered consumer has adopted
+the new one; delivery by API, CLI, environment, files, agent and SDKs; deny-by-default access with expiring grants;
+two-person approval and break-glass; a tamper-evident audit log; a read-mostly web dashboard. Schema 5.
 
 ### Added
 
@@ -49,7 +56,7 @@ there is no compatibility promise.
   known-answer tests pass unchanged, so stored data and audit chains stay readable.
 - Tests for rotation steps surviving a restart between them (stage, retry with the idempotency key, promote, complete).
 
-### Security
+### Security hardening (Phase 8 review, before release)
 
 - Protected secrets: removing a consumer and cancelling a promoted rotation now need approval or break-glass; both
   were ways around the forced-completion rule. Rotation approvals are bound to their rotation, and approving re-checks
