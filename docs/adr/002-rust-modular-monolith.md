@@ -5,8 +5,8 @@
 **Context.** The product handles key material, must be simple to self-host, and BloopLab's Rust supply-chain gates
 (cargo-deny, CodeQL, release workflows) exist from Vaultline and Weftcheck.
 
-**Decision.** Rust 2024 workspace: `secretflow-core` (domain, crypto, policy, rotation, store, service) and
-`secretflow` (one binary: `server` subcommands and the client CLI). HTTP: axum + tokio. Client: ureq (blocking).
+**Decision.** Rust 2024 workspace: `guardchange-core` (domain, crypto, policy, rotation, store, service) and
+`guardchange` (one binary: `server` subcommands and the client CLI). HTTP: axum + tokio. Client: ureq (blocking).
 
 **Why.** Memory safety for a credential-handling server; exhaustive matching over state machines; a single static
 binary; `zeroize` for key buffers; audited RustCrypto AEADs already in the BloopLab supply chain.

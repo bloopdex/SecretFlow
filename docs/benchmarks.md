@@ -34,8 +34,8 @@ HTTP fetch latency (4 concurrent clients, loopback, plain HTTP): p50 3.85 ms, p9
 
 ## 1.0.0
 
-Measured 2026-12-27 with `cargo run --release --example bench -- target/release/secretflow.exe` (source:
-crates/secretflow/examples/bench.rs). Machine: Windows 11, Intel Core i5-14400F, 16 GB RAM, rustc 1.99.1, release
+Measured 2026-12-27 with `cargo run --release --example bench -- target/release/guardchange.exe` (source:
+crates/guardchange/examples/bench.rs). Machine: Windows 11, Intel Core i5-14400F, 16 GB RAM, rustc 1.99.1, release
 build, data on a local disk (the storage medium of that volume was not isolated). Single run; treat the numbers as
 orders of magnitude, and rerun the example on your own hardware.
 
@@ -59,7 +59,7 @@ HTTP fetch latency (4 concurrent clients, loopback, plain HTTP): p50 3.87 ms, p9
 - **Every fetch is a durable write.** Reading a value appends an audit event and updates the consumer registry in one
   transaction with `synchronous=FULL`, so throughput is bound by fsync latency (about 1,000 fetches/s here). This is
   deliberate: an unaudited read, or adoption evidence lost in a crash, would weaken the two guarantees the product is
-  built on. Applications should fetch at startup and on rotation (`secretflow agent` polls every 60 s by default), not
+  built on. Applications should fetch at startup and on rotation (`guardchange agent` polls every 60 s by default), not
   per request.
 - **Writes serialize.** SQLite has one writer, so concurrent clients do not raise throughput beyond the fsync bound;
   they raise latency (p50 3.9 ms with 4 clients). See docs/limitations.md.

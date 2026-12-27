@@ -5,6 +5,27 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.2.0 - 2026-12-27
+
+SecretFlow is now **GuardChange** (ADR-014). The name collided with Ant Group's SecretFlow framework and blocked
+publishing to crates.io. This release is a drop-in upgrade from 1.1.
+
+### Changed
+
+- Binary, CLI, crates (`guardchange`, `guardchange-core`, `guardchange-client`), the npm package
+  (`guardchange-client`), dashboard, docs and archive names.
+- Environment variables are now `GUARDCHANGE_*`.
+- New installations use `guardchange.db` and `<config>/guardchange/config.json`.
+- The repository moved to `github.com/bloopdex/guardchange` (old links redirect).
+
+### Compatibility
+
+- `SECRETFLOW_*` variables are honoured when the `GUARDCHANGE_*` ones are unset.
+- An existing `secretflow.db` and profile keep being used.
+- Archives also contain a `secretflow` binary.
+- Providers still receive `SECRETFLOW_PATH` and `SECRETFLOW_VERSION`.
+- Unchanged: database schema, key files, token format, crypto domain strings and the `/v1` API.
+
 ## 1.1.0 - 2026-12-27
 
 Security and stabilization release. Compatible with 1.0: a 1.0 database is migrated in place to schema 6 and sealed

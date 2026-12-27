@@ -59,12 +59,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - run: cargo build --release --locked -p secretflow
+      - run: cargo build --release --locked -p guardchange
       # The packaged binary is exercised before it is published.
       - name: Smoke test
         shell: bash
         run: |
-          bin=target/release/secretflow${{ matrix.ext }}
+          bin=target/release/guardchange${{ matrix.ext }}
           "$bin" --version
           d=$(mktemp -d)
           "$bin" server init --data-dir "$d" > /dev/null
@@ -72,14 +72,17 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="secretflow-${{ needs.check.outputs.version }}-${{ matrix.target }}"
+          name="guardchange-${{ needs.check.outputs.version }}-${{ matrix.target }}"
           mkdir -p "$name"
-          cp target/release/secretflow${{ matrix.ext }} LICENSE README.md CHANGELOG.md "$name/"
+          cp target/release/guardchange${{ matrix.ext }} LICENSE README.md CHANGELOG.md "$name/"
+          # 1.x compatibility (ADR-014): scripts and units that call `secretflow` keep working after an upgrade.
+          cp target/release/guardchange${{ matrix.ext }} "$name/secretflow${{ matrix.ext }}"
+          "$name/secretflow${{ matrix.ext }}" --version
           if [ "${{ matrix.ext }}" = .exe ]; then 7z a -bd "$name.zip" "$name" >/dev/null; else tar czf "$name.tar.gz" "$name"; fi
       - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.target }}
-          path: secretflow-*.*z*
+          path: guardchange-*.*z*
 
   checksums:
     needs: [check, build]
@@ -92,7 +95,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum secretflow-* > SHA256SUMS
+          sha256sum guardchange-* > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v7
         with: { name: release, path: dist }
@@ -111,5 +114,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag
-          --title "SecretFlow ${{ needs.check.outputs.version }}" --notes-file dist/notes.md
-          dist/secretflow-* dist/SHA256SUMS
+          --title "GuardChange ${{ needs.check.outputs.version }}" --notes-file dist/notes.md
+          dist/guardchange-* dist/SHA256SUMS

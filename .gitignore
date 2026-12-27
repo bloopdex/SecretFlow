@@ -3,5 +3,5 @@
 *.db-wal
 *.db-shm
 *.key
-/.secretflow/
+/.guardchange/
 node_modules/

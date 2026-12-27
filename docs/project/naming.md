@@ -1,7 +1,7 @@
 # Naming: the SecretFlow conflict and a recommendation
 
-Status: **recommendation, waiting for the owner's decision.** Nothing has been renamed or published. The repository,
-releases and tags stay as they are until the owner decides.
+Status: **decided and implemented in 1.2.0** (ADR-014; decision D1 in EVOLUTION_DECISIONS.md, with a fresh
+registry, domain and trademark-aggregator check). The text below is the original research.
 
 ## The conflict
 

@@ -38,9 +38,25 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: cargo build --locked -p secretflow
+      - run: cargo build --locked -p guardchange
       - working-directory: sdk/typescript
         run: npm ci && npm run typecheck && npm test
+
+  # Every published release upgrades to this build: real old binaries, so a format change cannot pass (ADR-014).
+  upgrade:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p guardchange
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for v in 1.0.0 1.1.0; do
+            d="$RUNNER_TEMP/v$v"; mkdir -p "$d"
+            gh release download "v$v" -R "${{ github.repository }}" -D "$d" -p "secretflow-$v-x86_64-unknown-linux-gnu.tar.gz" -p SHA256SUMS
+            (cd "$d" && sha256sum -c --ignore-missing SHA256SUMS && tar xzf "secretflow-$v-x86_64-unknown-linux-gnu.tar.gz")
+            scripts/upgrade-from-release.sh "$d/secretflow-$v-x86_64-unknown-linux-gnu/secretflow" target/debug/guardchange "$RUNNER_TEMP/work-$v"
+          done
 
   supply-chain:
     runs-on: ubuntu-24.04

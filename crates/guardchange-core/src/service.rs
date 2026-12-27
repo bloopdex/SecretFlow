@@ -1,0 +1,2461 @@
+//! Every use case. The service is the only caller of the store: it authenticates, asks `policy::authorize`, runs the
+//! operation in one transaction and appends its audit event in that same transaction. Denied and failed operations
+//! are audited in a transaction of their own (the operation's was rolled back or never started).
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::Path;
+use zeroize::Zeroizing;
+
+use crate::audit;
+use crate::crypto::{self, Keyring};
+use crate::error::{Error, Kind, Result};
+use crate::model::*;
+use crate::policy::{self, Decision, Resource};
+use crate::rotation::{self, Step};
+use crate::store;
+
+/// An authenticated caller.
+#[derive(Debug, Clone, Serialize)]
+pub struct Principal {
+    pub name: String,
+    pub kind: IdentityKind,
+    #[serde(skip)]
+    pub token_id: i64,
+    #[serde(skip)]
+    grants: Vec<Grant>,
+}
+
+pub struct Service {
+    conn: Connection,
+    keys: Keyring,
+    /// Tests pin the clock; production reads the system clock.
+    pub fixed_now: Option<Timestamp>,
+    /// Set only while an approved or break-glass operation runs on this path (ADR-011).
+    bypass: Option<SecretPath>,
+    /// Failed authentications in the current minute: (minute, seen, not individually audited).
+    auth_failures: (i64, u32, u32),
+    /// `PRAGMA data_version` at the last authorization-seal check, and whether the seal verified (ADR-012).
+    authz: (i64, bool),
+}
+
+/// Failed authentications audited one by one per minute; beyond this they are counted and summarized, so a client
+/// without credentials cannot make every request cost a durable write.
+pub const AUTH_FAILURES_AUDITED_PER_MINUTE: u32 = 20;
+
+/// Days before `expires_at` at which a current version is reported as expiring.
+pub const EXPIRY_WARNING_DAYS: i64 = 14;
+/// Posture thresholds: a current version this old, a rotation open this long, a consumer silent this long.
+pub const STALE_SECRET_DAYS: i64 = 90;
+pub const STUCK_ROTATION_DAYS: i64 = 7;
+pub const INACTIVE_CONSUMER_DAYS: i64 = 30;
+const DAY: i64 = 86_400;
+pub const GENERATED_VALUE_LEN: usize = 32;
+/// Live tokens an identity without system `admin` may hold before it must revoke some to issue more.
+pub const MAX_SELF_ISSUED_TOKENS: i64 = 50;
+/// Open approval requests one identity may have at a time.
+pub const MAX_PENDING_APPROVALS: i64 = 20;
+/// How long an approval request stays open.
+pub const APPROVAL_TTL_DAYS: i64 = 1;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewApproval {
+    pub path: String,
+    /// `secret.revoke`, `version.revoke`, `rotation.force_complete`, `rotation.cancel` or `secret.unprotect`.
+    pub operation: String,
+    pub version: Option<i64>,
+    pub reason: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct NewValue {
+    /// The new value, or `None` to generate one.
+    pub value: Option<String>,
+    /// Length of a generated value (default 32).
+    pub generate_length: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateSecret {
+    pub path: String,
+    pub environment: String,
+    #[serde(default)]
+    pub description: String,
+    pub max_age_days: Option<i64>,
+    #[serde(flatten)]
+    pub value: NewValue,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RotateRequest {
+    #[serde(flatten)]
+    pub value: NewValue,
+    #[serde(default)]
+    pub reason: String,
+    pub idempotency_key: Option<String>,
+    /// Leave the new version staged (default: promote at once and open the adoption window).
+    #[serde(default)]
+    pub stage_only: bool,
+    /// Days consumers have to adopt the new version (1-365).
+    pub adopt_within_days: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewGrant {
+    pub identity: String,
+    pub actions: Vec<Action>,
+    pub path: String,
+    pub environment: Option<String>,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Serialize)]
+pub struct FetchedValue {
+    pub path: SecretPath,
+    pub version: i64,
+    pub value: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for FetchedValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FetchedValue({}@{}, <redacted>)", self.path, self.version)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsumerView {
+    #[serde(flatten)]
+    pub consumer: Consumer,
+    /// Evidence for the current version.
+    pub evidence: Evidence,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RotationView {
+    #[serde(flatten)]
+    pub rotation: Rotation,
+    pub consumers_total: usize,
+    pub consumers_adopted: usize,
+    /// Registered consumers with no evidence for the new version.
+    pub pending: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SecretView {
+    #[serde(flatten)]
+    pub secret: Secret,
+    pub versions: Vec<Version>,
+    pub consumers: Vec<ConsumerView>,
+    pub rotation: Option<RotationView>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct CreatedToken {
+    pub id: i64,
+    pub identity: String,
+    pub expires_at: Option<Timestamp>,
+    /// Shown once. Never stored.
+    pub token: Zeroizing<String>,
+}
+
+// Hand-written so a stray `{:?}` cannot print a value or a token.
+impl std::fmt::Debug for NewValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewValue")
+            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .field("generate_length", &self.generate_length)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CreatedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedToken")
+            .field("id", &self.id)
+            .field("identity", &self.identity)
+            .field("expires_at", &self.expires_at)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenInfo {
+    pub id: i64,
+    pub identity: String,
+    pub description: String,
+    pub created_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessReport {
+    pub identity: Identity,
+    pub grants: Vec<Grant>,
+    pub path: Option<String>,
+    pub environment: Option<String>,
+    pub decisions: Vec<(Action, Decision)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpiringVersion {
+    pub path: SecretPath,
+    pub version: i64,
+    pub expires_at: Timestamp,
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    pub identity: String,
+    pub kind: IdentityKind,
+    pub server_version: &'static str,
+    pub schema_version: i64,
+    pub visible_secrets: usize,
+    pub open_rotations: Vec<RotationView>,
+    pub expiring: Vec<ExpiringVersion>,
+    pub posture: Vec<Finding>,
+}
+
+/// A posture problem: `stale_secret`, `stuck_rotation`, `overdue_rotation` or `inactive_consumer`. Never carries
+/// values.
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub kind: &'static str,
+    pub path: SecretPath,
+    pub detail: String,
+    /// When the condition started; None for a consumer that has never fetched.
+    pub since: Option<Timestamp>,
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Service({:?})", self.keys)
+    }
+}
+
+impl Service {
+    /// Creates a new database with one admin identity and returns its first token (shown once).
+    pub fn init(db: &Path, keys: Keyring, admin: &str) -> Result<(Self, CreatedToken)> {
+        validate_identity_name(admin)?;
+        let mut conn = store::open(db)?;
+        store::migrate(&mut conn)?;
+        conn.execute_batch(AUTHZ_DIRTY)?;
+        conn.execute_batch(&authz_triggers())?;
+        let initialized: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM identities)", [], |r| r.get(0))?;
+        if initialized {
+            return Err(Error::conflict(
+                "already_initialized",
+                "this database is already initialized",
+            ));
+        }
+        let mut svc = Self::assemble(conn, keys)?;
+        let now = svc.now();
+        // A plain transaction: there is no seal to check yet; commit() creates the first one.
+        let tx = svc.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO identities (name, kind, created_at) VALUES (?1, 'user', ?2)",
+            params![admin, now],
+        )?;
+        tx.execute(
+            "INSERT INTO grants (identity, actions, path, created_by, created_at) VALUES (?1, 'admin', '**', 'system', ?2)",
+            params![admin, now],
+        )?;
+        let token = insert_token(&tx, &svc.keys, admin, "initial admin token", None)?;
+        audit::append(
+            &tx,
+            &svc.keys,
+            now,
+            "system",
+            "system.init",
+            admin,
+            "ok",
+            // `authz_sealed`: this database never existed without a seal, so it can never be taken for a 1.0 upgrade.
+            json!({"admin": admin, "token": token.id, "tokens_sealed": true, "authz_sealed": true}),
+        )?;
+        commit(tx, &svc.keys, now)?;
+        Ok((svc, token))
+    }
+
+    /// Opens an initialized database. Fails if the master key does not match (checked on the newest audit event).
+    pub fn open(db: &Path, keys: Keyring) -> Result<Self> {
+        if !db.exists() {
+            return Err(Error::invalid(
+                "database file does not exist; run `guardchange server init` first",
+            ));
+        }
+        let mut conn = store::open(db)?;
+        // Check the key before migrating: an upgrade started with the wrong key must change nothing.
+        if store::schema_version(&conn)? > 0 && !audit::verify_head(&conn, &keys)? {
+            return Err(Error::new(
+                Kind::Integrity,
+                "wrong_master_key",
+                "the master key does not match this database, or its newest audit event was modified",
+            ));
+        }
+        conn.execute_batch(AUTHZ_DIRTY)?;
+        // The migration and the one-time upgrade seal commit together: an interrupted upgrade leaves the old schema.
+        let tx = conn.transaction()?;
+        let prior = store::migrate_in(&tx)?;
+        if prior < 6 {
+            upgrade_seal(&tx, &keys, prior)?;
+        }
+        tx.commit()?;
+        conn.execute_batch(&authz_triggers())?;
+        Self::assemble(conn, keys)
+    }
+
+    /// `conn` has the authorization triggers installed.
+    fn assemble(conn: Connection, keys: Keyring) -> Result<Self> {
+        Ok(Self {
+            conn,
+            keys,
+            fixed_now: None,
+            bypass: None,
+            auth_failures: (0, 0, 0),
+            // No data_version is negative: the first request verifies the seal.
+            authz: (-1, false),
+        })
+    }
+
+    /// Why the sealed authorization state does not verify (ADR-012), or `None` when it does.
+    pub fn authz_problem(&self) -> Result<Option<&'static str>> {
+        authz_problem(&self.conn, &self.keys)
+    }
+
+    /// Offline recovery after `authz_problem` reported tampering: accepts the current authorization rows as they are
+    /// and seals them, audited with the operator's reason. Review identities, grants and tokens first, or restore a
+    /// backup instead. Token rows that fail their own MAC stay refused.
+    pub fn reseal_authz(&mut self, reason: &str) -> Result<()> {
+        require_reason(reason)?;
+        if let Some(p) = schema_problem(&self.conn)? {
+            // A planted trigger or view runs code inside the server: removing it is not a review decision.
+            return Err(Error::integrity(format!("{p}; restore a backup instead of re-sealing")));
+        }
+        let now = self.now();
+        let problem = authz_problem(&self.conn, &self.keys)?;
+        let tx = self.conn.transaction()?;
+        seal_authz(
+            &tx,
+            &self.keys,
+            now,
+            json!({"resealed_by_operator": true, "reason": reason, "problem": problem}),
+        )?;
+        tx.commit()?;
+        self.authz = (-1, false);
+        Ok(())
+    }
+
+    pub fn now(&self) -> Timestamp {
+        self.fixed_now.unwrap_or_else(now)
+    }
+
+    // ----- authentication and authorization -------------------------------------------------------------------
+
+    pub fn authenticate(&mut self, token: &str) -> Result<Principal> {
+        let now = self.now();
+        // One read snapshot for the token row, the seal check and the grants: a write by another connection lands
+        // either before all three or after them.
+        let tx = self.conn.transaction()?;
+        let found = tx
+            .query_row(
+                "SELECT t.id, t.identity, t.expires_at, t.revoked, i.kind, i.disabled, t.digest, t.mac
+                 FROM tokens t JOIN identities i ON i.name = t.identity WHERE t.digest = ?1",
+                [crypto::token_digest(token)],
+                |r| {
+                    let row = (
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, bool>(5)?,
+                    );
+                    let intact = self.keys.token_mac_matches(
+                        &token_row(row.0, &row.1, &r.get::<_, String>(6)?, row.2, row.3),
+                        &r.get::<_, Option<Vec<u8>>>(7)?.unwrap_or_default(),
+                    );
+                    Ok(intact.then_some(row))
+                },
+            )
+            .optional()?;
+        check_authz(&tx, &self.keys, &mut self.authz)?;
+        let reason = match &found {
+            None => "unknown token",
+            Some(None) => "token failed its integrity check",
+            Some(Some((.., true, _, _))) => "token revoked",
+            Some(Some((_, _, Some(exp), ..))) if *exp <= now => "token expired",
+            Some(Some((.., true))) => "identity disabled",
+            Some(Some(_)) => "",
+        };
+        // A row that fails its MAC names no one: its identity column is not trustworthy.
+        let found = found.flatten();
+        let grants = match &found {
+            Some((_, name, ..)) if reason.is_empty() => store::grants_of(&tx, name)?,
+            _ => Vec::new(),
+        };
+        tx.commit()?;
+        match found {
+            Some((id, name, _, _, kind, _)) if reason.is_empty() => Ok(Principal {
+                grants,
+                kind: IdentityKind::parse(&kind)?,
+                name,
+                token_id: id,
+            }),
+            other => {
+                self.flush_auth_failures();
+                self.auth_failures.1 += 1;
+                if self.auth_failures.1 > AUTH_FAILURES_AUDITED_PER_MINUTE {
+                    self.auth_failures.2 += 1;
+                } else {
+                    let actor = other.map(|o| o.1).unwrap_or_else(|| "anonymous".into());
+                    self.record_failure(
+                        &actor,
+                        "auth.authenticate",
+                        "-",
+                        &Error::unauthenticated(),
+                        json!({"reason": reason}),
+                    );
+                }
+                Err(Error::unauthenticated())
+            }
+        }
+    }
+
+    /// Once the minute of the counted failures is over, audits how many were not recorded one by one. The server calls
+    /// this every minute too, so a burst is summarized even when no further failure follows.
+    pub fn flush_auth_failures(&mut self) {
+        let minute = self.now() / 60;
+        if self.auth_failures.0 == minute {
+            return;
+        }
+        let (from, _, suppressed) = std::mem::replace(&mut self.auth_failures, (minute, 0, 0));
+        if suppressed > 0 {
+            self.record_failure(
+                "anonymous",
+                "auth.failures_suppressed",
+                "-",
+                &Error::unauthenticated(),
+                json!({"minute_start": from * 60, "count": suppressed}),
+            );
+        }
+    }
+
+    /// Audits a failed or denied operation in its own transaction and returns the error.
+    fn record_failure(&mut self, actor: &str, action: &str, target: &str, err: &Error, detail: Value) -> Error {
+        let now = self.now();
+        let outcome = match err.kind {
+            Kind::Forbidden | Kind::Unauthenticated => "denied",
+            _ => err.code,
+        };
+        // Over a verified state only, like every write: a trigger planted in the file must not run on this connection.
+        // A failure to audit a failure must not mask the original error; it is reported on stderr by the server.
+        let r = begin(&mut self.conn, &self.keys, &mut self.authz).and_then(|tx| {
+            audit::append(&tx, &self.keys, now, actor, action, target, outcome, detail)?;
+            commit(tx, &self.keys, now)
+        });
+        if let Err(e) = r {
+            eprintln!("guardchange: could not audit a failed operation: {e}");
+        }
+        err.clone()
+    }
+
+    fn deny(&mut self, p: &Principal, action: &str, target: &str, err: Error, d: Option<&Decision>) -> Error {
+        let detail = json!({"reason": d.map(|d| d.reason.clone()).unwrap_or_else(|| err.message.clone())});
+        self.record_failure(&p.name, action, target, &err, detail)
+    }
+
+    /// System-wide operations (identities, grants, the audit log).
+    fn require_system(&mut self, p: &Principal, action: Action, op: &str, target: &str) -> Result<()> {
+        let d = policy::authorize(
+            &p.grants,
+            action,
+            Resource {
+                path: None,
+                environment: None,
+            },
+            self.now(),
+        );
+        if d.allowed {
+            return Ok(());
+        }
+        let err = Error::forbidden(d.reason.clone());
+        Err(self.deny(p, op, target, err, Some(&d)))
+    }
+
+    /// Loads a secret and checks `action` on it. Identities that may not even list the secret get `not_found`, the
+    /// same answer as for a secret that does not exist (no existence oracle).
+    fn load(&mut self, p: &Principal, path: &str, action: Action, op: &str) -> Result<Secret> {
+        let path = SecretPath::parse(path)?;
+        let Some(secret) = store::secret(&self.conn, path.as_str())? else {
+            let err = Error::not_found("secret");
+            return Err(self.deny(p, op, path.as_str(), err, None));
+        };
+        let res = Resource {
+            path: Some(secret.path.as_str()),
+            environment: Some(&secret.environment),
+        };
+        let now = self.now();
+        let d = policy::authorize(&p.grants, action, res, now);
+        if d.allowed {
+            return Ok(secret);
+        }
+        let visible = policy::authorize(&p.grants, Action::List, res, now).allowed;
+        let err = if visible {
+            Error::forbidden(d.reason.clone())
+        } else {
+            Error::not_found("secret")
+        };
+        Err(self.deny(p, op, path.as_str(), err, Some(&d)))
+    }
+
+    fn visible(&self, p: &Principal, s: &Secret) -> bool {
+        let res = Resource {
+            path: Some(s.path.as_str()),
+            environment: Some(&s.environment),
+        };
+        policy::authorize(&p.grants, Action::List, res, self.now()).allowed
+    }
+
+    /// Runs `f` in a transaction. On error the transaction rolls back and the failure is audited separately.
+    fn write<T>(
+        &mut self,
+        p: &Principal,
+        op: &str,
+        target: &str,
+        f: impl FnOnce(&rusqlite::Transaction, &Keyring, Timestamp) -> Result<T>,
+    ) -> Result<T> {
+        let now = self.now();
+        // IMMEDIATE takes the write lock up front: concurrent writers queue (busy timeout) instead of failing on
+        // a read-to-write upgrade, so check-then-insert sequences see each other's commits.
+        let result = begin(&mut self.conn, &self.keys, &mut self.authz).and_then(|tx| {
+            let v = f(&tx, &self.keys, now)?;
+            commit(tx, &self.keys, now)?;
+            Ok(v)
+        });
+        result.map_err(|e| {
+            let detail = json!({"error": e.code});
+            self.record_failure(&p.name, op, target, &e, detail)
+        })
+    }
+
+    // ----- secrets ----------------------------------------------------------------------------------------------
+
+    pub fn create_secret(&mut self, p: &Principal, req: CreateSecret) -> Result<SecretView> {
+        let path = SecretPath::parse(&req.path)?;
+        validate_name("environment", &req.environment)?;
+        validate_description(&req.description)?;
+        validate_max_age(req.max_age_days)?;
+        let res = Resource {
+            path: Some(path.as_str()),
+            environment: Some(&req.environment),
+        };
+        let d = policy::authorize(&p.grants, Action::Write, res, self.now());
+        if !d.allowed {
+            let err = Error::forbidden(d.reason.clone());
+            return Err(self.deny(p, "secret.create", path.as_str(), err, Some(&d)));
+        }
+        let (value, generated) = resolve_value(req.value)?;
+        let owner = p.name.clone();
+        self.write(p, "secret.create", path.as_str(), |tx, keys, now| {
+            if store::secret(tx, path.as_str())?.is_some() {
+                return Err(Error::conflict("secret_exists", "a secret already exists at this path"));
+            }
+            tx.execute(
+                "INSERT INTO secrets (path, environment, description, owner, state, max_age_days, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?6)",
+                params![path.as_str(), req.environment, req.description, owner, req.max_age_days, now],
+            )?;
+            let sealed = keys.seal(path.as_str(), 1, value.as_bytes())?;
+            let expires = req.max_age_days.map(|d| now + d * DAY);
+            store::insert_version(tx, path.as_str(), 1, VersionState::Current, &sealed, &owner, now, expires)?;
+            audit::append(
+                tx, keys, now, &owner, "secret.create", path.as_str(), "ok",
+                json!({"environment": req.environment, "version": 1, "generated": generated}),
+            )?;
+            Ok(())
+        })?;
+        self.describe(p, path.as_str())
+    }
+
+    pub fn list_secrets(&self, p: &Principal) -> Result<Vec<Secret>> {
+        Ok(store::all_secrets(&self.conn)?
+            .into_iter()
+            .filter(|s| self.visible(p, s))
+            .collect())
+    }
+
+    pub fn describe(&mut self, p: &Principal, path: &str) -> Result<SecretView> {
+        let secret = self.load(p, path, Action::List, "secret.describe")?;
+        let path = secret.path.as_str();
+        let current = secret.current_version;
+        let consumers = store::consumers(&self.conn, path)?
+            .into_iter()
+            .map(|c| ConsumerView {
+                evidence: current.map_or(Evidence::None, |v| c.evidence_for(v)),
+                consumer: c,
+            })
+            .collect();
+        let rotation = store::open_rotation(&self.conn, path)?
+            .map(|r| rotation_view(&self.conn, r))
+            .transpose()?;
+        Ok(SecretView {
+            versions: store::versions(&self.conn, path)?,
+            consumers,
+            rotation,
+            secret,
+        })
+    }
+
+    /// Returns a value. Records the fetch in the consumer registry (applications and services) and the audit log.
+    pub fn fetch_value(&mut self, p: &Principal, path: &str, version: Option<i64>) -> Result<FetchedValue> {
+        let secret = self.load(p, path, Action::Read, "secret.read")?;
+        let path = secret.path.clone();
+        let fail = |svc: &mut Self, err: Error, v: Option<i64>| {
+            svc.record_failure(&p.name, "secret.read", path.as_str(), &err, json!({"version": v}))
+        };
+        if secret.state == SecretState::Revoked {
+            return Err(fail(
+                self,
+                Error::new(Kind::Gone, "secret_revoked", "this secret has been revoked"),
+                version,
+            ));
+        }
+        let Some(number) = version.or(secret.current_version) else {
+            return Err(fail(self, Error::not_found("version"), version));
+        };
+        let Some((state, sealed)) = store::version_sealed(&self.conn, path.as_str(), number)? else {
+            return Err(fail(self, Error::not_found("version"), Some(number)));
+        };
+        match state {
+            VersionState::Revoked => {
+                let err = Error::new(Kind::Gone, "version_revoked", "this version has been revoked");
+                return Err(fail(self, err, Some(number)));
+            }
+            VersionState::Staged => {
+                let res = Resource {
+                    path: Some(path.as_str()),
+                    environment: Some(&secret.environment),
+                };
+                if !policy::authorize(&p.grants, Action::Rotate, res, self.now()).allowed {
+                    let err = Error::forbidden("staged versions are readable only with the rotate action");
+                    return Err(fail(self, err, Some(number)));
+                }
+            }
+            VersionState::Current | VersionState::Previous => {}
+        }
+        let plain = match self.keys.open(path.as_str(), number, &sealed) {
+            Ok(p) => p,
+            Err(e) => return Err(fail(self, e, Some(number))),
+        };
+        let value = match std::str::from_utf8(&plain) {
+            Ok(s) => Zeroizing::new(s.to_owned()),
+            Err(_) => return Err(fail(self, Error::integrity("stored value is not UTF-8"), Some(number))),
+        };
+        // Reading a staged version (to apply it) is not adoption: only current/previous reads count as evidence.
+        let track = p.kind != IdentityKind::User && state != VersionState::Staged;
+        let name = p.name.clone();
+        self.write(p, "secret.read", path.as_str(), |tx, keys, now| {
+            if track {
+                tx.execute(
+                    "INSERT INTO consumers (path, identity, explicit, last_fetched_version, last_fetched_at)
+                     VALUES (?1, ?2, 0, ?3, ?4)
+                     ON CONFLICT (path, identity) DO UPDATE SET
+                       last_fetched_version = max(coalesce(last_fetched_version, 0), excluded.last_fetched_version),
+                       last_fetched_at = excluded.last_fetched_at",
+                    params![path.as_str(), name, number, now],
+                )?;
+                refresh_rotation(tx, keys, now, path.as_str())?;
+            }
+            audit::append(
+                tx,
+                keys,
+                now,
+                &name,
+                "secret.read",
+                path.as_str(),
+                "ok",
+                json!({"version": number}),
+            )?;
+            Ok(())
+        })?;
+        Ok(FetchedValue {
+            path,
+            version: number,
+            value,
+        })
+    }
+
+    /// A consumer states it has loaded `version`. Requires `read` on the secret.
+    pub fn acknowledge(&mut self, p: &Principal, path: &str, version: i64) -> Result<ConsumerView> {
+        let secret = self.load(p, path, Action::Read, "consumer.acknowledge")?;
+        let path = secret.path;
+        let name = p.name.clone();
+        self.write(p, "consumer.acknowledge", path.as_str(), |tx, keys, now| {
+            match store::version_sealed(tx, path.as_str(), version)? {
+                Some((VersionState::Current | VersionState::Previous, _)) => {}
+                Some(_) => {
+                    return Err(Error::conflict(
+                        "version_state",
+                        "only current or previous versions can be acknowledged",
+                    ));
+                }
+                None => return Err(Error::not_found("version")),
+            }
+            tx.execute(
+                "INSERT INTO consumers (path, identity, explicit, last_acked_version, last_acked_at)
+                 VALUES (?1, ?2, 0, ?3, ?4)
+                 ON CONFLICT (path, identity) DO UPDATE SET
+                   last_acked_version = max(coalesce(last_acked_version, 0), excluded.last_acked_version),
+                   last_acked_at = excluded.last_acked_at",
+                params![path.as_str(), name, version, now],
+            )?;
+            refresh_rotation(tx, keys, now, path.as_str())?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &name,
+                "consumer.acknowledge",
+                path.as_str(),
+                "ok",
+                json!({"version": version}),
+            )?;
+            let c = store::consumers(tx, path.as_str())?
+                .into_iter()
+                .find(|c| c.identity == name)
+                .expect("just written");
+            let current = store::secret(tx, path.as_str())?
+                .and_then(|s| s.current_version)
+                .unwrap_or(version);
+            Ok(ConsumerView {
+                evidence: c.evidence_for(current),
+                consumer: c,
+            })
+        })
+    }
+
+    /// Registers a consumer explicitly, so it counts for adoption even before its first fetch.
+    pub fn register_consumer(&mut self, p: &Principal, path: &str, identity: &str) -> Result<()> {
+        let secret = self.load(p, path, Action::Write, "consumer.register")?;
+        let path = secret.path;
+        let actor = p.name.clone();
+        let identity = identity.to_owned();
+        self.write(p, "consumer.register", path.as_str(), |tx, keys, now| {
+            if store::identity(tx, &identity)?.is_none() {
+                return Err(Error::not_found("identity"));
+            }
+            tx.execute(
+                "INSERT INTO consumers (path, identity, explicit) VALUES (?1, ?2, 1)
+                 ON CONFLICT (path, identity) DO UPDATE SET explicit = 1",
+                params![path.as_str(), identity],
+            )?;
+            refresh_rotation(tx, keys, now, path.as_str())?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "consumer.register",
+                path.as_str(),
+                "ok",
+                json!({"identity": identity}),
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn deregister_consumer(&mut self, p: &Principal, path: &str, identity: &str, reason: &str) -> Result<()> {
+        require_reason(reason)?;
+        let secret = self.load(p, path, Action::Write, "consumer.deregister")?;
+        // Removing a straggler would let the adoption gate pass without a second person (ADR-011).
+        self.guard(p, &secret, "consumer.deregister")?;
+        let path = secret.path;
+        let actor = p.name.clone();
+        let identity = identity.to_owned();
+        let reason = reason.to_owned();
+        self.write(p, "consumer.deregister", path.as_str(), |tx, keys, now| {
+            if tx.execute(
+                "DELETE FROM consumers WHERE path = ?1 AND identity = ?2",
+                params![path.as_str(), identity],
+            )? == 0
+            {
+                return Err(Error::not_found("consumer"));
+            }
+            refresh_rotation(tx, keys, now, path.as_str())?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "consumer.deregister",
+                path.as_str(),
+                "ok",
+                json!({"identity": identity, "reason": reason}),
+            )?;
+            Ok(())
+        })
+    }
+
+    // ----- rotation ---------------------------------------------------------------------------------------------
+
+    pub fn rotate(&mut self, p: &Principal, path: &str, req: RotateRequest) -> Result<RotationView> {
+        let secret = self.load(p, path, Action::Rotate, "rotation.initiate")?;
+        let path = secret.path.clone();
+        if let Some(key) = &req.idempotency_key {
+            if key.is_empty() || key.len() > 128 {
+                return Err(Error::invalid("idempotency key must be 1-128 characters"));
+            }
+            if let Some(r) = store::rotation_by_key(&self.conn, path.as_str(), key)? {
+                return rotation_view(&self.conn, r); // replay: same answer, no new work
+            }
+        }
+        validate_description(&req.reason)?;
+        if req.adopt_within_days.is_some_and(|d| !(1..=365).contains(&d)) {
+            return Err(Error::invalid("adopt_within_days must be 1-365"));
+        }
+        let (value, generated) = resolve_value(req.value)?;
+        let actor = p.name.clone();
+        let id = self.write(p, "rotation.initiate", path.as_str(), |tx, keys, now| {
+            if secret.state == SecretState::Revoked {
+                return Err(Error::new(Kind::Gone, "secret_revoked", "this secret has been revoked"));
+            }
+            if store::open_rotation(tx, path.as_str())?.is_some() {
+                return Err(Error::conflict("rotation_in_progress", "this secret already has an open rotation"));
+            }
+            let to: i64 = tx.query_row("SELECT max(number) + 1 FROM versions WHERE path = ?1", [path.as_str()], |r| r.get(0))?;
+            let sealed = keys.seal(path.as_str(), to, value.as_bytes())?;
+            let expires = secret.max_age_days.map(|d| now + d * DAY);
+            store::insert_version(tx, path.as_str(), to, VersionState::Staged, &sealed, &actor, now, expires)?;
+            let adopt_by = req.adopt_within_days.map(|d| now + d * DAY);
+            tx.execute(
+                "INSERT INTO rotations (path, from_version, to_version, state, reason, initiated_by, idempotency_key, created_at, updated_at, adopt_by)
+                 VALUES (?1, ?2, ?3, 'staged', ?4, ?5, ?6, ?7, ?7, ?8)",
+                params![path.as_str(), secret.current_version, to, req.reason, actor, req.idempotency_key, now, adopt_by],
+            )?;
+            let id = tx.last_insert_rowid();
+            audit::append(
+                tx, keys, now, &actor, "rotation.initiate", path.as_str(), "ok",
+                json!({"rotation": id, "from": secret.current_version, "to": to, "generated": generated, "reason": req.reason, "adopt_by": adopt_by}),
+            )?;
+            if !req.stage_only {
+                promote(tx, keys, now, &actor, id)?;
+            }
+            Ok(id)
+        })
+        .map_err(|e| match e.code {
+            // The unique index caught a concurrent rotate that passed the check above.
+            "constraint_violation" => Error::conflict("rotation_in_progress", "this secret already has an open rotation"),
+            _ => e,
+        })?;
+        rotation_view(&self.conn, store::rotation(&self.conn, id)?.expect("just created"))
+    }
+
+    pub fn promote(&mut self, p: &Principal, path: &str) -> Result<RotationView> {
+        let secret = self.load(p, path, Action::Rotate, "rotation.promote")?;
+        let actor = p.name.clone();
+        let path = secret.path;
+        let id = self.write(p, "rotation.promote", path.as_str(), |tx, keys, now| {
+            let r = store::open_rotation(tx, path.as_str())?.ok_or_else(|| Error::not_found("open rotation"))?;
+            promote(tx, keys, now, &actor, r.id)?;
+            Ok(r.id)
+        })?;
+        rotation_view(&self.conn, store::rotation(&self.conn, id)?.expect("exists"))
+    }
+
+    /// Recomputes adoption and returns the open rotation (or the most recent one).
+    pub fn rotation_status(&mut self, p: &Principal, path: &str) -> Result<RotationView> {
+        let secret = self.load(p, path, Action::List, "rotation.status")?;
+        let path = secret.path;
+        let now = self.now();
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
+        refresh_rotation(&tx, &self.keys, now, path.as_str())?;
+        commit(tx, &self.keys, now)?;
+        let r = store::rotations(&self.conn, Some(path.as_str()), 1)?
+            .pop()
+            .ok_or_else(|| Error::not_found("rotation"))?;
+        rotation_view(&self.conn, r)
+    }
+
+    pub fn list_rotations(&self, p: &Principal, limit: i64) -> Result<Vec<RotationView>> {
+        let mut out = Vec::new();
+        for r in store::rotations(&self.conn, None, limit.clamp(1, 500))? {
+            if store::secret(&self.conn, r.path.as_str())?.is_some_and(|s| self.visible(p, &s)) {
+                out.push(rotation_view(&self.conn, r)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Revokes the old version and completes the rotation. Refused until every registered consumer has evidence for
+    /// the new version, unless `force` (with a reason; the pending consumers are recorded).
+    pub fn complete_rotation(&mut self, p: &Principal, path: &str, force: bool, reason: &str) -> Result<RotationView> {
+        if force {
+            require_reason(reason)?;
+        }
+        let secret = self.load(p, path, Action::Revoke, "rotation.complete")?;
+        if force {
+            self.guard(p, &secret, "rotation.force_complete")?;
+        }
+        let path = secret.path;
+        let actor = p.name.clone();
+        let reason = reason.to_owned();
+        let id = self.write(p, "rotation.complete", path.as_str(), |tx, keys, now| {
+            refresh_rotation(tx, keys, now, path.as_str())?;
+            let r = store::open_rotation(tx, path.as_str())?.ok_or_else(|| Error::not_found("open rotation"))?;
+            let view = rotation_view(tx, r.clone())?;
+            let next = rotation::transition(r.state, Step::RevokeOld { forced: force }).map_err(|e| {
+                if e.code == "adoption_incomplete" {
+                    Error::conflict(
+                        e.code,
+                        format!(
+                            "{} of {} consumers have no evidence for version {}: {}",
+                            view.pending.len(),
+                            view.consumers_total,
+                            r.to_version,
+                            view.pending.join(", ")
+                        ),
+                    )
+                } else {
+                    e
+                }
+            })?;
+            let Some(next) = next else { return Ok(r.id) };
+            if let Some(from) = r.from_version {
+                store::set_version_state(tx, path.as_str(), from, VersionState::Revoked)?;
+            }
+            let forced = force && r.state != RotationState::Adopted;
+            tx.execute("UPDATE rotations SET forced = ?2 WHERE id = ?1", params![r.id, forced])?;
+            store::set_rotation_state(tx, r.id, next, now)?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "rotation.complete",
+                path.as_str(),
+                "ok",
+                json!({"rotation": r.id, "revoked_version": r.from_version, "forced": forced, "reason": reason,
+                       "pending_consumers": view.pending}),
+            )?;
+            Ok(r.id)
+        })?;
+        rotation_view(&self.conn, store::rotation(&self.conn, id)?.expect("exists"))
+    }
+
+    /// Abandons the open rotation: the new version is revoked and the old one is current again.
+    pub fn cancel_rotation(&mut self, p: &Principal, path: &str, reason: &str) -> Result<RotationView> {
+        require_reason(reason)?;
+        let secret = self.load(p, path, Action::Rotate, "rotation.cancel")?;
+        // Cancelling a promoted rotation brings the old (possibly compromised) version back: protected.
+        if store::open_rotation(&self.conn, secret.path.as_str())?.is_some_and(|r| r.state != RotationState::Staged) {
+            self.guard(p, &secret, "rotation.cancel")?;
+        }
+        let path = secret.path;
+        let actor = p.name.clone();
+        let reason = reason.to_owned();
+        let id = self.write(p, "rotation.cancel", path.as_str(), |tx, keys, now| {
+            let r = store::open_rotation(tx, path.as_str())?.ok_or_else(|| Error::not_found("open rotation"))?;
+            let Some(next) = rotation::transition(r.state, Step::Cancel)? else {
+                return Ok(r.id);
+            };
+            // Order matters: the unique index allows only one current version at any moment.
+            store::set_version_state(tx, path.as_str(), r.to_version, VersionState::Revoked)?;
+            if let Some(from) = r.from_version
+                && r.state != RotationState::Staged
+            {
+                store::set_version_state(tx, path.as_str(), from, VersionState::Current)?;
+            }
+            store::set_rotation_state(tx, r.id, next, now)?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "rotation.cancel",
+                path.as_str(),
+                "ok",
+                json!({"rotation": r.id, "revoked_version": r.to_version, "reason": reason}),
+            )?;
+            Ok(r.id)
+        })?;
+        rotation_view(&self.conn, store::rotation(&self.conn, id)?.expect("exists"))
+    }
+
+    // ----- revocation -------------------------------------------------------------------------------------------
+
+    /// Revokes one non-current version that is not part of an open rotation.
+    pub fn revoke_version(&mut self, p: &Principal, path: &str, number: i64, reason: &str) -> Result<()> {
+        require_reason(reason)?;
+        let secret = self.load(p, path, Action::Revoke, "version.revoke")?;
+        self.guard(p, &secret, "version.revoke")?;
+        let path = secret.path;
+        let actor = p.name.clone();
+        let reason = reason.to_owned();
+        self.write(p, "version.revoke", path.as_str(), |tx, keys, now| {
+            let state = store::version_sealed(tx, path.as_str(), number)?
+                .ok_or_else(|| Error::not_found("version"))?
+                .0;
+            match state {
+                VersionState::Current => {
+                    return Err(Error::conflict(
+                        "version_current",
+                        "rotate first, or revoke the whole secret",
+                    ));
+                }
+                VersionState::Revoked => return Ok(()),
+                _ => {}
+            }
+            if let Some(r) = store::open_rotation(tx, path.as_str())?
+                && (r.from_version == Some(number) || r.to_version == number)
+            {
+                return Err(Error::conflict(
+                    "rotation_in_progress",
+                    "this version belongs to the open rotation; complete or cancel the rotation",
+                ));
+            }
+            store::set_version_state(tx, path.as_str(), number, VersionState::Revoked)?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "version.revoke",
+                path.as_str(),
+                "ok",
+                json!({"version": number, "reason": reason}),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Emergency: revokes every version, cancels any open rotation and marks the secret revoked.
+    pub fn revoke_secret(&mut self, p: &Principal, path: &str, reason: &str) -> Result<()> {
+        require_reason(reason)?;
+        let secret = self.load(p, path, Action::Revoke, "secret.revoke")?;
+        self.guard(p, &secret, "secret.revoke")?;
+        let path = secret.path;
+        let actor = p.name.clone();
+        let reason = reason.to_owned();
+        self.write(p, "secret.revoke", path.as_str(), |tx, keys, now| {
+            if let Some(r) = store::open_rotation(tx, path.as_str())? {
+                store::set_rotation_state(tx, r.id, RotationState::Cancelled, now)?;
+            }
+            tx.execute("UPDATE versions SET state = 'revoked' WHERE path = ?1", [path.as_str()])?;
+            tx.execute(
+                "UPDATE secrets SET state = 'revoked', updated_at = ?2 WHERE path = ?1",
+                params![path.as_str(), now],
+            )?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "secret.revoke",
+                path.as_str(),
+                "ok",
+                json!({"reason": reason}),
+            )?;
+            Ok(())
+        })
+    }
+
+    // ----- protection, approvals and break-glass (ADR-011) ------------------------------------------------------
+
+    /// Refuses a protected operation unless it runs under an approval or break-glass.
+    fn guard(&mut self, p: &Principal, secret: &Secret, op: &str) -> Result<()> {
+        if !secret.approval_required || self.bypass.as_ref() == Some(&secret.path) {
+            return Ok(());
+        }
+        let err = Error::conflict(
+            "approval_required",
+            if op == "consumer.deregister" {
+                "this secret is protected: removing a consumer needs break-glass (or unprotect it by approval first)"
+            } else {
+                "this secret is protected: another identity must approve (`guardchange approval request`), or use \
+                 break-glass"
+            },
+        );
+        Err(self.record_failure(&p.name, op, secret.path.as_str(), &err, json!({})))
+    }
+
+    fn set_protection(&mut self, p: &Principal, path: &str, on: bool) -> Result<()> {
+        let op = if on { "secret.protect" } else { "secret.unprotect" };
+        let secret = self.load(p, path, Action::Admin, op)?;
+        if !on {
+            self.guard(p, &secret, op)?;
+        }
+        let path = secret.path;
+        let actor = p.name.clone();
+        self.write(p, op, path.as_str(), |tx, keys, now| {
+            tx.execute(
+                "UPDATE secrets SET approval_required = ?2, updated_at = ?3 WHERE path = ?1",
+                params![path.as_str(), on, now],
+            )?;
+            audit::append(tx, keys, now, &actor, op, path.as_str(), "ok", json!({}))?;
+            Ok(())
+        })
+    }
+
+    /// Protects a secret: revocation, forced completion and unprotecting then need a second identity's approval.
+    pub fn protect(&mut self, p: &Principal, path: &str) -> Result<()> {
+        self.set_protection(p, path, true)
+    }
+
+    fn approval_view(&self, id: i64) -> Result<Approval> {
+        let mut a = store::approval(&self.conn, id)?.ok_or_else(|| Error::not_found("approval"))?;
+        if a.state == "pending" && a.expires_at <= self.now() {
+            a.state = "expired".into();
+        }
+        Ok(a)
+    }
+
+    /// Loads an approval for a decision: the caller needs the operation's action on its path.
+    fn decidable(&mut self, p: &Principal, id: i64, op: &str) -> Result<Approval> {
+        let a = self.approval_view(id)?;
+        // Same answer as a missing id, so approval ids do not reveal secrets the caller cannot see.
+        self.load(p, a.path.as_str(), approval_action(&a.operation)?, op)
+            .map_err(|e| {
+                if e.code == "not_found" {
+                    Error::not_found("approval")
+                } else {
+                    e
+                }
+            })?;
+        if a.state != "pending" {
+            let err = Error::conflict("approval_decided", format!("approval {id} is {}", a.state));
+            return Err(self.record_failure(&p.name, op, a.path.as_str(), &err, json!({"approval": id})));
+        }
+        Ok(a)
+    }
+
+    pub fn request_approval(&mut self, p: &Principal, req: NewApproval) -> Result<Approval> {
+        let action = approval_action(&req.operation)?;
+        require_reason(&req.reason)?;
+        if (req.operation == "version.revoke") != req.version.is_some() {
+            return Err(Error::invalid(
+                "version is required for version.revoke, and only for it",
+            ));
+        }
+        let secret = self.load(p, &req.path, action, "approval.request")?;
+        if !secret.approval_required {
+            return Err(Error::invalid(
+                "this secret is not protected; run the operation directly",
+            ));
+        }
+        let path = secret.path;
+        let rotation_id = if req.operation.starts_with("rotation.") {
+            let r =
+                store::open_rotation(&self.conn, path.as_str())?.ok_or_else(|| Error::not_found("open rotation"))?;
+            Some(r.id)
+        } else {
+            None
+        };
+        let actor = p.name.clone();
+        let id = self.write(p, "approval.request", path.as_str(), |tx, keys, now| {
+            // Bounds what one identity can add to the sealed state (each change re-seals all of it).
+            let pending: i64 = tx.query_row(
+                "SELECT count(*) FROM approvals WHERE requested_by = ?1 AND state = 'pending' AND expires_at > ?2",
+                params![actor, now],
+                |r| r.get(0),
+            )?;
+            if pending >= MAX_PENDING_APPROVALS {
+                return Err(Error::conflict(
+                    "too_many_approvals",
+                    format!("you already have {pending} open approval requests; withdraw some first"),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO approvals (path, operation, version, reason, requested_by, state, created_at, expires_at,
+                                        rotation_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8)",
+                params![
+                    path.as_str(),
+                    req.operation,
+                    req.version,
+                    req.reason,
+                    actor,
+                    now,
+                    now + APPROVAL_TTL_DAYS * DAY,
+                    rotation_id
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let detail =
+                json!({"approval": id, "operation": req.operation, "version": req.version, "reason": req.reason});
+            audit::append(tx, keys, now, &actor, "approval.request", path.as_str(), "ok", detail)?;
+            Ok(id)
+        })?;
+        self.approval_view(id)
+    }
+
+    /// A second identity approves: the operation runs now, as the approver, and both names are on the record.
+    pub fn approve(&mut self, p: &Principal, id: i64) -> Result<Approval> {
+        let a = self.decidable(p, id, "approval.approve")?;
+        if a.requested_by == p.name {
+            let err = Error::new(
+                Kind::Forbidden,
+                "self_approval",
+                "a request needs another identity's approval",
+            );
+            return Err(self.record_failure(
+                &p.name,
+                "approval.approve",
+                a.path.as_str(),
+                &err,
+                json!({"approval": id}),
+            ));
+        }
+        let stale = match a.rotation_id {
+            Some(rid) => store::open_rotation(&self.conn, a.path.as_str())?.is_none_or(|r| r.id != rid),
+            None => false,
+        };
+        // The requester must still be enabled and still hold the action: an approval adds a second person, it does
+        // not revive access taken away after the request.
+        let action = approval_action(&a.operation)?;
+        let requester_ok = match store::identity(&self.conn, &a.requested_by)? {
+            Some(i) if !i.disabled => {
+                let secret = store::secret(&self.conn, a.path.as_str())?.ok_or_else(|| Error::not_found("secret"))?;
+                let res = Resource {
+                    path: Some(secret.path.as_str()),
+                    environment: Some(&secret.environment),
+                };
+                policy::authorize(&store::grants_of(&self.conn, &i.name)?, action, res, self.now()).allowed
+            }
+            _ => false,
+        };
+        if stale || !requester_ok {
+            let err = Error::conflict(
+                "approval_stale",
+                if stale {
+                    "the rotation this request was made for is no longer open"
+                } else {
+                    "the requester no longer holds this permission"
+                },
+            );
+            return Err(self.record_failure(
+                &p.name,
+                "approval.approve",
+                a.path.as_str(),
+                &err,
+                json!({"approval": id}),
+            ));
+        }
+        let path = a.path.as_str().to_owned();
+        self.bypass = Some(a.path.clone());
+        let done = match a.operation.as_str() {
+            "secret.revoke" => self.revoke_secret(p, &path, &a.reason),
+            "version.revoke" => self.revoke_version(p, &path, a.version.unwrap_or_default(), &a.reason),
+            "rotation.force_complete" => self.complete_rotation(p, &path, true, &a.reason).map(|_| ()),
+            "rotation.cancel" => self.cancel_rotation(p, &path, &a.reason).map(|_| ()),
+            _ => self.set_protection(p, &path, false),
+        };
+        self.bypass = None;
+        done?;
+        self.decide(p, &a, "executed", "approval.approve")
+    }
+
+    /// Rejects a pending request; the requester may withdraw their own.
+    pub fn reject(&mut self, p: &Principal, id: i64) -> Result<Approval> {
+        let a = self.decidable(p, id, "approval.reject")?;
+        self.decide(p, &a, "rejected", "approval.reject")
+    }
+
+    fn decide(&mut self, p: &Principal, a: &Approval, state: &str, op: &str) -> Result<Approval> {
+        let actor = p.name.clone();
+        self.write(p, op, a.path.as_str(), |tx, keys, now| {
+            tx.execute(
+                "UPDATE approvals SET state = ?2, decided_by = ?3, decided_at = ?4 WHERE id = ?1",
+                params![a.id, state, actor, now],
+            )?;
+            let detail = json!({"approval": a.id, "operation": a.operation, "requested_by": a.requested_by});
+            audit::append(tx, keys, now, &actor, op, a.path.as_str(), "ok", detail)?;
+            Ok(())
+        })?;
+        self.approval_view(a.id)
+    }
+
+    /// Recent requests on secrets the caller can list, newest first.
+    pub fn list_approvals(&self, p: &Principal) -> Result<Vec<Approval>> {
+        let visible: std::collections::HashSet<_> = self.list_secrets(p)?.into_iter().map(|s| s.path).collect();
+        let now = self.now();
+        Ok(store::approvals(&self.conn, 200)?
+            .into_iter()
+            .filter(|a| visible.contains(&a.path))
+            .map(|mut a| {
+                if a.state == "pending" && a.expires_at <= now {
+                    a.state = "expired".into();
+                }
+                a
+            })
+            .collect())
+    }
+
+    /// Emergency access: runs a protected operation without a second approver. Needs `admin` on the path and a
+    /// reason, and is recorded as `approval.bypassed` before the operation runs.
+    pub fn break_glass<T>(
+        &mut self,
+        p: &Principal,
+        path: &str,
+        operation: &str,
+        reason: &str,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        require_reason(reason)?;
+        let secret = self.load(p, path, Action::Admin, "approval.bypass")?;
+        let actor = p.name.clone();
+        self.write(p, "approval.bypass", secret.path.as_str(), |tx, keys, now| {
+            let detail = json!({"operation": operation, "reason": reason});
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "approval.bypassed",
+                secret.path.as_str(),
+                "ok",
+                detail,
+            )?;
+            Ok(())
+        })?;
+        self.bypass = Some(secret.path);
+        let r = f(self);
+        self.bypass = None;
+        r
+    }
+
+    // ----- identities, tokens and grants ------------------------------------------------------------------------
+
+    pub fn create_identity(&mut self, p: &Principal, name: &str, kind: IdentityKind) -> Result<Identity> {
+        self.require_system(p, Action::Admin, "identity.create", name)?;
+        validate_identity_name(name)?;
+        let actor = p.name.clone();
+        self.write(p, "identity.create", name, |tx, keys, now| {
+            if store::identity(tx, name)?.is_some() {
+                return Err(Error::conflict(
+                    "identity_exists",
+                    "an identity with this name already exists",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO identities (name, kind, created_at) VALUES (?1, ?2, ?3)",
+                params![name, kind.as_str(), now],
+            )?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "identity.create",
+                name,
+                "ok",
+                json!({"kind": kind}),
+            )?;
+            Ok(store::identity(tx, name)?.expect("just inserted"))
+        })
+    }
+
+    pub fn list_identities(&mut self, p: &Principal) -> Result<Vec<Identity>> {
+        self.require_system(p, Action::Admin, "identity.list", "-")?;
+        let mut st = self
+            .conn
+            .prepare("SELECT name, kind, disabled, created_at FROM identities ORDER BY name")?;
+        let rows = st.query_map([], store::map_identity)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_identity_disabled(&mut self, p: &Principal, name: &str, disabled: bool) -> Result<()> {
+        self.require_system(p, Action::Admin, "identity.disable", name)?;
+        if disabled && name == p.name {
+            return Err(Error::conflict("self_lockout", "you cannot disable your own identity"));
+        }
+        let actor = p.name.clone();
+        let op = if disabled {
+            "identity.disable"
+        } else {
+            "identity.enable"
+        };
+        self.write(p, op, name, |tx, keys, now| {
+            if tx.execute(
+                "UPDATE identities SET disabled = ?2 WHERE name = ?1",
+                params![name, disabled],
+            )? == 0
+            {
+                return Err(Error::not_found("identity"));
+            }
+            audit::append(tx, keys, now, &actor, op, name, "ok", json!({}))?;
+            Ok(())
+        })
+    }
+
+    /// Admins create tokens for anyone; any identity may create tokens for itself.
+    pub fn create_token(
+        &mut self,
+        p: &Principal,
+        identity: &str,
+        ttl_seconds: Option<i64>,
+        description: &str,
+    ) -> Result<CreatedToken> {
+        if identity != p.name {
+            self.require_system(p, Action::Admin, "token.create", identity)?;
+        }
+        validate_description(description)?;
+        if ttl_seconds.is_some_and(|t| t <= 0) {
+            return Err(Error::invalid("ttl must be positive"));
+        }
+        let now = self.now();
+        let expires_at = match ttl_seconds {
+            Some(s) => Some(now.checked_add(s).ok_or_else(|| Error::invalid("ttl is too large"))?),
+            None => None,
+        };
+        let system = Resource {
+            path: None,
+            environment: None,
+        };
+        if identity == p.name && !policy::authorize(&p.grants, Action::Admin, system, now).allowed {
+            // A short-lived credential must not be able to extend itself.
+            let parent: Option<Timestamp> = self
+                .conn
+                .query_row("SELECT expires_at FROM tokens WHERE id = ?1", [p.token_id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            if let Some(limit) = parent
+                && expires_at.is_none_or(|e| e > limit)
+            {
+                return Err(Error::invalid(
+                    "a self-issued token cannot outlive the token that creates it; set a shorter --ttl",
+                ));
+            }
+            // Bounds what one identity can add to the sealed state (each change re-seals all of it).
+            let live: i64 = self.conn.query_row(
+                "SELECT count(*) FROM tokens WHERE identity = ?1 AND NOT revoked AND (expires_at IS NULL OR expires_at > ?2)",
+                params![identity, now],
+                |r| r.get(0),
+            )?;
+            if live >= MAX_SELF_ISSUED_TOKENS {
+                return Err(Error::conflict(
+                    "too_many_tokens",
+                    format!("this identity already has {live} live tokens; revoke some first"),
+                ));
+            }
+        }
+        let actor = p.name.clone();
+        let parent = (identity == p.name).then_some(p.token_id);
+        self.write(p, "token.create", identity, |tx, keys, now| {
+            if store::identity(tx, identity)?.is_none() {
+                return Err(Error::not_found("identity"));
+            }
+            let t = insert_token(tx, keys, identity, description, expires_at)?;
+            // A token issued for one's own identity is revoked with the token that issued it (a stolen token
+            // cannot leave descendants behind). Tokens an admin issues for others are independent.
+            tx.execute("UPDATE tokens SET parent = ?2 WHERE id = ?1", params![t.id, parent])?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "token.create",
+                identity,
+                "ok",
+                json!({"token": t.id, "expires_at": t.expires_at}),
+            )?;
+            Ok(t)
+        })
+    }
+
+    pub fn list_tokens(&mut self, p: &Principal, identity: &str) -> Result<Vec<TokenInfo>> {
+        if identity != p.name {
+            self.require_system(p, Action::Admin, "token.list", identity)?;
+        }
+        let mut st = self.conn.prepare(
+            "SELECT id, identity, description, created_at, expires_at, revoked FROM tokens WHERE identity = ?1 ORDER BY id",
+        )?;
+        let rows = st.query_map([identity], |r| {
+            Ok(TokenInfo {
+                id: r.get(0)?,
+                identity: r.get(1)?,
+                description: r.get(2)?,
+                created_at: r.get(3)?,
+                expires_at: r.get(4)?,
+                revoked: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn revoke_token(&mut self, p: &Principal, id: i64) -> Result<()> {
+        let owner: Option<String> = self
+            .conn
+            .query_row("SELECT identity FROM tokens WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        let owner = owner.ok_or_else(|| Error::not_found("token"))?;
+        if owner != p.name {
+            // The denial is audited; the caller sees the same answer as for a missing id.
+            self.require_system(p, Action::Admin, "token.revoke", &owner)
+                .map_err(|e| {
+                    if e.code == "forbidden" {
+                        Error::not_found("token")
+                    } else {
+                        e
+                    }
+                })?;
+        }
+        let actor = p.name.clone();
+        self.write(p, "token.revoke", &owner, |tx, keys, now| {
+            let tree: Vec<i64> = tx
+                .prepare(
+                    "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT t.id FROM tokens t JOIN tree ON t.parent = tree.id)
+                     SELECT id FROM tree ORDER BY id",
+                )?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for t in &tree {
+                tx.execute("UPDATE tokens SET revoked = 1 WHERE id = ?1", [t])?;
+                // Sealing a revoked row unconditionally is safe: revoked tokens are refused either way.
+                seal_tokens(tx, keys, Some(*t), false)?;
+            }
+            let issued: Vec<_> = tree.iter().filter(|t| **t != id).collect();
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "token.revoke",
+                &owner,
+                "ok",
+                json!({"token": id, "issued_by_it": issued}),
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn add_grant(&mut self, p: &Principal, g: NewGrant) -> Result<Grant> {
+        self.require_system(p, Action::Admin, "grant.create", &g.identity)?;
+        policy::validate_pattern(&g.path)?;
+        if g.actions.is_empty() {
+            return Err(Error::invalid("a grant needs at least one action"));
+        }
+        if let Some(e) = &g.environment {
+            validate_name("environment", e)?;
+        }
+        let mut actions = g.actions.clone();
+        actions.sort();
+        actions.dedup();
+        let actor = p.name.clone();
+        self.write(p, "grant.create", &g.identity, |tx, keys, now| {
+            if store::identity(tx, &g.identity)?.is_none() {
+                return Err(Error::not_found("identity"));
+            }
+            let list: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
+            tx.execute(
+                "INSERT INTO grants (identity, actions, path, environment, expires_at, created_by, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    g.identity,
+                    list.join(","),
+                    g.path,
+                    g.environment,
+                    g.expires_at,
+                    actor,
+                    now
+                ],
+            )?;
+            let grant = Grant {
+                id: tx.last_insert_rowid(),
+                identity: g.identity.clone(),
+                actions: actions.clone(),
+                path: g.path.clone(),
+                environment: g.environment.clone(),
+                expires_at: g.expires_at,
+            };
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "grant.create",
+                &g.identity,
+                "ok",
+                serde_json::to_value(&grant).expect("serializes"),
+            )?;
+            Ok(grant)
+        })
+    }
+
+    pub fn remove_grant(&mut self, p: &Principal, id: i64) -> Result<()> {
+        self.require_system(p, Action::Admin, "grant.delete", &id.to_string())?;
+        let actor = p.name.clone();
+        self.write(p, "grant.delete", &id.to_string(), |tx, keys, now| {
+            let g = tx
+                .query_row(
+                    "SELECT id, identity, actions, path, environment, expires_at FROM grants WHERE id = ?1",
+                    [id],
+                    store::map_grant,
+                )
+                .optional()?
+                .ok_or_else(|| Error::not_found("grant"))?;
+            tx.execute("DELETE FROM grants WHERE id = ?1", [id])?;
+            audit::append(
+                tx,
+                keys,
+                now,
+                &actor,
+                "grant.delete",
+                &g.identity,
+                "ok",
+                serde_json::to_value(&g).expect("serializes"),
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_grants(&mut self, p: &Principal, identity: Option<&str>) -> Result<Vec<Grant>> {
+        if identity != Some(p.name.as_str()) {
+            self.require_system(p, Action::Admin, "grant.list", identity.unwrap_or("-"))?;
+        }
+        let mut st = self.conn.prepare(
+            "SELECT id, identity, actions, path, environment, expires_at FROM grants WHERE ?1 IS NULL OR identity = ?1 ORDER BY id",
+        )?;
+        let rows = st.query_map([identity], store::map_grant)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Explains what `identity` may do, optionally on one path. Admins may inspect anyone; others only themselves.
+    pub fn inspect(&mut self, p: &Principal, identity: &str, path: Option<&str>) -> Result<AccessReport> {
+        if identity != p.name {
+            self.require_system(p, Action::Admin, "access.inspect", identity)?;
+        }
+        let ident = store::identity(&self.conn, identity)?.ok_or_else(|| Error::not_found("identity"))?;
+        let grants = store::grants_of(&self.conn, identity)?;
+        let (path, environment) = match path {
+            None => (None, None),
+            Some(raw) => {
+                let sp = SecretPath::parse(raw)?;
+                // Only reveal the environment of secrets the caller can see.
+                let env = store::secret(&self.conn, sp.as_str())?
+                    .filter(|s| self.visible(p, s))
+                    .map(|s| s.environment);
+                (Some(sp.as_str().to_owned()), env)
+            }
+        };
+        let now = self.now();
+        let decisions = if ident.disabled {
+            Action::ALL
+                .iter()
+                .map(|a| {
+                    (
+                        *a,
+                        Decision {
+                            allowed: false,
+                            reason: "identity is disabled".into(),
+                            grant: None,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            let res = Resource {
+                path: path.as_deref(),
+                environment: environment.as_deref(),
+            };
+            Action::ALL
+                .iter()
+                .map(|a| (*a, policy::authorize(&grants, *a, res, now)))
+                .collect()
+        };
+        Ok(AccessReport {
+            identity: ident,
+            grants,
+            path,
+            environment,
+            decisions,
+        })
+    }
+
+    // ----- audit and status -------------------------------------------------------------------------------------
+
+    pub fn audit_list(
+        &mut self,
+        p: &Principal,
+        after: i64,
+        limit: i64,
+        target: Option<&str>,
+    ) -> Result<Vec<AuditEvent>> {
+        self.require_system(p, Action::Audit, "audit.list", "-")?;
+        audit::list(&self.conn, after, limit.clamp(1, 1000), target)
+    }
+
+    pub fn audit_verify(
+        &mut self,
+        p: &Principal,
+        expect_seq: Option<i64>,
+        expect_mac: Option<&str>,
+    ) -> Result<audit::Verification> {
+        if expect_seq.is_some_and(|s| s < 1) || (expect_mac.is_some() && expect_seq.is_none()) {
+            // A check that silently compares nothing would read as a pass.
+            return Err(Error::invalid(
+                "an anchor is expect_seq >= 1, optionally with expect_mac",
+            ));
+        }
+        self.require_system(p, Action::Audit, "audit.verify", "-")?;
+        audit::verify(&self.conn, &self.keys, expect_seq, expect_mac)
+    }
+
+    pub fn status(&mut self, p: &Principal) -> Result<Status> {
+        let now = self.now();
+        let secrets = self.list_secrets(p)?;
+        let mut expiring = Vec::new();
+        let mut open_rotations = Vec::new();
+        let mut posture = Vec::new();
+        let mut find = |kind, path: &SecretPath, detail, since| {
+            posture.push(Finding {
+                kind,
+                path: path.clone(),
+                detail,
+                since,
+            })
+        };
+        for s in &secrets {
+            if let Some(r) = store::open_rotation(&self.conn, s.path.as_str())? {
+                let view = rotation_view(&self.conn, r)?;
+                let r = &view.rotation;
+                if r.created_at <= now - STUCK_ROTATION_DAYS * DAY {
+                    let detail = format!(
+                        "rotation to v{} {} for {} days, {} consumer(s) pending",
+                        r.to_version,
+                        r.state.as_str(),
+                        (now - r.created_at) / DAY,
+                        view.pending.len()
+                    );
+                    find("stuck_rotation", &s.path, detail, Some(r.created_at));
+                }
+                if let Some(d) = r.adopt_by.filter(|d| *d <= now && r.state != RotationState::Adopted) {
+                    let detail = format!(
+                        "adoption deadline for v{} passed, waiting for: {}",
+                        r.to_version,
+                        view.pending.join(", ")
+                    );
+                    find("overdue_rotation", &s.path, detail, Some(d));
+                }
+                open_rotations.push(view);
+            }
+            for c in store::consumers(&self.conn, s.path.as_str())? {
+                let last = c.last_fetched_at.max(c.last_acked_at);
+                if last.is_none_or(|t| t <= now - INACTIVE_CONSUMER_DAYS * DAY) {
+                    let detail = match last {
+                        Some(t) => format!("consumer {} has not fetched for {} days", c.identity, (now - t) / DAY),
+                        None => format!("consumer {} has never fetched", c.identity),
+                    };
+                    find("inactive_consumer", &s.path, detail, last);
+                }
+            }
+            let Some(cur) = s.current_version else { continue };
+            let (exp, created): (Option<i64>, i64) = self.conn.query_row(
+                "SELECT expires_at, created_at FROM versions WHERE path = ?1 AND number = ?2",
+                params![s.path.as_str(), cur],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if created <= now - STALE_SECRET_DAYS * DAY {
+                let detail = format!("v{cur} not rotated for {} days", (now - created) / DAY);
+                find("stale_secret", &s.path, detail, Some(created));
+            }
+            if let Some(exp) = exp.filter(|e| *e <= now + EXPIRY_WARNING_DAYS * DAY) {
+                expiring.push(ExpiringVersion {
+                    path: s.path.clone(),
+                    version: cur,
+                    expires_at: exp,
+                    expired: exp <= now,
+                });
+            }
+        }
+        Ok(Status {
+            identity: p.name.clone(),
+            kind: p.kind,
+            server_version: env!("CARGO_PKG_VERSION"),
+            schema_version: store::schema_version(&self.conn)?,
+            visible_secrets: secrets.len(),
+            open_rotations,
+            expiring,
+            posture,
+        })
+    }
+
+    /// Opens every stored version and verifies the audit chain: the integrity check for a restored backup.
+    pub fn check_integrity(&self) -> Result<IntegrityReport> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path, number, key_id, dek, value FROM versions ORDER BY path, number")?;
+        let mut rows = st.query([])?;
+        let (mut checked, mut failed) = (0, Vec::new());
+        while let Some(r) = rows.next()? {
+            let (path, number): (String, i64) = (r.get(0)?, r.get(1)?);
+            let sealed = crypto::Sealed {
+                key_id: r.get(2)?,
+                dek: r.get(3)?,
+                value: r.get(4)?,
+            };
+            checked += 1;
+            if self.keys.open(&path, number, &sealed).is_err() {
+                failed.push(format!("{path}@{number}"));
+            }
+        }
+        let audit = audit::verify(&self.conn, &self.keys, None, None)?;
+        let mut tokens_failed = Vec::new();
+        let mut st = self
+            .conn
+            .prepare("SELECT id, identity, digest, expires_at, revoked, mac FROM tokens ORDER BY id")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let row = token_row(
+                id,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            );
+            if !self
+                .keys
+                .token_mac_matches(&row, &r.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default())
+            {
+                tokens_failed.push(id);
+            }
+        }
+        let authz = authz_problem(&self.conn, &self.keys)?;
+        Ok(IntegrityReport {
+            ok: failed.is_empty() && audit.ok && tokens_failed.is_empty() && authz.is_none(),
+            versions_checked: checked,
+            versions_failed: failed,
+            tokens_failed,
+            authz,
+            audit,
+        })
+    }
+
+    /// Offline recovery (server stopped; needs the master key and the database file): a new token for an existing,
+    /// enabled identity, audited as `system`. For a lost admin token, or after token rows failed their integrity check.
+    pub fn recovery_token(&mut self, identity: &str, ttl_seconds: Option<i64>) -> Result<CreatedToken> {
+        let now = self.now();
+        let expires_at = match ttl_seconds {
+            Some(s) if s > 0 => Some(now.checked_add(s).ok_or_else(|| Error::invalid("ttl is too large"))?),
+            Some(_) => return Err(Error::invalid("ttl must be positive")),
+            None => None,
+        };
+        match store::identity(&self.conn, identity)? {
+            Some(i) if !i.disabled => {}
+            Some(_) => return Err(Error::invalid("identity is disabled")),
+            None => return Err(Error::not_found("identity")),
+        }
+        // Refused over a tampered authorization state: sealing a new token would also seal the tampering.
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
+        let t = insert_token(&tx, &self.keys, identity, "offline recovery token", expires_at)?;
+        let detail = json!({"token": t.id, "expires_at": t.expires_at, "offline": true});
+        audit::append(&tx, &self.keys, now, "system", "token.create", identity, "ok", detail)?;
+        commit(tx, &self.keys, now)?;
+        Ok(t)
+    }
+
+    /// Master-key rotation (offline, server stopped). The service must be opened with `Keyring::new(new, &[old])`.
+    /// In one transaction: verify the whole audit chain under the old keys (refuse if broken), re-wrap every data key
+    /// under the new KEK (values are not re-encrypted), re-seal token rows, re-chain the audit log under the new audit key, and record the
+    /// rotation with the old head MAC. Afterwards only the new key opens the database; backups taken before still need
+    /// the old one.
+    pub fn rotate_master_key(&mut self) -> Result<RekeyReport> {
+        let now = self.now();
+        // Verifies the authorization seal under the old key first: re-sealing must not legitimize tampering.
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
+        let before = audit::verify(&tx, &self.keys, None, None)?;
+        if !before.ok {
+            return Err(Error::integrity(format!(
+                "audit chain is broken at event {:?}; refusing to re-key (it would hide the tampering)",
+                before.first_failure
+            )));
+        }
+        let active = self.keys.active_key_id().to_owned();
+        let rows: Vec<(String, i64, crypto::Sealed)> = {
+            let mut st = tx.prepare("SELECT path, number, key_id, dek, value FROM versions WHERE key_id <> ?1")?;
+            st.query_map([&active], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    crypto::Sealed {
+                        key_id: r.get(2)?,
+                        dek: r.get(3)?,
+                        value: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        for (path, number, sealed) in &rows {
+            let re = self.keys.rewrap(path, *number, sealed)?;
+            tx.execute(
+                "UPDATE versions SET key_id = ?3, dek = ?4 WHERE path = ?1 AND number = ?2",
+                params![path, number, re.key_id, re.dek],
+            )?;
+        }
+        let tokens = seal_tokens(&tx, &self.keys, None, true)?;
+        let events = audit::rechain(&tx, &self.keys)?;
+        audit::append(
+            &tx,
+            &self.keys,
+            now,
+            "system",
+            "system.master_key_rotated",
+            "-",
+            "ok",
+            json!({"new_key_id": active, "versions_rewrapped": rows.len(), "events_rechained": events, "tokens_resealed": tokens,
+                   "previous_head_seq": before.head_seq, "previous_head_mac": before.head_mac}),
+        )?;
+        seal_authz(&tx, &self.keys, now, json!({}))?;
+        commit(tx, &self.keys, now)?;
+        Ok(RekeyReport {
+            new_key_id: active,
+            versions_rewrapped: rows.len(),
+            events_rechained: events,
+        })
+    }
+
+    /// A consistent copy of the database (values stay sealed; the master key is not included).
+    pub fn backup(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            return Err(Error::conflict(
+                "backup_exists",
+                "the backup file already exists; refusing to overwrite",
+            ));
+        }
+        let name = dest
+            .to_str()
+            .ok_or_else(|| Error::invalid("backup path must be valid UTF-8"))?;
+        // VACUUM INTO accepts an empty file: create it owner-only first, so the copy is never readable by others.
+        drop(store::create_private(dest).map_err(|e| Error::internal(format!("cannot create the backup file: {e}")))?);
+        if let Err(e) = self.conn.execute("VACUUM INTO ?1", [name]) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Records `rotation.deadline_passed` once for each open rotation whose adoption deadline has passed with
+    /// consumers still pending. Revokes nothing: that stays an operator decision (`complete --force`).
+    pub fn sweep_deadlines(&mut self) -> Result<usize> {
+        let now = self.now();
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
+        let paths: Vec<String> = tx
+            .prepare(
+                "SELECT path FROM rotations WHERE state IN ('staged', 'adopting', 'adopted')
+                 AND adopt_by <= ?1 AND deadline_reported_at IS NULL",
+            )?
+            .query_map([now], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut reported = 0;
+        for path in paths {
+            refresh_rotation(&tx, &self.keys, now, &path)?;
+            let Some(r) = store::open_rotation(&tx, &path)? else {
+                continue;
+            };
+            if r.state == RotationState::Adopted {
+                continue;
+            }
+            let view = rotation_view(&tx, r)?;
+            let r = &view.rotation;
+            audit::append(
+                &tx,
+                &self.keys,
+                now,
+                "system",
+                "rotation.deadline_passed",
+                &path,
+                "ok",
+                json!({"rotation": r.id, "to": r.to_version, "adopt_by": r.adopt_by, "pending": view.pending}),
+            )?;
+            tx.execute(
+                "UPDATE rotations SET deadline_reported_at = ?2 WHERE id = ?1",
+                params![r.id, now],
+            )?;
+            reported += 1;
+        }
+        commit(tx, &self.keys, now)?;
+        Ok(reported)
+    }
+
+    pub fn record_system_event(&mut self, action: &str, detail: Value) -> Result<()> {
+        let now = self.now();
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
+        audit::append(&tx, &self.keys, now, "system", action, "-", "ok", detail)?;
+        commit(tx, &self.keys, now)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RekeyReport {
+    pub new_key_id: String,
+    pub versions_rewrapped: usize,
+    pub events_rechained: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntegrityReport {
+    pub ok: bool,
+    pub versions_checked: i64,
+    pub versions_failed: Vec<String>,
+    /// Token rows whose MAC does not verify: planted or altered in the database file. They are refused.
+    pub tokens_failed: Vec<i64>,
+    /// Why the authorization seal does not verify (ADR-012); `None` when it does.
+    pub authz: Option<&'static str>,
+    pub audit: audit::Verification,
+}
+
+fn insert_token(
+    conn: &Connection,
+    keys: &Keyring,
+    identity: &str,
+    description: &str,
+    expires_at: Option<Timestamp>,
+) -> Result<CreatedToken> {
+    let (token, digest) = crypto::new_token();
+    conn.execute(
+        "INSERT INTO tokens (identity, digest, description, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![identity, digest, description, now(), expires_at],
+    )?;
+    let id = conn.last_insert_rowid();
+    seal_tokens(conn, keys, Some(id), false)?;
+    Ok(CreatedToken {
+        id,
+        identity: identity.to_owned(),
+        expires_at,
+        token,
+    })
+}
+
+/// What a token row's MAC covers.
+fn token_row(id: i64, identity: &str, digest: &str, expires_at: Option<Timestamp>, revoked: bool) -> String {
+    let exp = expires_at.map_or_else(|| "-".to_owned(), |e| e.to_string());
+    format!(
+        "secretflow/token/v1\n{id}\n{identity}\n{digest}\n{exp}\n{}",
+        u8::from(revoked)
+    )
+}
+
+/// Writes the MAC of one token row (`only`) or all of them with the active key. With `check`, a row whose current
+/// MAC does not verify is left as it is (still refused), so re-sealing never legitimizes a planted row.
+fn seal_tokens(conn: &Connection, keys: &Keyring, only: Option<i64>, check: bool) -> Result<usize> {
+    type Row = (i64, String, String, Option<Timestamp>, bool, Option<Vec<u8>>);
+    let rows: Vec<Row> = conn
+        .prepare("SELECT id, identity, digest, expires_at, revoked, mac FROM tokens WHERE ?1 IS NULL OR id = ?1")?
+        .query_map([only], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut n = 0;
+    for (id, identity, digest, exp, revoked, mac) in rows {
+        let row = token_row(id, &identity, &digest, exp, revoked);
+        if check && !keys.token_mac_matches(&row, mac.as_deref().unwrap_or(&[])) {
+            continue;
+        }
+        let mac = keys.token_mac(&row);
+        conn.execute("UPDATE tokens SET mac = ?2 WHERE id = ?1", params![id, mac])?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+// ----- authorization seal (ADR-012) ---------------------------------------------------------------------------
+
+/// The rows that decide who may do what. Sealed together, so a database writer without the master key can neither
+/// change one nor put back an older copy of one (that would need the newer seal's audit event removed too).
+const AUTHZ_ROWS: &[&str] = &[
+    "SELECT 'identity', name, kind, disabled FROM identities ORDER BY name",
+    "SELECT 'grant', id, identity, actions, path, environment, expires_at FROM grants ORDER BY id",
+    "SELECT 'token', id, identity, digest, expires_at, revoked, parent FROM tokens ORDER BY id",
+    "SELECT 'approval', id, path, operation, version, reason, requested_by, state, expires_at, decided_by, rotation_id
+     FROM approvals ORDER BY id",
+    // Grants are scoped by environment, and protection gates approvals: both are authorization data.
+    "SELECT 'secret', path, environment, approval_required FROM secrets ORDER BY path",
+];
+
+const AUTHZ_DIRTY: &str = "CREATE TEMP TABLE authz_dirty (x INTEGER PRIMARY KEY);";
+
+/// Connection-local triggers that flag any change to those rows, so every commit that made one re-seals, whichever
+/// operation it was. Another connection does not have them: what it changes stays unsealed and fails the check.
+fn authz_triggers() -> String {
+    let mut sql = String::new();
+    let flag = "BEGIN INSERT OR IGNORE INTO authz_dirty VALUES (1); END;\n";
+    for table in ["identities", "grants", "tokens", "approvals"] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            sql += &format!("CREATE TEMP TRIGGER authz_{table}_{event} AFTER {event} ON main.{table} {flag}");
+        }
+    }
+    sql += &format!("CREATE TEMP TRIGGER authz_secrets_i AFTER INSERT ON main.secrets {flag}");
+    sql += &format!(
+        "CREATE TEMP TRIGGER authz_secrets_u AFTER UPDATE OF environment, approval_required ON main.secrets {flag}"
+    );
+    sql += &format!("CREATE TEMP TRIGGER authz_secrets_d AFTER DELETE ON main.secrets {flag}");
+    sql
+}
+
+/// The canonical text the seal covers: a version line, the seal's audit sequence number, then one JSON array per row.
+fn authz_state(conn: &Connection, seq: i64) -> Result<String> {
+    use rusqlite::types::ValueRef;
+    let mut out = format!("secretflow/authz/v1\n{seq}\n");
+    for sql in AUTHZ_ROWS {
+        let mut st = conn.prepare_cached(sql)?;
+        let n = st.column_count();
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let mut cols = Vec::with_capacity(n);
+            for i in 0..n {
+                cols.push(match r.get_ref(i)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(v) => v.into(),
+                    ValueRef::Text(t) => std::str::from_utf8(t)
+                        .map_err(|_| Error::integrity("an authorization row is not valid UTF-8"))?
+                        .into(),
+                    // STRICT tables cannot hold these in the sealed columns.
+                    ValueRef::Real(_) | ValueRef::Blob(_) => {
+                        return Err(Error::integrity("an authorization row has an unexpected type"));
+                    }
+                });
+            }
+            out.push_str(&Value::Array(cols).to_string());
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// Seals the current authorization state inside the caller's transaction: an `authz.sealed` audit event carrying
+/// the MAC, and the seal row pointing at that event.
+fn seal_authz(tx: &Connection, keys: &Keyring, now: Timestamp, mut detail: Value) -> Result<()> {
+    let seq = audit::head_seq(tx)? + 1;
+    let mac = keys.authz_mac(&authz_state(tx, seq)?);
+    detail["seal"] = crypto::hex(&mac).into();
+    if audit::append(tx, keys, now, "system", "authz.sealed", "-", "ok", detail)? != seq {
+        return Err(Error::internal("the audit sequence moved while sealing"));
+    }
+    tx.execute(
+        "INSERT INTO authz_seal (id, seq, mac) VALUES (1, ?1, ?2)
+         ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, mac = excluded.mac",
+        params![seq, mac],
+    )?;
+    tx.execute("DELETE FROM authz_dirty", [])?;
+    Ok(())
+}
+
+fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static str>> {
+    if let Some(p) = schema_problem(conn)? {
+        return Ok(Some(p));
+    }
+    let seal: Option<(i64, Vec<u8>)> = conn
+        .query_row("SELECT seq, mac FROM authz_seal WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((seq, mac)) = seal else {
+        return Ok(Some("the authorization seal is missing"));
+    };
+    if !keys.authz_mac_matches(&authz_state(conn, seq)?, &mac) {
+        return Ok(Some(
+            "identities, grants, tokens, approvals or secret protection were changed outside GuardChange",
+        ));
+    }
+    let event: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT action, json_extract(detail, '$.seal') FROM audit WHERE seq = ?1",
+            [seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if event != Some(("authz.sealed".into(), Some(crypto::hex(&mac)))) {
+        return Ok(Some("the authorization seal does not match its audit event"));
+    }
+    // Putting back an older seal (with the rows it covered) needs every later seal event gone: the chain from the
+    // seal on must verify and contain no newer seal. Only truncating the whole tail gets past this, and an exported
+    // audit anchor catches that (ADR-007).
+    if !audit::verify_from(conn, keys, seq)?.ok {
+        return Ok(Some("the audit chain after the authorization seal does not verify"));
+    }
+    let newer: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit WHERE seq > ?1 AND action = 'authz.sealed')",
+        [seq],
+        |r| r.get(0),
+    )?;
+    if newer {
+        return Ok(Some("the authorization state was rolled back to an older seal"));
+    }
+    Ok(None)
+}
+
+fn schema_problem(conn: &Connection) -> Result<Option<&'static str>> {
+    Ok((schema_rows(conn)? != expected_schema())
+        .then_some("the database schema was changed outside GuardChange (a trigger, view or altered table)"))
+}
+
+/// Re-verifies the seal only when another connection has committed since the last check: this connection's own
+/// commits re-seal, so they do not change `data_version` and need no check. A failed check stays failed until the
+/// data changes again.
+fn check_authz(conn: &Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    if version != seen.0 {
+        let problem = authz_problem(conn, keys)?;
+        if let Some(p) = problem {
+            eprintln!("guardchange: authorization integrity check failed: {p}");
+        }
+        *seen = (version, problem.is_none());
+    }
+    if seen.1 {
+        Ok(())
+    } else {
+        Err(Error::new(
+            Kind::Integrity,
+            "authz_tampered",
+            "the authorization state failed its integrity check; restore a backup, or review it and re-seal \
+             (`guardchange server check`, docs/operations.md)",
+        ))
+    }
+}
+
+/// A write transaction (IMMEDIATE: it holds the write lock) over a verified authorization state.
+fn begin<'c>(conn: &'c mut Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Result<rusqlite::Transaction<'c>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    check_authz(&tx, keys, seen)?;
+    Ok(tx)
+}
+
+/// Commits, re-sealing first if the transaction changed the authorization state.
+fn commit(tx: rusqlite::Transaction, keys: &Keyring, now: Timestamp) -> Result<()> {
+    let dirty: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM authz_dirty)", [], |r| r.get(0))?;
+    if dirty {
+        seal_authz(&tx, keys, now, json!({}))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Upgrade from schema `prior` (< 6, no seal yet): seals token rows (schema < 5) and the authorization state once.
+/// Only for a database that really is that old. A database writer can rewrite `user_version`, the seal table and the
+/// tail of the log, but not the first event: it must be a `system.init` that does not say the database was born
+/// sealed, and the whole chain must verify. What a 1.0 database held at that moment is trusted (ADR-012).
+fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
+    let refuse = |why: &str| Err(Error::integrity(format!("refusing to seal authorization rows: {why}")));
+    if prior == 0 {
+        return Err(Error::invalid(
+            "the database is not initialized; run `guardchange server init`",
+        ));
+    }
+    let first: Option<(String, String)> = tx
+        .query_row("SELECT action, detail FROM audit WHERE seq = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((action, detail)) = first else {
+        return refuse("the audit log is empty");
+    };
+    let detail: Value = serde_json::from_str(&detail).unwrap_or(Value::Null);
+    if action != "system.init" || detail["authz_sealed"] == true {
+        return refuse("this database was created with an authorization seal, which was removed");
+    }
+    let sealed_before: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'authz.sealed')",
+        [],
+        |r| r.get(0),
+    )?;
+    if sealed_before {
+        return refuse("an earlier authorization seal was removed");
+    }
+    let chain = audit::verify(tx, keys, None, None)?;
+    if !chain.ok {
+        return refuse(&format!("the audit chain is broken at event {:?}", chain.first_failure));
+    }
+    // 1.0 sealed token rows at open and recorded it; an interrupted 1.0 upgrade may not have.
+    let tokens_sealed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed'
+            OR (action = 'system.init' AND json_extract(detail, '$.tokens_sealed') = 1))",
+        [],
+        |r| r.get(0),
+    )?;
+    if prior < 5 || !tokens_sealed {
+        let n = seal_tokens(tx, keys, None, false)?;
+        audit::append(
+            tx,
+            keys,
+            now(),
+            "system",
+            "system.tokens_sealed",
+            "-",
+            "ok",
+            json!({"tokens": n}),
+        )?;
+    }
+    seal_authz(tx, keys, now(), json!({"initial": true, "from_schema": prior}))
+}
+
+/// The schema a database at this version must have: computed once by migrating an empty in-memory database.
+fn expected_schema() -> &'static [Vec<Value>] {
+    static SCHEMA: std::sync::OnceLock<Vec<Vec<Value>>> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut mem = Connection::open_in_memory().expect("in-memory SQLite");
+        store::migrate(&mut mem).expect("migrations apply to an empty database");
+        schema_rows(&mem).expect("in-memory schema reads")
+    })
+}
+
+/// Every schema object except SQLite's internal tables and indexes (`sqlite_stat1` after an ANALYZE, autoindexes):
+/// those cannot run code. A trigger or view, or a changed table definition, would run inside the server's own
+/// statements, so any difference is refused.
+fn schema_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
+    let mut st = conn.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+         WHERE NOT (type IN ('table', 'index') AND name LIKE 'sqlite\\_%' ESCAPE '\\')
+         ORDER BY type, name",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(vec![
+            Value::from(r.get::<_, String>(0)?),
+            Value::from(r.get::<_, String>(1)?),
+            Value::from(r.get::<_, String>(2)?),
+            r.get::<_, Option<String>>(3)?.map_or(Value::Null, Value::from),
+        ])
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The promote step: staged → current, current → previous.
+fn promote(tx: &Connection, keys: &Keyring, now: Timestamp, actor: &str, id: i64) -> Result<()> {
+    let r = store::rotation(tx, id)?.ok_or_else(|| Error::not_found("rotation"))?;
+    let Some(next) = rotation::transition(r.state, Step::Promote)? else {
+        return Ok(());
+    };
+    if let Some(from) = r.from_version {
+        store::set_version_state(tx, r.path.as_str(), from, VersionState::Previous)?;
+    }
+    store::set_version_state(tx, r.path.as_str(), r.to_version, VersionState::Current)?;
+    store::set_rotation_state(tx, id, next, now)?;
+    tx.execute(
+        "UPDATE secrets SET updated_at = ?2 WHERE path = ?1",
+        params![r.path.as_str(), now],
+    )?;
+    audit::append(
+        tx,
+        keys,
+        now,
+        actor,
+        "rotation.promote",
+        r.path.as_str(),
+        "ok",
+        json!({"rotation": id, "current": r.to_version}),
+    )?;
+    refresh_rotation(tx, keys, now, r.path.as_str())
+}
+
+/// Moves an open rotation between `adopting` and `adopted` according to the consumer registry.
+fn refresh_rotation(tx: &Connection, keys: &Keyring, now: Timestamp, path: &str) -> Result<()> {
+    let Some(r) = store::open_rotation(tx, path)? else {
+        return Ok(());
+    };
+    if r.state == RotationState::Staged {
+        return Ok(());
+    }
+    let all = store::consumers(tx, path)?
+        .iter()
+        .all(|c| c.evidence_for(r.to_version) != Evidence::None);
+    let step = if all {
+        Step::AllAdopted
+    } else {
+        Step::AdoptionIncomplete
+    };
+    if let Some(next) = rotation::transition(r.state, step)? {
+        store::set_rotation_state(tx, r.id, next, now)?;
+        audit::append(
+            tx,
+            keys,
+            now,
+            "system",
+            "rotation.adoption",
+            path,
+            "ok",
+            json!({"rotation": r.id, "state": next}),
+        )?;
+    }
+    Ok(())
+}
+
+fn rotation_view(conn: &Connection, rotation: Rotation) -> Result<RotationView> {
+    let consumers = store::consumers(conn, rotation.path.as_str())?;
+    let pending: Vec<String> = consumers
+        .iter()
+        .filter(|c| c.evidence_for(rotation.to_version) == Evidence::None)
+        .map(|c| c.identity.clone())
+        .collect();
+    Ok(RotationView {
+        consumers_total: consumers.len(),
+        consumers_adopted: consumers.len() - pending.len(),
+        pending,
+        rotation,
+    })
+}
+
+fn resolve_value(v: NewValue) -> Result<(Zeroizing<String>, bool)> {
+    match (v.value, v.generate_length) {
+        (Some(_), Some(_)) => Err(Error::invalid("give either a value or a generated length, not both")),
+        (Some(s), None) if s.is_empty() => Err(Error::invalid("a secret value cannot be empty")),
+        (Some(s), None) => Ok((Zeroizing::new(s), false)),
+        (None, len) => {
+            let len = len.unwrap_or(GENERATED_VALUE_LEN);
+            if !(16..=1024).contains(&len) {
+                return Err(Error::invalid("generated length must be 16-1024"));
+            }
+            Ok((crypto::generate_value(len), true))
+        }
+    }
+}
+
+fn validate_description(s: &str) -> Result<()> {
+    if s.len() > 500 || s.chars().any(char::is_control) {
+        Err(Error::invalid(
+            "description/reason must be at most 500 characters without control characters",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_identity_name(name: &str) -> Result<()> {
+    validate_name("identity name", name)?;
+    if matches!(name, "system" | "anonymous") {
+        // The audit log uses these as actors; an identity with either name could pass as the server.
+        return Err(Error::invalid("identity names system and anonymous are reserved"));
+    }
+    Ok(())
+}
+
+fn approval_action(op: &str) -> Result<Action> {
+    match op {
+        "secret.revoke" | "version.revoke" | "rotation.force_complete" => Ok(Action::Revoke),
+        "rotation.cancel" => Ok(Action::Rotate),
+        "secret.unprotect" => Ok(Action::Admin),
+        _ => Err(Error::invalid(
+            "operation must be secret.revoke, version.revoke, rotation.force_complete, rotation.cancel or \
+             secret.unprotect",
+        )),
+    }
+}
+
+fn require_reason(s: &str) -> Result<()> {
+    validate_description(s)?;
+    if s.trim().is_empty() {
+        return Err(Error::invalid("a reason is required for this operation"));
+    }
+    Ok(())
+}
+
+fn validate_max_age(d: Option<i64>) -> Result<()> {
+    match d {
+        Some(d) if !(1..=3650).contains(&d) => Err(Error::invalid("max age must be 1-3650 days")),
+        _ => Ok(()),
+    }
+}

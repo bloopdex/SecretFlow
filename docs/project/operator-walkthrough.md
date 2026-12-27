@@ -4,7 +4,7 @@ Run on 2026-12-27 with `scripts/operator-walkthrough.sh`. It used the 1.1 releas
 published, checksum-verified 1.0.0 Windows binary, on Windows 11 in Git Bash, with disposable values only. The script
 uses only documented commands. It captures tokens and values into variables and never prints them, and the log was
 searched for both afterwards (no match). Result: **61 checks passed, 0 failed.** The run has not been repeated on
-Linux or macOS; CI covers the same flows there through `crates/secretflow/tests/e2e.rs`.
+Linux or macOS; CI covers the same flows there through `crates/guardchange/tests/e2e.rs`.
 
 | # | Step | Checked |
 |---|---|---|
@@ -33,8 +33,16 @@ Failure scenarios:
 ## What the walkthrough found
 
 - **`server init` and `server issue-token` printed an empty line before the token on stdout** (1.0.0 too). The
-  documented `TOKEN=$(secretflow server init ...)` then captured a newline plus the token, and every request with it
+  documented `TOKEN=$(guardchange server init ...)` then captured a newline plus the token, and every request with it
   failed (`failed to parse header value`). The e2e test had trimmed stdout, which hid it. Fixed in 1.1; the test now
   requires stdout to be the token alone, and fails without the fix.
 - `--json` output is pretty-printed. Scripts should parse it with a JSON tool, not a `"key":value` grep (the
   walkthrough's own first draft did that).
+
+## 1.2.0 run (rename to GuardChange)
+
+Repeated on 2026-12-27 with the 1.2.0 release build and the same published 1.0.0 binary: **62 checks passed, 0
+failed** (the new check: the 1.x `secretflow.db` is used in place, with no second database), no token or value in the
+server log. The first 1.2 run failed 4 checks: the rename had changed the HKDF salt, so the new binary could not open
+the 1.0.0 database (`wrong_master_key`). That was fixed before release; a known-answer test and the CI job `upgrade`
+now guard it (docs/testing.md). Since then the script exits non-zero on any failed check or leak.

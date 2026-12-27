@@ -3,8 +3,8 @@
 - Status: accepted (2026-12-27)
 
 **Context.** A self-hosted secrets manager risks being "another Vault" (SOT §5). Phase 0 found one gap: no surveyed tool
-tracks per-consumer adoption of a new secret version and gates revocation of the old one on it. The name "SecretFlow" is
-also used by Ant Group's privacy-computing framework.
+tracks per-consumer adoption of a new secret version and gates revocation of the old one on it. The working name
+"SecretFlow" was also used by Ant Group's privacy-computing framework; ADR-014 renamed the product to GuardChange.
 
 **Decision.** The product is the lifecycle (registry, rotation, adoption-gated revocation, audit). Storage is a
 substrate built from standard constructions. The working name stays, as the owner asked, and the collision is an open

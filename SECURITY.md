@@ -1,13 +1,13 @@
 # Security policy
 
-SecretFlow manages credentials. Security reports are the highest-priority work on this project.
+GuardChange manages credentials. Security reports are the highest-priority work on this project.
 
 ## Reporting a vulnerability
 
 Report privately: on GitHub, open **Security → Report a vulnerability** for this repository. Do not open a public
 issue.
 
-Include the version (`secretflow --version`), the steps to reproduce and what you expected. **Never include real
+Include the version (`guardchange --version`), the steps to reproduce and what you expected. **Never include real
 secret values, tokens or master keys**: reproduce with throwaway data.
 
 You get an acknowledgement within 7 days. Fixes ship as patch releases; the advisory is published when the fix is
@@ -26,7 +26,7 @@ In scope: authentication and authorization bypass, secret or token disclosure (A
 cryptographic misuse, audit-chain forgery, rotation/revocation state corruption, path handling, denial of service
 that corrupts state.
 
-Out of scope: an attacker with root on the SecretFlow host or read access to the master-key file (see
+Out of scope: an attacker with root on the GuardChange host or read access to the master-key file (see
 [docs/security/threat-model.md](docs/security/threat-model.md)); plain HTTP deliberately enabled with
 `--behind-tls-proxy` without a proxy.
 
