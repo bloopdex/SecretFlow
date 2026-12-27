@@ -46,10 +46,12 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - [x] Crash-between-steps tests for `stage_only` + `promote` + `complete` (`rotation_steps_survive_a_restart_between_them`)
 - [x] Master-key rotation command (`server rotate-master-key`, 2026-12-27)
 
-## Phase 6 — Advanced capabilities (candidates, each needs a justification first)
+## Phase 6 — Advanced capabilities: DONE 2026-12-27
 
 - ~~Native TLS listener~~ — DONE 2026-12-27 (ADR-009)
-- PostgreSQL dynamic credentials with leases (create role with `VALID UNTIL`, renew, revoke) — feasibility probe first
+- Deferred: PostgreSQL dynamic credentials with leases. No database is available on the development machine to build
+  and test against, and building it untested is not acceptable. Rotating static PostgreSQL passwords is covered now by
+  `rotation run` with a provider (docs/operations.md). Revisit for 2.x with a CI service container
 - ~~Approval workflow~~ — DONE 2026-12-27 (ADR-011): protected secrets, two-person approval for revoke, forced
   completion and unprotect; audited break-glass. Approvals for grant changes not built (no requester yet)
 - ~~Agent~~ — DONE 2026-12-27: `secretflow agent` (render → reload → acknowledge). First because it strengthens the
@@ -71,6 +73,5 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 6: dynamic PostgreSQL credentials feasibility probe (lease model, CI service container), then decide whether
-Phase 6 closes with it or it moves to 2.x.
+Phase 7: the dashboard, served by the binary over the same API, strict CSP, values never displayed.
 Dynamic PostgreSQL credentials need a database to test against (CI service container): probe after the approvals.
