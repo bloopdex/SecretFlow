@@ -1,35 +1,36 @@
-//! `secretflow`: the server (`secretflow server …`) and the client CLI in one binary (ADR-002). CLI reference:
+//! `guardchange`: the server (`guardchange server …`) and the client CLI in one binary (ADR-002). CLI reference:
 //! docs/cli.md.
 
 mod client;
+mod compat;
 mod server;
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use client::{CliError, Client, Config, Profile, exit, q};
-use secretflow_core::crypto::{Keyring, MasterKey};
-use secretflow_core::model::Action;
-use secretflow_core::service::Service;
+use guardchange_core::crypto::{Keyring, MasterKey};
+use guardchange_core::model::Action;
+use guardchange_core::service::Service;
 
 #[derive(Parser)]
 #[command(
-    name = "secretflow",
+    name = "guardchange",
     version,
     about = "Self-hosted secrets lifecycle management: storage, distribution, adoption-gated rotation, audit"
 )]
 struct Cli {
     /// Configuration profile (default: the profile marked default by `login`).
-    #[arg(long, global = true, env = "SECRETFLOW_PROFILE")]
+    #[arg(long, global = true, env = "GUARDCHANGE_PROFILE")]
     profile: Option<String>,
     /// Server URL (overrides the profile).
-    #[arg(long, global = true, env = "SECRETFLOW_SERVER")]
+    #[arg(long, global = true, env = "GUARDCHANGE_SERVER")]
     server: Option<String>,
     /// Trust only this PEM CA/certificate for the server (private CA or self-signed); overrides the profile.
-    #[arg(long, global = true, env = "SECRETFLOW_CA_CERT")]
+    #[arg(long, global = true, env = "GUARDCHANGE_CA_CERT")]
     ca_cert: Option<PathBuf>,
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
@@ -43,7 +44,7 @@ enum Cmd {
     /// Run and administer a server on this machine (works on local files, no network).
     #[command(subcommand)]
     Server(ServerCmd),
-    /// Store a token for a server in a profile. The token is read from SECRETFLOW_TOKEN or stdin.
+    /// Store a token for a server in a profile. The token is read from GUARDCHANGE_TOKEN or stdin.
     Login {
         #[arg(long, default_value = client::DEFAULT_SERVER)]
         url: String,
@@ -71,7 +72,7 @@ enum Cmd {
     Policy(PolicyCmd),
     #[command(subcommand)]
     Audit(AuditCmd),
-    /// Run a command with secrets in its environment: `secretflow run -e DB_PASSWORD=database/production -- ./app`.
+    /// Run a command with secrets in its environment: `guardchange run -e DB_PASSWORD=database/production -- ./app`.
     Run {
         /// NAME=PATH[@VERSION], repeatable.
         #[arg(short = 'e', long = "env", required = true)]
@@ -122,7 +123,7 @@ enum ServerCmd {
     Run {
         #[command(flatten)]
         loc: DataLoc,
-        #[arg(long, default_value = "127.0.0.1:8200", env = "SECRETFLOW_LISTEN")]
+        #[arg(long, default_value = "127.0.0.1:8200", env = "GUARDCHANGE_LISTEN")]
         listen: SocketAddr,
         /// Allow plain HTTP on a non-loopback address because a TLS-terminating proxy is in front.
         #[arg(long)]
@@ -130,13 +131,13 @@ enum ServerCmd {
         /// Serve HTTPS with this PEM certificate chain (requires --tls-key).
         #[arg(
             long,
-            env = "SECRETFLOW_TLS_CERT",
+            env = "GUARDCHANGE_TLS_CERT",
             requires = "tls_key",
             conflicts_with = "behind_tls_proxy"
         )]
         tls_cert: Option<PathBuf>,
         /// PEM private key for --tls-cert.
-        #[arg(long, env = "SECRETFLOW_TLS_KEY", requires = "tls_cert")]
+        #[arg(long, env = "GUARDCHANGE_TLS_KEY", requires = "tls_cert")]
         tls_key: Option<PathBuf>,
     },
     /// Write a consistent copy of the database. Values stay sealed; the master key is NOT included.
@@ -182,17 +183,17 @@ enum ServerCmd {
 
 #[derive(Args)]
 struct DataLoc {
-    /// Directory holding secretflow.db (and master.key unless --master-key-file is given).
-    #[arg(long, env = "SECRETFLOW_DATA_DIR", default_value = ".")]
+    /// Directory holding guardchange.db, or secretflow.db from 1.x (and master.key unless --master-key-file is given).
+    #[arg(long, env = "GUARDCHANGE_DATA_DIR", default_value = ".")]
     data_dir: PathBuf,
     /// Master key file. Keep it apart from the database and its backups.
-    #[arg(long, env = "SECRETFLOW_MASTER_KEY_FILE")]
+    #[arg(long, env = "GUARDCHANGE_MASTER_KEY_FILE")]
     master_key_file: Option<PathBuf>,
 }
 
 impl DataLoc {
     fn db(&self) -> PathBuf {
-        self.data_dir.join("secretflow.db")
+        compat::db_in(&self.data_dir)
     }
     fn key(&self) -> PathBuf {
         self.master_key_file
@@ -203,7 +204,7 @@ impl DataLoc {
         // Windows installs from 1.0 never restricted the data directory: the inherited ACL now flows to the key
         // and anything else in it (ADR-013). Unix data directories were created 0700 by init.
         #[cfg(windows)]
-        secretflow_core::store::restrict(&self.data_dir, 0o700)?;
+        guardchange_core::store::restrict(&self.data_dir, 0o700)?;
         let key = MasterKey::read(&self.key())?;
         Ok(Service::open(&self.db(), Keyring::new(&key, &[]))?)
     }
@@ -497,7 +498,7 @@ enum AuditCmd {
 fn main() {
     // The one TLS provider for server and client (see the workspace Cargo.toml).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(&compat::legacy_env(Cli::command()).get_matches()).unwrap_or_else(|e| e.exit());
     let json_out = cli.json;
     let code = match run(cli) {
         Ok(()) => 0,
@@ -539,7 +540,7 @@ fn client(cli: &Cli) -> Result<Client, CliError> {
     if let (Some(n), None) = (&cli.profile, &profile) {
         return Err(CliError::new(
             exit::USAGE,
-            format!("no profile named '{n}'; run `secretflow login --profile {n}`"),
+            format!("no profile named '{n}'; run `guardchange login --profile {n}`"),
         ));
     }
     let server = cli
@@ -547,8 +548,7 @@ fn client(cli: &Cli) -> Result<Client, CliError> {
         .clone()
         .or(profile.as_ref().map(|p| p.server.clone()))
         .unwrap_or_else(|| client::DEFAULT_SERVER.into());
-    let token = std::env::var("SECRETFLOW_TOKEN")
-        .ok()
+    let token = compat::var("TOKEN")
         .filter(|t| !t.is_empty())
         .or(profile.as_ref().and_then(|p| p.token.clone()));
     let ca = cli.ca_cert.clone().or(profile.and_then(|p| p.ca_cert));
@@ -560,7 +560,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
     match &cli.cmd {
         Cmd::Server(cmd) => return server_cmd(cmd, &out),
         Cmd::Completions { shell } => {
-            clap_complete::generate(*shell, &mut Cli::command(), "secretflow", &mut std::io::stdout());
+            clap_complete::generate(*shell, &mut Cli::command(), "guardchange", &mut std::io::stdout());
             return Ok(());
         }
         Cmd::Policy(PolicyCmd::Validate { file }) => return policy_validate(file, &out),
@@ -780,7 +780,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 for a in &actions {
                     Action::parse(a)?;
                 }
-                let expires_at = expires_in_seconds.map(|s| secretflow_core::model::now() + s);
+                let expires_at = expires_in_seconds.map(|s| guardchange_core::model::now() + s);
                 let v = c.post(
                     "/v1/grants",
                     &json!({"identity": identity, "actions": actions, "path": path,
@@ -1132,7 +1132,7 @@ fn provider_rotation(
                 exit::FAILED,
                 format!(
                     "provider {phase} exited with {code}; v{version} stays staged. Fix and rerun to resume, or \
-                     `secretflow rotation cancel {path} --reason ...` (the target may already hold the new value)"
+                     `guardchange rotation cancel {path} --reason ...` (the target may already hold the new value)"
                 ),
             ));
         }
@@ -1145,8 +1145,12 @@ fn run_provider(provider: &[String], phase: &str, path: &str, version: i64, valu
     let mut child = std::process::Command::new(&provider[0])
         .args(&provider[1..])
         .arg(phase)
+        .env("GUARDCHANGE_PATH", path)
+        .env("GUARDCHANGE_VERSION", version.to_string())
+        // Providers written for 1.x read the old names.
         .env("SECRETFLOW_PATH", path)
         .env("SECRETFLOW_VERSION", version.to_string())
+        .env_remove("GUARDCHANGE_TOKEN")
         .env_remove("SECRETFLOW_TOKEN")
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -1185,7 +1189,7 @@ fn rotation_text(r: &Value) -> String {
         o += &format!("\nwaiting for: {}", p.iter().map(s).collect::<Vec<_>>().join(", "));
     }
     if r["consumers_total"] == 0 {
-        o += "\nnote: no registered consumers; register them with `secretflow consumer add` so revocation waits for them";
+        o += "\nnote: no registered consumers; register them with `guardchange consumer add` so revocation waits for them";
     }
     o
 }
@@ -1249,7 +1253,7 @@ fn s(v: &Value) -> String {
 }
 
 fn ts(v: &Value) -> String {
-    v.as_i64().map_or("-".into(), secretflow_core::model::rfc3339)
+    v.as_i64().map_or("-".into(), guardchange_core::model::rfc3339)
 }
 
 fn table(headers: &[&str], rows: &Value, f: impl Fn(&Value) -> Vec<String>) -> String {
@@ -1323,6 +1327,7 @@ fn agent_pass(
     if !reload.is_empty() {
         let status = std::process::Command::new(&reload[0])
             .args(&reload[1..])
+            .env_remove("GUARDCHANGE_TOKEN")
             .env_remove("SECRETFLOW_TOKEN")
             .status()
             .map_err(|e| CliError::new(exit::FAILED, format!("cannot start '{}': {e}", reload[0])))?;
@@ -1369,7 +1374,9 @@ fn run_with_env(c: &Client, vars: &[String], command: &[String]) -> Result<(), C
     let status = std::process::Command::new(&command[0])
         .args(&command[1..])
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .env_remove("SECRETFLOW_TOKEN") // the child gets the secrets it asked for, not the means to fetch more
+        // The child gets the secrets it asked for, not the means to fetch more (under either name).
+        .env_remove("GUARDCHANGE_TOKEN")
+        .env_remove("SECRETFLOW_TOKEN")
         .status()
         .map_err(|e| CliError::new(exit::FAILED, format!("cannot start '{}': {e}", command[0])))?;
     std::process::exit(status.code().unwrap_or(exit::FAILED));
@@ -1390,12 +1397,12 @@ pub fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), C
         .unwrap_or(Path::new("."));
     let tmp = dir.join(format!(
         ".{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("secretflow"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("guardchange"),
         std::process::id()
     ));
     let io = |e: std::io::Error| CliError::new(exit::FAILED, format!("cannot write {}: {e}", path.display()));
     // Owner-only before anything is written (ADR-013); the rename keeps the mode or ACL.
-    let mut f = secretflow_core::store::create_private(&tmp).map_err(io)?;
+    let mut f = guardchange_core::store::create_private(&tmp).map_err(io)?;
     let r = f.write_all(bytes).and_then(|_| f.sync_all());
     drop(f);
     if let Err(e) = r.and_then(|_| std::fs::rename(&tmp, path)) {
@@ -1406,7 +1413,7 @@ pub fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), C
 }
 
 fn login(cli: &Cli, url: &str, out: &Out) -> Result<(), CliError> {
-    let token = match std::env::var("SECRETFLOW_TOKEN").ok().filter(|t| !t.is_empty()) {
+    let token = match compat::var("TOKEN").filter(|t| !t.is_empty()) {
         Some(t) => t,
         None => {
             if std::io::stdin().is_terminal() {
@@ -1448,22 +1455,22 @@ fn login(cli: &Cli, url: &str, out: &Out) -> Result<(), CliError> {
 fn policy_validate(file: &Path, out: &Out) -> Result<(), CliError> {
     let text = std::fs::read_to_string(file)
         .map_err(|e| CliError::new(exit::USAGE, format!("cannot read {}: {e}", file.display())))?;
-    let grants: Vec<secretflow_core::service::NewGrant> =
+    let grants: Vec<guardchange_core::service::NewGrant> =
         serde_json::from_str(&text).map_err(|e| CliError::new(exit::USAGE, format!("{}: {e}", file.display())))?;
     let mut problems = Vec::new();
     for (i, g) in grants.iter().enumerate() {
-        let mut check = |r: secretflow_core::Result<()>| {
+        let mut check = |r: guardchange_core::Result<()>| {
             if let Err(e) = r {
                 problems.push(format!("grant {i} ({}): {}", g.identity, e.message));
             }
         };
-        check(secretflow_core::model::validate_name("identity", &g.identity));
-        check(secretflow_core::policy::validate_pattern(&g.path));
+        check(guardchange_core::model::validate_name("identity", &g.identity));
+        check(guardchange_core::policy::validate_pattern(&g.path));
         if let Some(env) = &g.environment {
-            check(secretflow_core::model::validate_name("environment", env));
+            check(guardchange_core::model::validate_name("environment", env));
         }
         if g.actions.is_empty() {
-            check(Err(secretflow_core::Error::invalid("no actions")));
+            check(Err(guardchange_core::Error::invalid("no actions")));
         }
         if g.actions.contains(&Action::Admin) && g.path != "**" {
             problems.push(format!("grant {i} ({}): warning: admin on '{}' does not cover identity, grant or audit management (needs '**')", g.identity, g.path));
@@ -1488,7 +1495,7 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
         ServerCmd::Init { loc, admin } => {
             std::fs::create_dir_all(&loc.data_dir)
                 .map_err(|e| CliError::new(exit::FAILED, format!("cannot create {}: {e}", loc.data_dir.display())))?;
-            secretflow_core::store::restrict(&loc.data_dir, 0o700)?;
+            guardchange_core::store::restrict(&loc.data_dir, 0o700)?;
             if loc.db().exists() {
                 return Err(CliError::new(
                     exit::CONFLICT,
@@ -1531,7 +1538,7 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 return Err(CliError::new(
                     exit::FAILED,
                     format!(
-                        "refusing to start: {p}. Restore a backup, or review identities, grants and tokens and run                          `secretflow server reseal --reason ...` (docs/operations.md)"
+                        "refusing to start: {p}. Restore a backup, or review identities, grants and tokens and run                          `guardchange server reseal --reason ...` (docs/operations.md)"
                     ),
                 ));
             }
@@ -1594,7 +1601,7 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             svc.reseal_authz(reason)?;
             out.show(&json!({"resealed": true, "problem_before": before}), |_| {
                 format!(
-                    "authorization state sealed (before: {}). Run `secretflow server check`: token rows that fail \
+                    "authorization state sealed (before: {}). Run `guardchange server check`: token rows that fail \
                      their own MAC are still refused; use `server issue-token` for those identities.",
                     before.unwrap_or("intact")
                 )
@@ -1638,7 +1645,9 @@ fn init_logging() {
         .json()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("SECRETFLOW_LOG").unwrap_or_else(|_| "info".into()),
+            compat::var("LOG")
+                .and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok())
+                .unwrap_or_else(|| "info".into()),
         )
         .init();
 }

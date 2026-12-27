@@ -1,7 +1,7 @@
 # Product and domain design (Phase 1)
 
 One canonical model, shared by the store, the policy engine, the rotation engine, the API, the CLI and the audit log.
-The code is the definition: `crates/secretflow-core/src/model.rs`.
+The code is the definition: `crates/guardchange-core/src/model.rs`.
 
 ## Entities
 
@@ -62,7 +62,7 @@ staged ──promote──▶ current ──(next promote)──▶ previous ─
 - A grant matches when: not expired, action included, path pattern matches (`database/production` exact,
   `database/*` one segment, `database/**` any depth), and environment matches if set.
 - `admin` implies every action. Disabled identities and expired/revoked tokens authenticate nothing.
-- Decisions are explainable: `secretflow access inspect <identity>` lists grants and the decision for a path.
+- Decisions are explainable: `guardchange access inspect <identity>` lists grants and the decision for a path.
 
 ## API contract (v1)
 

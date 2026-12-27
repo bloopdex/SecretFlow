@@ -1,6 +1,6 @@
 # Compatibility promise
 
-From 1.0.0 SecretFlow follows Semantic Versioning over the surfaces below. A major version is released only when one of
+From 1.0.0 GuardChange follows Semantic Versioning over the surfaces below. A major version is released only when one of
 them must change incompatibly for a reason stated in an ADR; never to mark progress.
 
 ## Stable (a breaking change needs a new major version)
@@ -12,8 +12,9 @@ them must change incompatibly for a reason stated in an ADR; never to mark progr
 | Storage | a newer binary opens and migrates every older database in place; backups restore into the same or a newer version | downgrades: an older binary refuses a newer schema (`schema_too_new`) |
 | Master key file | the `secretflow-master-key-v1:` format and key derivation | — |
 | Ciphertext and audit chain | values sealed and events chained by any 1.x release stay readable and verifiable by later 1.x releases | — |
-| Configuration | CLI profile file fields, environment variables (`SECRETFLOW_SERVER`, `SECRETFLOW_TOKEN`, `SECRETFLOW_CONFIG`) | — |
-| SDKs | public types and method signatures of `secretflow-client` and `sdk/typescript` | — |
+| Configuration | CLI profile file fields, environment variables (`GUARDCHANGE_SERVER`, `GUARDCHANGE_TOKEN`, `GUARDCHANGE_CONFIG`) | — |
+| Legacy name (ADR-014) | through 1.x: the `secretflow` binary in release archives, `SECRETFLOW_*` variables when the `GUARDCHANGE_*` ones are unset, an existing `secretflow.db` and the old profile location | — |
+| SDKs | public types and method signatures of `guardchange-client` and `sdk/typescript` | — |
 
 ## Not stable
 

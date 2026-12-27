@@ -1,6 +1,6 @@
 [package]
-name = "secretflow-client"
-description = "Rust client for the SecretFlow HTTP API"
+name = "guardchange-client"
+description = "Rust client for the GuardChange HTTP API"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

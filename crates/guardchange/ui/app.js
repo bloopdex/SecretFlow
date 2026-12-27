@@ -1,7 +1,7 @@
-// SecretFlow dashboard. Reads the /v1 API with the operator's token; never requests a secret value.
+// GuardChange dashboard. Reads the /v1 API with the operator's token; never requests a secret value.
 // Every piece of server data reaches the page through textContent (el() below), never as HTML.
 
-const TOKEN_KEY = "secretflow.token";
+const TOKEN_KEY = "guardchange.token";
 const main = document.getElementById("main");
 
 function el(tag, attrs = {}, ...children) {
@@ -181,7 +181,7 @@ async function secret(path) {
         .filter(Boolean)
         .join(" · "),
     ),
-    el("p", { class: "note" }, "Values are never shown here. Use the CLI (secretflow secret get) with a token that may read."),
+    el("p", { class: "note" }, "Values are never shown here. Use the CLI (guardchange secret get) with a token that may read."),
     el("h2", {}, "Rotation"),
     r
       ? table(
@@ -280,7 +280,7 @@ async function access() {
   const grants = await optional("/v1/grants", "Listing grants");
   return [
     el("h1", {}, "Access"),
-    el("p", { class: "sub" }, "Identities and grants. Explain a decision with: secretflow access inspect IDENTITY --path PATH"),
+    el("p", { class: "sub" }, "Identities and grants. Explain a decision with: guardchange access inspect IDENTITY --path PATH"),
     el("h2", {}, "Identities"),
     ids.note ??
       table(

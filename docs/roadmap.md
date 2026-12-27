@@ -54,9 +54,9 @@ Versions are milestones, not promises: a major version is cut only at a real com
   `rotation run` with a provider (docs/operations.md). Revisit for 2.x with a CI service container
 - ~~Approval workflow~~ — DONE 2026-12-27 (ADR-011): protected secrets, two-person approval for revoke, forced
   completion and unprotect; audited break-glass. Approvals for grant changes not built (no requester yet)
-- ~~Agent~~ — DONE 2026-12-27: `secretflow agent` (render → reload → acknowledge). First because it strengthens the
+- ~~Agent~~ — DONE 2026-12-27: `guardchange agent` (render → reload → acknowledge). First because it strengthens the
   adoption evidence the core differentiator depends on, client-side only
-- ~~SDKs~~ — DONE 2026-12-27: `secretflow-client` (Rust; the CLI is built on it) and `sdk/typescript` (no runtime
+- ~~SDKs~~ — DONE 2026-12-27: `guardchange-client` (Rust; the CLI is built on it) and `sdk/typescript` (no runtime
   dependencies, tested against the real binary in CI). Not published to registries until the package name is decided
 - OIDC workload identity exchange (GitHub Actions, Kubernetes service-account tokens) for 3.x
 
@@ -83,7 +83,7 @@ Benchmarks in docs/benchmarks.md; test catalogue in docs/testing.md; CI on Linux
 ## Phase 10 — Release 1.0.0: DONE 2026-12-27
 
 Release candidate (workflow_dispatch) green on 12bca84; tag `v1.0.0` released with Linux, Windows and macOS archives and
-SHA256SUMS: https://github.com/bloopdex/SecretFlow/releases/tag/v1.0.0. Rulesets: no force-push or deletion on
+SHA256SUMS: https://github.com/bloopdex/guardchange/releases/tag/v1.0.0. Rulesets: no force-push or deletion on
 `main`; release tags immutable. Compatibility promise: docs/compatibility.md.
 
 ## Post-1.0: security and stabilization (1.1.0)

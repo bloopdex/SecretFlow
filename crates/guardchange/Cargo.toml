@@ -1,6 +1,6 @@
 [package]
-name = "secretflow"
-description = "SecretFlow: self-hosted secrets lifecycle management — server and CLI in one binary"
+name = "guardchange"
+description = "GuardChange: self-hosted secrets lifecycle management — server and CLI in one binary"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,8 @@ publish = false
 workspace = true
 
 [dependencies]
-secretflow-core.workspace = true
-secretflow-client.workspace = true
+guardchange-core.workspace = true
+guardchange-client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true

@@ -26,7 +26,7 @@ The lease table joins the authorization seal (ADR-012) because leases grant acce
 
 **Risks.**
 
-- SecretFlow then holds a credential that can create roles. Its compromise is worse than a single static secret's.
+- GuardChange then holds a credential that can create roles. Its compromise is worse than a single static secret's.
 - Expiry depends on the sweep running. `VALID UNTIL` on the role is the backstop.
 - Templates must be parameterized identifiers and literals, never string concatenation.
 
@@ -48,11 +48,11 @@ tokens, Kubernetes service-account tokens.
 **Design sketch.**
 
 - An admin registers a trust: issuer URL, audience, and a claim rule. An example rule is
-  `repository == "org/app" && ref == "refs/heads/main"`, mapped to a SecretFlow identity.
+  `repository == "org/app" && ref == "refs/heads/main"`, mapped to a GuardChange identity.
 - `POST /v1/auth/oidc` takes the platform token and does the following:
   - verifies the signature against the issuer's JWKS (fetched over TLS and cached), plus `iss`, `aud`, `exp`, `nbf`
     and the rule;
-  - returns an ordinary SecretFlow token for that identity, with a short TTL (at most the platform token's lifetime);
+  - returns an ordinary GuardChange token for that identity, with a short TTL (at most the platform token's lifetime);
   - audits the issue with the matched claims.
 - Implementation: a maintained JOSE crate (for example `jsonwebtoken`), no hand-written JWT parsing. Algorithms are
   limited to RS256 and ES256; `none` and HMAC are refused.
@@ -92,7 +92,7 @@ auditor checking an exported policy. That use case does not exist yet.
 **What would help instead.** The remaining gap is whole-database rollback combined with audit-tail truncation. The
 fix is an external monotonic anchor, not a signature. Options:
 
-- `secretflow audit anchor --push <url|file>`, run on a timer, writes the head to a store the database writer cannot
+- `guardchange audit anchor --push <url|file>`, run on a timer, writes the head to a store the database writer cannot
   rewrite;
 - the server refuses to start when the database is behind the last pushed anchor.
 

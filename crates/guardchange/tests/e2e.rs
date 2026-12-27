@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_secretflow");
+const BIN: &str = env!("CARGO_BIN_EXE_guardchange");
 const VALUE: &str = "e2e-db-password-91f3a7";
 
 /// Only the current user can open `path`: mode 0600/0700 on Unix; on Windows exactly one ACL entry with full control
@@ -57,9 +57,9 @@ impl Cli<'_> {
     fn run(&self, token: &str, args: &[&str], stdin: Option<&str>) -> Output {
         let mut c = Command::new(BIN);
         c.args(args)
-            .env("SECRETFLOW_CONFIG", self.dir.join("config.json"))
-            .env("SECRETFLOW_SERVER", &self.server)
-            .env("SECRETFLOW_TOKEN", token)
+            .env("GUARDCHANGE_CONFIG", self.dir.join("config.json"))
+            .env("GUARDCHANGE_SERVER", &self.server)
+            .env("GUARDCHANGE_TOKEN", token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -97,13 +97,13 @@ fn full_lifecycle_over_http() {
         .unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
     let root = String::from_utf8(init.stdout).unwrap();
-    // stdout is the token alone, so `TOKEN=$(secretflow server init ...)` works.
+    // stdout is the token alone, so `TOKEN=$(guardchange server init ...)` works.
     assert!(
         root.starts_with("sft_") && root.trim_end() == root.trim(),
         "init stdout is not just the token"
     );
     let root = root.trim().to_owned();
-    for p in ["", "master.key", "secretflow.db"] {
+    for p in ["", "master.key", "guardchange.db"] {
         assert_owner_only(&data.join(p));
     }
     // A second init must not overwrite anything.
@@ -401,7 +401,7 @@ fn full_lifecycle_over_http() {
         .unwrap();
     assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
     assert_owner_only(&backup);
-    for p in ["secretflow.db-wal", "secretflow.db-shm"]
+    for p in ["guardchange.db-wal", "guardchange.db-shm"]
         .map(|n| data.join(n))
         .iter()
         .filter(|p| p.exists())
@@ -426,7 +426,7 @@ fn full_lifecycle_over_http() {
             .output()
             .unwrap()
     };
-    rusqlite::Connection::open(data.join("secretflow.db"))
+    rusqlite::Connection::open(data.join("guardchange.db"))
         .unwrap()
         .execute_batch("UPDATE identities SET disabled = 1 WHERE name = 'api'")
         .unwrap();
@@ -475,10 +475,78 @@ fn full_lifecycle_over_http() {
     assert!(!failed.status.success() && !again.exists());
 
     let logs = std::fs::read_to_string(&log).unwrap();
-    assert!(logs.contains("secretflow::access"), "access log missing");
+    assert!(logs.contains("guardchange::access"), "access log missing");
     for leaked in [VALUE, new.as_str(), root.as_str(), api.as_str(), provided.as_str()] {
         assert!(!logs.contains(leaked), "server log contains a secret");
     }
+}
+
+#[test]
+fn a_1x_installation_keeps_working_under_the_new_name() {
+    // ADR-014: a SecretFlow 1.x data directory (secretflow.db) driven only by SECRETFLOW_* variables.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let init = Command::new(BIN)
+        .args(["server", "init", "--admin", "root", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let root = String::from_utf8(init.stdout).unwrap().trim().to_owned();
+    for ext in ["", "-wal", "-shm"] {
+        let from = data.join(format!("guardchange.db{ext}"));
+        if from.exists() {
+            std::fs::rename(&from, data.join(format!("secretflow.db{ext}"))).unwrap();
+        }
+    }
+    let legacy_only = |args: &[&str]| {
+        let mut c = Command::new(BIN);
+        for v in [
+            "CONFIG",
+            "SERVER",
+            "TOKEN",
+            "DATA_DIR",
+            "LISTEN",
+            "MASTER_KEY_FILE",
+            "LOG",
+        ] {
+            c.env_remove(format!("GUARDCHANGE_{v}"));
+        }
+        c.args(args)
+            .env("SECRETFLOW_DATA_DIR", &data)
+            .env("SECRETFLOW_CONFIG", dir.path().join("config.json"));
+        c
+    };
+    let check = legacy_only(&["server", "check"]).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+    // A second init sees the legacy database and refuses, instead of creating guardchange.db next to it.
+    assert!(!legacy_only(&["server", "init"]).output().unwrap().status.success());
+    assert!(!data.join("guardchange.db").exists());
+
+    let port = free_port();
+    let _server = Server(
+        legacy_only(&["server", "run"])
+            .env("SECRETFLOW_LISTEN", format!("127.0.0.1:{port}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let status = |token: &str| {
+        legacy_only(&["status"])
+            .env("SECRETFLOW_SERVER", format!("http://127.0.0.1:{port}"))
+            .env("SECRETFLOW_TOKEN", token)
+            .output()
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while status("").status.code() == Some(6) {
+        assert!(Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let o = status(&root);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(status("sft_wrong").status.code(), Some(3));
 }
 
 #[test]

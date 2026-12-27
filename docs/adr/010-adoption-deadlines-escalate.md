@@ -5,7 +5,7 @@
 **Context.** ADR-008 gates revocation of the old version on evidence that every registered consumer has adopted the
 new one. Without a deadline a rotation can wait forever on a consumer that is gone or broken, and nobody notices.
 Tools with lease or TTL models end access when the time runs out; for a static secret that means an outage for the
-consumer that has not reloaded yet, which is the failure SecretFlow exists to prevent.
+consumer that has not reloaded yet, which is the failure GuardChange exists to prevent.
 
 **Decision.** `rotate` takes an optional `adopt_within_days` (1–365), stored as `adopt_by`. When the deadline passes with
 consumers still pending:

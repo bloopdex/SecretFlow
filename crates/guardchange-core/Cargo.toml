@@ -1,6 +1,6 @@
 [package]
-name = "secretflow-core"
-description = "SecretFlow domain model, cryptography, policy engine, rotation engine and store"
+name = "guardchange-core"
+description = "GuardChange domain model, cryptography, policy engine, rotation engine and store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

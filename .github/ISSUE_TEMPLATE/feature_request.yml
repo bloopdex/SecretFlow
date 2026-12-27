@@ -1,5 +1,5 @@
 name: Feature request
-description: A capability SecretFlow should have
+description: A capability GuardChange should have
 labels: [enhancement]
 body:
   - type: textarea

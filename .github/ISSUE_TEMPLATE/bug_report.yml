@@ -7,7 +7,7 @@ body:
       value: "Never paste real secret values, tokens or master keys. Security issues: use private vulnerability reporting."
   - type: input
     id: version
-    attributes: { label: Version, description: "`secretflow --version`" }
+    attributes: { label: Version, description: "`guardchange --version`" }
     validations: { required: true }
   - type: textarea
     id: steps

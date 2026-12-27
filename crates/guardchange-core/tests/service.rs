@@ -1,9 +1,9 @@
 //! End-to-end tests of the service against a real SQLite file: the security invariants of
 //! docs/security/threat-model.md and the rotation rules of ADR-008.
 
-use secretflow_core::crypto::{Keyring, MasterKey};
-use secretflow_core::model::{Action, IdentityKind, RotationState, VersionState};
-use secretflow_core::service::{CreateSecret, NewApproval, NewGrant, NewValue, Principal, RotateRequest, Service};
+use guardchange_core::crypto::{Keyring, MasterKey};
+use guardchange_core::model::{Action, IdentityKind, RotationState, VersionState};
+use guardchange_core::service::{CreateSecret, NewApproval, NewGrant, NewValue, Principal, RotateRequest, Service};
 use std::path::PathBuf;
 
 const VALUE: &str = "pg-password-c4f1d9e2b7a8";
@@ -76,7 +76,7 @@ impl Env {
             .unwrap();
     }
 
-    fn rotate_to(&mut self, path: &str, value: &str) -> secretflow_core::service::RotationView {
+    fn rotate_to(&mut self, path: &str, value: &str) -> guardchange_core::service::RotationView {
         self.svc
             .rotate(
                 &self.admin,
@@ -522,7 +522,7 @@ fn grants_expire_and_access_inspect_explains() {
 }
 
 fn model_now() -> i64 {
-    secretflow_core::model::now()
+    guardchange_core::model::now()
 }
 
 #[test]
@@ -1005,7 +1005,7 @@ fn an_operator_reseal_does_not_legitimize_planted_tokens() {
     let raw = rusqlite::Connection::open(&e.db).unwrap();
     // A planted row (the digest of a token the writer chose) with another row's MAC copied over, and an un-revoke.
     let planted = "sft_planted-by-a-database-writer";
-    let digest = secretflow_core::crypto::token_digest(planted);
+    let digest = guardchange_core::crypto::token_digest(planted);
     raw.execute(
         "INSERT INTO tokens (identity, digest, description, created_at, mac)
          SELECT 'root', ?1, 'x', 0, mac FROM tokens WHERE id = ?2",
@@ -1052,7 +1052,7 @@ fn upgrading_a_1_0_database_seals_it_once() {
              DROP TABLE t;"
         ))
         .unwrap();
-        secretflow_core::audit::rechain(&raw, &keys()).unwrap();
+        guardchange_core::audit::rechain(&raw, &keys()).unwrap();
     };
     legacy(
         "UPDATE audit SET detail = json_remove(detail, '$.tokens_sealed', '$.authz_sealed') WHERE action = 'system.init';",
@@ -1061,7 +1061,7 @@ fn upgrading_a_1_0_database_seals_it_once() {
     let wrong = Keyring::new(&MasterKey::generate(), &[]);
     assert_eq!(Service::open(&db, wrong).unwrap_err().code, "wrong_master_key");
     let raw = rusqlite::Connection::open(&db).unwrap();
-    assert_eq!(secretflow_core::store::schema_version(&raw).unwrap(), 4);
+    assert_eq!(guardchange_core::store::schema_version(&raw).unwrap(), 4);
     drop(raw);
     let mut svc = Service::open(&db, keys()).unwrap();
     assert_eq!(svc.authz_problem().unwrap(), None);
@@ -1108,7 +1108,7 @@ fn upgrading_a_1_0_database_seals_it_once() {
     // Seal deleted and every token MAC wiped, schema intact, a planted row: everything is refused; the operator can
     // re-seal, and then only a recovery token gets in.
     let planted = "sft_planted-by-a-database-writer";
-    let digest = secretflow_core::crypto::token_digest(planted);
+    let digest = guardchange_core::crypto::token_digest(planted);
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch(&format!(
@@ -1156,7 +1156,7 @@ fn a_sealed_database_cannot_be_passed_off_as_a_1_0_upgrade() {
         assert_eq!(err.code, "integrity_error", "{why}: {err:?}");
         let raw = rusqlite::Connection::open(&db).unwrap();
         assert_eq!(
-            secretflow_core::store::schema_version(&raw).unwrap(),
+            guardchange_core::store::schema_version(&raw).unwrap(),
             5,
             "{why}: nothing was migrated or sealed"
         );
@@ -1254,7 +1254,7 @@ fn revoking_a_token_revokes_the_tokens_it_issued_for_itself() {
     // Self-issue is capped (review finding C6).
     let ci2 = e.svc.authenticate(&admin_issued.token).unwrap();
     let mut last = Ok(());
-    for _ in 0..secretflow_core::service::MAX_SELF_ISSUED_TOKENS {
+    for _ in 0..guardchange_core::service::MAX_SELF_ISSUED_TOKENS {
         last = e.svc.create_token(&ci2, "ci", None, "loop").map(|_| ());
     }
     assert_eq!(last.unwrap_err().code, "too_many_tokens");
@@ -1263,7 +1263,7 @@ fn revoking_a_token_revokes_the_tokens_it_issued_for_itself() {
 #[test]
 fn pending_approval_requests_are_capped_per_requester() {
     // Review finding C6: each request grows the sealed state, so one identity cannot add without bound.
-    use secretflow_core::service::MAX_PENDING_APPROVALS;
+    use guardchange_core::service::MAX_PENDING_APPROVALS;
     let mut e = Env::new();
     e.create("db/main", VALUE);
     e.svc.protect(&e.admin, "db/main").unwrap();
@@ -1293,7 +1293,7 @@ fn pending_approval_requests_are_capped_per_requester() {
 
 #[test]
 fn failed_authentication_floods_are_summarized_not_written_one_by_one() {
-    use secretflow_core::service::AUTH_FAILURES_AUDITED_PER_MINUTE as LIMIT;
+    use guardchange_core::service::AUTH_FAILURES_AUDITED_PER_MINUTE as LIMIT;
     let mut e = Env::new();
     let start = model_now() / 60 * 60;
     e.svc.fixed_now = Some(start);

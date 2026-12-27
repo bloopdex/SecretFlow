@@ -4,7 +4,7 @@ Run on 2026-12-27 with `scripts/operator-walkthrough.sh`. It used the 1.1 releas
 published, checksum-verified 1.0.0 Windows binary, on Windows 11 in Git Bash, with disposable values only. The script
 uses only documented commands. It captures tokens and values into variables and never prints them, and the log was
 searched for both afterwards (no match). Result: **61 checks passed, 0 failed.** The run has not been repeated on
-Linux or macOS; CI covers the same flows there through `crates/secretflow/tests/e2e.rs`.
+Linux or macOS; CI covers the same flows there through `crates/guardchange/tests/e2e.rs`.
 
 | # | Step | Checked |
 |---|---|---|
@@ -33,7 +33,7 @@ Failure scenarios:
 ## What the walkthrough found
 
 - **`server init` and `server issue-token` printed an empty line before the token on stdout** (1.0.0 too). The
-  documented `TOKEN=$(secretflow server init ...)` then captured a newline plus the token, and every request with it
+  documented `TOKEN=$(guardchange server init ...)` then captured a newline plus the token, and every request with it
   failed (`failed to parse header value`). The e2e test had trimmed stdout, which hid it. Fixed in 1.1; the test now
   requires stdout to be the token alone, and fails without the fix.
 - `--json` output is pretty-printed. Scripts should parse it with a JSON tool, not a `"key":value` grep (the

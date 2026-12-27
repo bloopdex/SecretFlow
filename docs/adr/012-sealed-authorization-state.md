@@ -58,7 +58,7 @@ corrupting or deleting the file, which no file format prevents.
    - nothing is written, so nothing is sealed over the change.
 
    An operator recovers by restoring a backup (backups are consistent copies with their seal), or by reviewing the
-   rows and running `secretflow server reseal --reason …`. The re-seal is audited with the reason and the problem it
+   rows and running `guardchange server reseal --reason …`. The re-seal is audited with the reason and the problem it
    replaced. Token rows keep their own MAC (ADR-005), so a re-seal never makes a planted or edited token work. Such
    tokens are replaced with `server issue-token`.
 6. Upgrade. A database is sealed once, at the open that migrates it from schema ≤ 5, in the same transaction as the
@@ -104,7 +104,7 @@ corrupting or deleting the file, which no file format prevents.
 Points 1, 2, 6 and 7 above carry the fixes. Revoking a token now revokes the tokens it issued for its own identity
 (the issuing token is a sealed column). A non-admin identity can hold at most 50 live self-issued tokens, and an
 identity at most 20 unexpired pending approvals. Each fix has a regression test in
-`crates/secretflow-core/tests/service.rs`.
+`crates/guardchange-core/tests/service.rs`.
 
 **Alternatives considered.**
 
@@ -114,8 +114,8 @@ identity at most 20 unexpired pending approvals. Each fix has a regression test 
   MAC key lives (derived from the master key, in the server), and a signature does not stop rollback or deletion
   either.
 - *Authorization data in a separate file or an external store.* Moves the problem: that file needs the same
-  protection, and an external store adds infrastructure SecretFlow deliberately does not require.
+  protection, and an external store adds infrastructure GuardChange deliberately does not require.
 - *Re-verify on every request without `data_version`.* Correct, but proportional to the number of rows on every
   request, for no gain while the server is the only writer.
 - *A monotonic counter outside the database (TPM, external service).* The only full answer to whole-database
-  rollback. It needs infrastructure SecretFlow cannot assume, so the audit anchor plays that role for now.
+  rollback. It needs infrastructure GuardChange cannot assume, so the audit anchor plays that role for now.

@@ -49,7 +49,7 @@ impl MasterKey {
         let body = text
             .trim()
             .strip_prefix(MASTER_KEY_PREFIX)
-            .ok_or_else(|| Error::invalid("not a SecretFlow master key file (missing header)"))?;
+            .ok_or_else(|| Error::invalid("not a GuardChange master key file (missing header)"))?;
         let mut raw = Zeroizing::new(
             URL_SAFE_NO_PAD
                 .decode(body)
@@ -111,7 +111,7 @@ impl fmt::Debug for Keyring {
 
 fn derive(master: &MasterKey, info: &str) -> Zeroizing<[u8; KEY_LEN]> {
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
-    Hkdf::<Sha256>::new(Some(b"secretflow"), &*master.0)
+    Hkdf::<Sha256>::new(Some(b"guardchange"), &*master.0)
         .expand(info.as_bytes(), &mut *out)
         .expect("32 bytes is a valid HKDF-SHA256 output length");
     out

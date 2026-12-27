@@ -17,8 +17,8 @@ cargo deny check                # advisories, licenses, sources (install: cargo 
 
 | Path | Contents |
 |---|---|
-| `crates/secretflow-core` | model, crypto, policy, rotation, audit, store, service — all rules live here |
-| `crates/secretflow` | the binary: HTTP server (`server.rs`), CLI (`main.rs`), client and profiles (`client.rs`) |
+| `crates/guardchange-core` | model, crypto, policy, rotation, audit, store, service — all rules live here |
+| `crates/guardchange` | the binary: HTTP server (`server.rs`), CLI (`main.rs`), client and profiles (`client.rs`) |
 | `docs/` | design, architecture, ADRs, threat model, API and CLI references, operations |
 
 Dependencies point inward: the binary depends on the core; the core never depends on HTTP or the CLI.

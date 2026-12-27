@@ -283,7 +283,7 @@ impl Service {
     pub fn open(db: &Path, keys: Keyring) -> Result<Self> {
         if !db.exists() {
             return Err(Error::invalid(
-                "database file does not exist; run `secretflow server init` first",
+                "database file does not exist; run `guardchange server init` first",
             ));
         }
         let mut conn = store::open(db)?;
@@ -457,7 +457,7 @@ impl Service {
             commit(tx, &self.keys, now)
         });
         if let Err(e) = r {
-            eprintln!("secretflow: could not audit a failed operation: {e}");
+            eprintln!("guardchange: could not audit a failed operation: {e}");
         }
         err.clone()
     }
@@ -1074,7 +1074,7 @@ impl Service {
             if op == "consumer.deregister" {
                 "this secret is protected: removing a consumer needs break-glass (or unprotect it by approval first)"
             } else {
-                "this secret is protected: another identity must approve (`secretflow approval request`), or use \
+                "this secret is protected: another identity must approve (`guardchange approval request`), or use \
                  break-glass"
             },
         );
@@ -2160,7 +2160,7 @@ fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static st
     };
     if !keys.authz_mac_matches(&authz_state(conn, seq)?, &mac) {
         return Ok(Some(
-            "identities, grants, tokens, approvals or secret protection were changed outside SecretFlow",
+            "identities, grants, tokens, approvals or secret protection were changed outside GuardChange",
         ));
     }
     let event: Option<(String, Option<String>)> = conn
@@ -2192,7 +2192,7 @@ fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static st
 
 fn schema_problem(conn: &Connection) -> Result<Option<&'static str>> {
     Ok((schema_rows(conn)? != expected_schema())
-        .then_some("the database schema was changed outside SecretFlow (a trigger, view or altered table)"))
+        .then_some("the database schema was changed outside GuardChange (a trigger, view or altered table)"))
 }
 
 /// Re-verifies the seal only when another connection has committed since the last check: this connection's own
@@ -2203,7 +2203,7 @@ fn check_authz(conn: &Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Res
     if version != seen.0 {
         let problem = authz_problem(conn, keys)?;
         if let Some(p) = problem {
-            eprintln!("secretflow: authorization integrity check failed: {p}");
+            eprintln!("guardchange: authorization integrity check failed: {p}");
         }
         *seen = (version, problem.is_none());
     }
@@ -2214,7 +2214,7 @@ fn check_authz(conn: &Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Res
             Kind::Integrity,
             "authz_tampered",
             "the authorization state failed its integrity check; restore a backup, or review it and re-seal \
-             (`secretflow server check`, docs/operations.md)",
+             (`guardchange server check`, docs/operations.md)",
         ))
     }
 }
@@ -2244,7 +2244,7 @@ fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
     let refuse = |why: &str| Err(Error::integrity(format!("refusing to seal authorization rows: {why}")));
     if prior == 0 {
         return Err(Error::invalid(
-            "the database is not initialized; run `secretflow server init`",
+            "the database is not initialized; run `guardchange server init`",
         ));
     }
     let first: Option<(String, String)> = tx

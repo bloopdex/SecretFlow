@@ -1,10 +1,10 @@
 //! Property-based fuzzing of everything that parses or decrypts untrusted input (Phase 8). Each property holds for
 //! arbitrary bytes: no panic, and acceptance only of well-formed input.
 
+use guardchange_core::crypto::{Keyring, MasterKey, Sealed};
+use guardchange_core::model::SecretPath;
+use guardchange_core::policy::{pattern_matches, validate_pattern};
 use proptest::prelude::*;
-use secretflow_core::crypto::{Keyring, MasterKey, Sealed};
-use secretflow_core::model::SecretPath;
-use secretflow_core::policy::{pattern_matches, validate_pattern};
 
 fn keyring() -> Keyring {
     Keyring::new(&MasterKey::generate(), &[])

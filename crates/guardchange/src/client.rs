@@ -32,8 +32,8 @@ impl CliError {
     }
 }
 
-impl From<secretflow_core::Error> for CliError {
-    fn from(e: secretflow_core::Error) -> Self {
+impl From<guardchange_core::Error> for CliError {
+    fn from(e: guardchange_core::Error) -> Self {
         Self::new(exit_for_status(e.kind.http_status()), e.to_string())
     }
 }
@@ -74,7 +74,7 @@ impl std::fmt::Debug for Profile {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("SECRETFLOW_CONFIG") {
+    if let Some(p) = crate::compat::var_os("CONFIG") {
         return PathBuf::from(p);
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -82,7 +82,7 @@ pub fn config_path() -> PathBuf {
         .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("secretflow").join("config.json")
+    crate::compat::profile_in(&base)
 }
 
 impl Config {
@@ -110,10 +110,10 @@ impl Config {
     }
 }
 
-pub use secretflow_client::{Client, q};
+pub use guardchange_client::{Client, q};
 
-impl From<secretflow_client::Error> for CliError {
-    fn from(e: secretflow_client::Error) -> Self {
+impl From<guardchange_client::Error> for CliError {
+    fn from(e: guardchange_client::Error) -> Self {
         let code = match (e.status, e.code.as_str()) {
             (Some(status), _) => exit_for_status(status),
             (None, "unreachable") => exit::UNREACHABLE,

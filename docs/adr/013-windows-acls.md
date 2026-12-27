@@ -2,7 +2,7 @@
 
 - Status: accepted (2026-12-27, for 1.1.0); amended the same day after an independent review
 
-**Context.** On Unix, SecretFlow creates its sensitive files owner-only: the database (mode 0600, and SQLite gives
+**Context.** On Unix, GuardChange creates its sensitive files owner-only: the database (mode 0600, and SQLite gives
 `-wal`/`-shm` the same mode), backups, the master key, the CLI profile and `render`/`get --out` files. The data
 directory is 0700. On Windows, 1.0.0 did nothing: files kept the ACL inherited from their directory. In a user
 profile that inherited ACL is already close to owner-only (SYSTEM, Administrators, the user). Under
@@ -11,7 +11,7 @@ writer of the database can do; this closes who can read or write the files in th
 
 **Decision.** On Windows, `store::restrict` replaces the ACL of a file or directory. It removes inheritance and
 grants full control to the SID of the user running the process, and nobody else. It then makes that SID the owner:
-a file first created by someone else (say a planted, empty `secretflow.db`) would otherwise stay theirs, and an
+a file first created by someone else (say a planted, empty `guardchange.db`) would otherwise stay theirs, and an
 owner can always rewrite the ACL. Explicit entries for anyone else (a creator's default ACL, an earlier grant)
 are then removed by name and the result is read back: anything but exactly one full-control entry is an error.
 The first implementation missed such explicit entries; Windows CI caught it (runner directories carry explicit
@@ -31,7 +31,7 @@ afterwards. That leaves no window in which another account can open a new key, b
 - backups (created empty, restricted, then filled by `VACUUM INTO`);
 - every CLI file written through `write_private`: profile, `get --out`, `render`, `agent --render`.
 
-If the ACL cannot be set, the operation fails, as a failed `chmod` does on Unix: SecretFlow does not run with
+If the ACL cannot be set, the operation fails, as a failed `chmod` does on Unix: GuardChange does not run with
 weaker protection than it claims. Data must be on NTFS (or ReFS).
 
 **Implementation.** `icacls.exe` and `whoami.exe` from `%SystemRoot%\System32`, called with an absolute path and

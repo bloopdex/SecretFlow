@@ -1,4 +1,4 @@
-//! SecretFlow core: the canonical model, cryptography, policy engine, rotation engine, audit log, store and the
+//! GuardChange core: the canonical model, cryptography, policy engine, rotation engine, audit log, store and the
 //! service that composes them. Architecture: docs/architecture.md.
 
 pub mod audit;

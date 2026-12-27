@@ -1,5 +1,5 @@
 //! The HTTP API (docs/api.md). A thin adapter: it authenticates, parses, calls the service and maps errors. All rules
-//! live in `secretflow-core`. Request bodies are never logged; the access log carries method, route, status, latency.
+//! live in `guardchange-core`. Request bodies are never logged; the access log carries method, route, status, latency.
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -19,9 +19,9 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
-use secretflow_core::Error;
-use secretflow_core::model::IdentityKind;
-use secretflow_core::service::{CreateSecret, NewApproval, NewGrant, Principal, RotateRequest, Service};
+use guardchange_core::Error;
+use guardchange_core::model::IdentityKind;
+use guardchange_core::service::{CreateSecret, NewApproval, NewGrant, Principal, RotateRequest, Service};
 
 type Shared = Arc<Mutex<Service>>;
 
@@ -55,7 +55,7 @@ fn ok<T: serde::Serialize>(v: T) -> ApiResult {
 /// Runs a service call on the blocking pool (SQLite and Argon-free crypto are synchronous).
 async fn call<T: Send + 'static>(
     st: &Shared,
-    f: impl FnOnce(&mut Service) -> secretflow_core::Result<T> + Send + 'static,
+    f: impl FnOnce(&mut Service) -> guardchange_core::Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
     let st = st.clone();
     tokio::task::spawn_blocking(move || {
@@ -81,7 +81,7 @@ fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
 async fn with_principal<T: Send + 'static>(
     st: &Shared,
     headers: &HeaderMap,
-    f: impl FnOnce(&mut Service, &Principal) -> secretflow_core::Result<T> + Send + 'static,
+    f: impl FnOnce(&mut Service, &Principal) -> guardchange_core::Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
     let token = zeroize::Zeroizing::new(bearer(headers)?);
     call(st, move |svc| {
@@ -148,7 +148,7 @@ async fn access_log(req: Request, next: Next) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res.headers_mut()
         .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
-    tracing::info!(target: "secretflow::access", %method, path, status = res.status().as_u16(),
+    tracing::info!(target: "guardchange::access", %method, path, status = res.status().as_u16(),
         ms = start.elapsed().as_secs_f64() * 1000.0);
     res
 }
@@ -505,7 +505,7 @@ impl TlsListener {
                     Ok(x) => x,
                     Err(e) => {
                         // e.g. too many open files: back off instead of spinning.
-                        tracing::warn!(target: "secretflow::server", error = %e, "accept failed");
+                        tracing::warn!(target: "guardchange::server", error = %e, "accept failed");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
@@ -517,9 +517,9 @@ impl TlsListener {
                             let _ = tx.send((tls, peer)).await;
                         }
                         Ok(Err(e)) => {
-                            tracing::debug!(target: "secretflow::server", %peer, error = %e, "TLS handshake failed")
+                            tracing::debug!(target: "guardchange::server", %peer, error = %e, "TLS handshake failed")
                         }
-                        Err(_) => tracing::debug!(target: "secretflow::server", %peer, "TLS handshake timed out"),
+                        Err(_) => tracing::debug!(target: "guardchange::server", %peer, "TLS handshake timed out"),
                     }
                 });
             }
@@ -565,7 +565,7 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
-    tracing::info!(target: "secretflow::server", "shutting down");
+    tracing::info!(target: "guardchange::server", "shutting down");
 }
 
 /// Once a minute, audits rotations whose adoption deadline has passed (ADR-010) and summarizes throttled
@@ -581,15 +581,15 @@ async fn sweep_deadlines(st: Shared) {
         .await
         {
             Ok(0) => {}
-            Ok(n) => tracing::warn!(target: "secretflow::server", rotations = n, "adoption deadline passed"),
-            Err(e) => tracing::error!(target: "secretflow::server", code = e.0.code, "deadline sweep failed"),
+            Ok(n) => tracing::warn!(target: "guardchange::server", rotations = n, "adoption deadline passed"),
+            Err(e) => tracing::error!(target: "guardchange::server", code = e.0.code, "deadline sweep failed"),
         }
     }
 }
 
 pub async fn serve(svc: Service, addr: SocketAddr, tls: Option<Arc<ServerConfig>>) -> std::io::Result<()> {
     let tcp = TcpListener::bind(addr).await?;
-    tracing::info!(target: "secretflow::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
+    tracing::info!(target: "guardchange::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
     let st: Shared = Arc::new(Mutex::new(svc));
     tokio::spawn(sweep_deadlines(st.clone()));
     match tls {

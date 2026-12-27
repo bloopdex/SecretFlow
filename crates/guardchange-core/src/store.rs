@@ -263,7 +263,7 @@ mod windows_acl {
         };
         let fail = |why: String| {
             Error::internal(format!(
-                "cannot restrict the ACL of {} ({why}); keep SecretFlow data on an NTFS volume",
+                "cannot restrict the ACL of {} ({why}); keep GuardChange data on an NTFS volume",
                 path.display()
             ))
         };
@@ -341,7 +341,7 @@ pub fn schema_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
-/// Applies pending migrations in one transaction. Refuses a database written by a newer SecretFlow.
+/// Applies pending migrations in one transaction. Refuses a database written by a newer GuardChange.
 /// Returns the schema version the database had before.
 pub fn migrate(conn: &mut Connection) -> Result<i64> {
     let tx = conn.transaction()?;
@@ -357,7 +357,7 @@ pub fn migrate_in(tx: &Connection) -> Result<i64> {
         return Err(Error::conflict(
             "schema_too_new",
             format!(
-                "database schema {current} is newer than this binary supports ({SCHEMA_VERSION}); upgrade SecretFlow"
+                "database schema {current} is newer than this binary supports ({SCHEMA_VERSION}); upgrade GuardChange"
             ),
         ));
     }

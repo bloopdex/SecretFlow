@@ -1,10 +1,10 @@
 //! Phase 9 benchmarks. Release build only:
-//!   cargo build --release && cargo run --release --example bench -- target/release/secretflow[.exe]
+//!   cargo build --release && cargo run --release --example bench -- target/release/guardchange[.exe]
 //! Disposable data in a temporary directory; prints a Markdown table for docs/benchmarks.md.
 
-use secretflow_core::crypto::{Keyring, MasterKey};
-use secretflow_core::model::{Action, IdentityKind};
-use secretflow_core::service::{CreateSecret, NewGrant, NewValue, RotateRequest, Service};
+use guardchange_core::crypto::{Keyring, MasterKey};
+use guardchange_core::model::{Action, IdentityKind};
+use guardchange_core::service::{CreateSecret, NewGrant, NewValue, RotateRequest, Service};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ fn pct(mut v: Vec<Duration>, p: f64) -> Duration {
 fn main() {
     let bin = std::env::args()
         .nth(1)
-        .expect("usage: bench <path to the secretflow binary>");
+        .expect("usage: bench <path to the guardchange binary>");
     let dir = tempfile::tempdir().unwrap();
     println!("| Measurement | Operations | Per operation | Throughput |\n|---|---|---|---|");
 
@@ -41,7 +41,7 @@ fn main() {
     row("open 32-byte value", n as usize, t.elapsed());
 
     // Service, in process: every fetch is an audited, durable (synchronous=FULL) write transaction.
-    let db = dir.path().join("secretflow.db");
+    let db = dir.path().join("guardchange.db");
     let mk = MasterKey::generate();
     let (mut svc, tok) = Service::init(&db, Keyring::new(&mk, &[]), "root").unwrap();
     let admin = svc.authenticate(&tok.token).unwrap();
@@ -165,7 +165,7 @@ fn main() {
         );
     }
     let startup = t.elapsed();
-    secretflow_client::Client::new(server.clone(), None, None)
+    guardchange_client::Client::new(server.clone(), None, None)
         .unwrap()
         .get("/v1/health")
         .unwrap();
@@ -180,7 +180,7 @@ fn main() {
             .map(|w| {
                 let (server, token) = (server.clone(), app_tok.token.to_string());
                 s.spawn(move || {
-                    let c = secretflow_client::Client::new(server, Some(token), None).unwrap();
+                    let c = guardchange_client::Client::new(server, Some(token), None).unwrap();
                     (0..per)
                         .map(|i| {
                             let t = Instant::now();

@@ -1,12 +1,12 @@
-//! Rust client for the SecretFlow HTTP API (docs/api.md). The `secretflow` CLI is built on it.
+//! Rust client for the GuardChange HTTP API (docs/api.md). The `guardchange` CLI is built on it.
 //!
 //! ```no_run
 //! # let token = String::new();
-//! let c = secretflow_client::Client::new("https://secrets.internal:8200".into(), Some(token), None)?;
+//! let c = guardchange_client::Client::new("https://secrets.internal:8200".into(), Some(token), None)?;
 //! let v = c.value("database/production", None)?; // v.value is zeroized on drop
 //! // ... load it into the application, then report adoption:
 //! c.acknowledge("database/production", v.version)?;
-//! # Ok::<(), secretflow_client::Error>(())
+//! # Ok::<(), guardchange_client::Error>(())
 //! ```
 
 use serde_json::{Value, json};
