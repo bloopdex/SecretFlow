@@ -24,7 +24,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 |---|---|---|---|
 | T1 | Token theft from the DB | only SHA-256 digests stored; tokens 256-bit random | `store` tests: no token text in DB |
 | T1b | A DB-file writer plants or extends a token | token rows carry an HMAC under a master-key-derived key (ADR-005); failing rows refused and reported by `server check` | `a_database_writer_cannot_plant_or_alter_tokens` |
-| T2 | Token brute force | 256-bit tokens make guessing infeasible; failed auth is audited (rate limiting **planned**) | — |
+| T2 | Token brute force, or an unauthenticated flood that fills the audit log | 256-bit tokens make guessing infeasible; the first 20 failed authentications a minute are audited one by one, the rest are counted into one `auth.failures_suppressed` event, so failures stop costing durable writes; per-source rate limiting belongs in the reverse proxy | `failed_authentication_floods_*` test |
 | T3 | Authorization bypass (path tricks: `..`, `//`, case, encoding) | strict path grammar validated before any lookup; patterns match on segments, not substrings | `model` + `policy` property tests |
 | T4 | Existence oracle | unknown and forbidden secrets both return `404` to identities lacking `list` | API test |
 | T5 | Privilege escalation via grants | only `admin` may create identities, tokens for others, or grants | API test |

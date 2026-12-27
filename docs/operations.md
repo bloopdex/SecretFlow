@@ -27,6 +27,8 @@ secretflow server run --data-dir /var/lib/secretflow --master-key-file /etc/secr
 - Logs: JSON lines on stderr (`SECRETFLOW_LOG=info|debug|warn`). Access lines carry method, path, status and latency —
   never bodies, values or tokens.
 - Health: `GET /v1/health` (no authentication).
+- Rate limiting: SecretFlow summarizes floods of failed authentications in the audit log but does not slow clients;
+  put per-source limits in the reverse proxy or firewall if the API is reachable by untrusted networks.
 - Shutdown: SIGINT/Ctrl-C stops accepting connections and drains in-flight requests. Every operation is a single SQLite
   transaction, so a crash leaves the previous consistent state.
 - Startup verifies the newest audit event with the loaded key and refuses to start with the wrong master key.

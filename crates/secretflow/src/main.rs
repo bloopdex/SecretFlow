@@ -81,7 +81,7 @@ enum Cmd {
     },
     /// Keep files in sync with secrets: write each new version, run the reload command, then acknowledge it.
     Agent {
-        /// PATH=FILE, repeatable. Files are written readable only by the current user.
+        /// PATH=FILE, repeatable. Files are written owner-only (mode 0600) on Unix; see docs/limitations.md for Windows.
         #[arg(long = "render", required = true)]
         renders: Vec<String>,
         /// Seconds between checks.
@@ -94,7 +94,7 @@ enum Cmd {
         #[arg(last = true)]
         reload: Vec<String>,
     },
-    /// Write a secret value to a file readable only by the current user.
+    /// Write a secret value to a file, owner-only (mode 0600) on Unix; see docs/limitations.md for Windows.
     Render {
         path: String,
         #[arg(long)]
@@ -1477,6 +1477,7 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
         ServerCmd::Init { loc, admin } => {
             std::fs::create_dir_all(&loc.data_dir)
                 .map_err(|e| CliError::new(exit::FAILED, format!("cannot create {}: {e}", loc.data_dir.display())))?;
+            secretflow_core::store::restrict(&loc.data_dir, 0o700)?;
             if loc.db().exists() {
                 return Err(CliError::new(
                     exit::CONFLICT,

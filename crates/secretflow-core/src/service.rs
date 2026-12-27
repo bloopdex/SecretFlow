@@ -34,7 +34,13 @@ pub struct Service {
     pub fixed_now: Option<Timestamp>,
     /// Set only while an approved or break-glass operation runs on this path (ADR-011).
     bypass: Option<SecretPath>,
+    /// Failed authentications in the current minute: (minute, seen, not individually audited).
+    auth_failures: (i64, u32, u32),
 }
+
+/// Failed authentications audited one by one per minute; beyond this they are counted and summarized, so a client
+/// without credentials cannot make every request cost a durable write.
+pub const AUTH_FAILURES_AUDITED_PER_MINUTE: u32 = 20;
 
 /// Days before `expires_at` at which a current version is reported as expiring.
 pub const EXPIRY_WARNING_DAYS: i64 = 14;
@@ -242,6 +248,7 @@ impl Service {
             keys,
             fixed_now: None,
             bypass: None,
+            auth_failures: (0, 0, 0),
         };
         let now = svc.now();
         let tx = svc.conn.transaction()?;
@@ -311,6 +318,7 @@ impl Service {
             keys,
             fixed_now: None,
             bypass: None,
+            auth_failures: (0, 0, 0),
         })
     }
 
@@ -362,16 +370,41 @@ impl Service {
                 token_id: id,
             }),
             other => {
-                let actor = other.map(|o| o.1).unwrap_or_else(|| "anonymous".into());
-                self.record_failure(
-                    &actor,
-                    "auth.authenticate",
-                    "-",
-                    &Error::unauthenticated(),
-                    json!({"reason": reason}),
-                );
+                self.flush_auth_failures();
+                self.auth_failures.1 += 1;
+                if self.auth_failures.1 > AUTH_FAILURES_AUDITED_PER_MINUTE {
+                    self.auth_failures.2 += 1;
+                } else {
+                    let actor = other.map(|o| o.1).unwrap_or_else(|| "anonymous".into());
+                    self.record_failure(
+                        &actor,
+                        "auth.authenticate",
+                        "-",
+                        &Error::unauthenticated(),
+                        json!({"reason": reason}),
+                    );
+                }
                 Err(Error::unauthenticated())
             }
+        }
+    }
+
+    /// Once the minute of the counted failures is over, audits how many were not recorded one by one. The server calls
+    /// this every minute too, so a burst is summarized even when no further failure follows.
+    pub fn flush_auth_failures(&mut self) {
+        let minute = self.now() / 60;
+        if self.auth_failures.0 == minute {
+            return;
+        }
+        let (from, _, suppressed) = std::mem::replace(&mut self.auth_failures, (minute, 0, 0));
+        if suppressed > 0 {
+            self.record_failure(
+                "anonymous",
+                "auth.failures_suppressed",
+                "-",
+                &Error::unauthenticated(),
+                json!({"minute_start": from * 60, "count": suppressed}),
+            );
         }
     }
 
@@ -1810,10 +1843,20 @@ impl Service {
                 "the backup file already exists; refusing to overwrite",
             ));
         }
-        let dest = dest
+        let name = dest
             .to_str()
             .ok_or_else(|| Error::invalid("backup path must be valid UTF-8"))?;
-        self.conn.execute("VACUUM INTO ?1", [dest])?;
+        // VACUUM INTO accepts an empty file: create it owner-only first, so the copy is never readable by others.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .map_err(|e| Error::internal(format!("cannot create the backup file: {}", e.kind())))?;
+        store::restrict(dest, 0o600)?;
+        if let Err(e) = self.conn.execute("VACUUM INTO ?1", [name]) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e.into());
+        }
         Ok(())
     }
 

@@ -550,12 +550,18 @@ async fn shutdown_signal() {
     tracing::info!(target: "secretflow::server", "shutting down");
 }
 
-/// Once a minute, audits rotations whose adoption deadline has passed (ADR-010).
+/// Once a minute, audits rotations whose adoption deadline has passed (ADR-010) and summarizes throttled
+/// authentication failures.
 async fn sweep_deadlines(st: Shared) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tick.tick().await;
-        match call(&st, |svc| svc.sweep_deadlines()).await {
+        match call(&st, |svc| {
+            svc.flush_auth_failures();
+            svc.sweep_deadlines()
+        })
+        .await
+        {
             Ok(0) => {}
             Ok(n) => tracing::warn!(target: "secretflow::server", rotations = n, "adoption deadline passed"),
             Err(e) => tracing::error!(target: "secretflow::server", code = e.0.code, "deadline sweep failed"),

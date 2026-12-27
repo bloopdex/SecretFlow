@@ -9,10 +9,10 @@ Current as of the unreleased 0.1 line. Each item says what would change it.
 | Master key in a file; no KMS/HSM; no unseal | Root of trust is file permissions | KMS/HSM key wrapping (evolution) |
 | Posture thresholds are fixed | 90/7/30 days, not configurable per secret | Per-secret or server-level thresholds when someone needs them |
 | Master-key rotation is offline | The server must be stopped for `server rotate-master-key` | Online re-keying if downtime matters |
-| Windows: `master.key`, `render` output and the CLI profile are not ACL-restricted | Other local users may read them if the directory allows | Set ACLs on Windows |
+| Windows: the master key, database, backups, `render`/`agent` output and the CLI profile are not ACL-restricted (on Unix they are 0600, the data directory 0700) | Other local users may read them if the directory allows | Put them in a directory only the service account can open; ACLs if Windows servers become a target |
 | Adoption evidence is delivery, not usage | A consumer that fetched v2 may still hold v1 in memory | Provider-side verification with provider integrations |
 | Consumers that never fetch and are not registered are invisible | Revocation cannot wait for them | `consumer add`; documented |
-| No rate limiting on authentication failures | Failed attempts are audited, not throttled (tokens are 256-bit, so guessing is infeasible; the audit log can grow) | Per-source throttling |
+| No per-source rate limiting | Beyond 20 a minute, failed authentications are summarized rather than audited one by one, but requests are not slowed; a flood still competes for the single writer | Rate-limit at the reverse proxy; built-in per-source limits if needed |
 | Audit tail truncation detectable only against an exported anchor | ADR-007 | Signed external anchors |
 | Grants and identities carry no MAC; a token row can be rolled back to an older sealed copy | A DB-file writer with any valid token can widen its grants or undo a revocation | Keep the DB writable only by the server user; MAC the authorization tables (evolution) |
 | Values are UTF-8 strings ≤ 64 KiB | Binary keys must be base64-encoded by the user | Binary values |

@@ -914,6 +914,40 @@ fn a_database_writer_cannot_plant_or_alter_tokens() {
 }
 
 #[test]
+fn failed_authentication_floods_are_summarized_not_written_one_by_one() {
+    use secretflow_core::service::AUTH_FAILURES_AUDITED_PER_MINUTE as LIMIT;
+    let mut e = Env::new();
+    let start = model_now() / 60 * 60;
+    e.svc.fixed_now = Some(start);
+    for _ in 0..LIMIT + 5 {
+        assert_eq!(e.svc.authenticate("sft_wrong").unwrap_err().code, "unauthenticated");
+    }
+    let count = |e: &mut Env, action: &str| {
+        let admin = e.admin.clone();
+        e.svc
+            .audit_list(&admin, 0, 1000, None)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.action == action)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(count(&mut e, "auth.authenticate").len(), LIMIT as usize);
+    e.svc.flush_auth_failures();
+    assert!(
+        count(&mut e, "auth.failures_suppressed").is_empty(),
+        "same minute: nothing to flush yet"
+    );
+    e.svc.fixed_now = Some(start + 60);
+    e.svc.flush_auth_failures();
+    let summary = count(&mut e, "auth.failures_suppressed");
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].detail["count"], 5);
+    // A new minute audits failures one by one again.
+    e.svc.authenticate("sft_wrong").unwrap_err();
+    assert_eq!(count(&mut e, "auth.authenticate").len(), LIMIT as usize + 1);
+}
+
+#[test]
 fn corrupted_storage_fails_closed_and_is_reported() {
     let mut e = Env::new();
     e.create("db/main", VALUE);
@@ -960,6 +994,11 @@ fn emergency_revocation_and_backup_restore() {
     let backup = e.db.with_file_name("backup.db");
     e.svc.backup(&backup).unwrap();
     assert_eq!(e.svc.backup(&backup).unwrap_err().code, "backup_exists");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let bytes = std::fs::read(&backup).unwrap();
     assert!(!contains(&bytes, VALUE), "plaintext in backup");
 

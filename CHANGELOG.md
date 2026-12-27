@@ -61,6 +61,9 @@ there is no compatibility promise.
 - Token rows carry an HMAC under a master-key-derived key, so a database-file writer cannot plant a token or extend,
   re-assign or un-revoke one; `server check` reports failing rows. Existing tokens are sealed on upgrade (schema 5).
   `server issue-token` issues a recovery token offline with the master key.
+- Failed authentications beyond 20 a minute are counted into one `auth.failures_suppressed` audit event instead of
+  one durable write each.
+- On Unix the database (and its WAL), backups and a new data directory are owner-only (0600/0700).
 - `audit verify --expect-mac` checks the anchor's MAC too, so a tail truncated and regrown past the anchor is caught.
 - Identity names `system` and `anonymous` are reserved (they are audit actors).
 - Approving an approval on a secret you cannot see, and revoking another identity's token without admin, answer

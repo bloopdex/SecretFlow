@@ -130,8 +130,29 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
+    // SQLite gives the -wal and -shm files the database file's mode.
+    restrict(path, 0o600)?;
     configure(&conn)?;
     Ok(conn)
+}
+
+/// Owner-only access on Unix: the database holds sealed values, token digests and the authorization tables.
+/// shortcut: no ACLs on Windows (docs/limitations.md); add them if Windows servers become a deployment target.
+pub fn restrict(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+            Error::internal(format!(
+                "cannot restrict permissions of {}: {}",
+                path.display(),
+                e.kind()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
 }
 
 fn configure(conn: &Connection) -> Result<()> {
@@ -448,6 +469,18 @@ fn parse_col<T>(r: &Row, i: usize, f: impl Fn(&str) -> Result<T>) -> rusqlite::R
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn the_database_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sf.db");
+        std::fs::write(&db, b"").unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _c = super::open(&db).unwrap();
+        assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
     use super::*;
 
     #[test]
