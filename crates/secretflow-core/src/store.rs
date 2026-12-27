@@ -138,9 +138,23 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    // SQLite gives the -wal and -shm files the database file's mode.
     restrict(path, 0o600)?;
     configure(&conn)?;
+    // Unix SQLite gives the -wal and -shm files the database file's mode; Windows needs their ACLs set too.
+    #[cfg(windows)]
+    for ext in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(ext);
+        // SQLite creates them lazily: create them empty first (never truncating), so the ACL is set before they hold
+        // data. An empty -wal or -shm is valid.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&side)
+            .map_err(|e| Error::internal(format!("cannot create {}: {}", Path::new(&side).display(), e.kind())))?;
+        restrict(Path::new(&side), 0o600)?;
+    }
     Ok(conn)
 }
 
@@ -158,9 +172,72 @@ pub fn restrict(path: &Path, mode: u32) -> Result<()> {
             ))
         })?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = mode;
+        windows_acl::restrict(path)?;
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (path, mode);
     Ok(())
+}
+
+/// Windows (ADR-013): replaces the ACL with one entry, full control for the user running this process; on a
+/// directory the entry is inherited by everything created in it. Others, including administrators, lose access, as
+/// with mode 0600/0700 (administrators can still take ownership, as root can read anything).
+#[cfg(windows)]
+mod windows_acl {
+    use crate::error::{Error, Result};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    // shortcut: runs icacls.exe and whoami.exe from System32 because the workspace forbids unsafe code (no Win32
+    // FFI); move to a safe, maintained ACL crate if one appears.
+    fn system32(exe: &str) -> PathBuf {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        PathBuf::from(root).join("System32").join(exe)
+    }
+
+    fn current_sid() -> std::result::Result<String, String> {
+        let out = Command::new(system32("whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .map_err(|e| format!("cannot run whoami.exe: {}", e.kind()))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let sid = text.trim().rsplit(',').next().unwrap_or("").trim_matches('"');
+        if out.status.success() && sid.starts_with("S-1-") && sid[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            Ok(sid.to_owned())
+        } else {
+            Err("cannot determine the current user's SID (whoami /user)".into())
+        }
+    }
+
+    pub fn restrict(path: &Path) -> Result<()> {
+        static SID: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+        let sid = SID
+            .get_or_init(current_sid)
+            .as_ref()
+            .map_err(|e| Error::internal(e.clone()))?;
+        let inherit = if path.is_dir() { "(OI)(CI)" } else { "" };
+        // Absolute, so that a relative path can never be read as an icacls option.
+        let path = std::path::absolute(path).map_err(|e| Error::internal(format!("bad path: {}", e.kind())))?;
+        let out = Command::new(system32("icacls.exe"))
+            .arg(&path)
+            .args(["/inheritance:r", "/grant:r", &format!("*{sid}:{inherit}(F)"), "/q"])
+            .output()
+            .map_err(|e| Error::internal(format!("cannot run icacls.exe: {}", e.kind())))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(Error::internal(format!(
+                "cannot restrict the ACL of {} (icacls exit {:?}); keep SecretFlow data on an NTFS volume",
+                path.display(),
+                out.status.code()
+            )))
+        }
+    }
 }
 
 fn configure(conn: &Connection) -> Result<()> {
@@ -477,6 +554,44 @@ fn parse_col<T>(r: &Row, i: usize, f: impl Fn(&str) -> Result<T>) -> rusqlite::R
 
 #[cfg(test)]
 mod tests {
+    /// One explicit entry, nothing inherited: the language-independent part of `icacls` output.
+    #[cfg(windows)]
+    pub fn acl_entries(path: &std::path::Path) -> Vec<String> {
+        let out = std::process::Command::new("icacls").arg(path).output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains(":("))
+            .map(|l| l.trim().to_owned())
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_database_and_its_wal_are_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sf.db");
+        let c = super::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap();
+        for p in [db.clone(), dir.path().join("sf.db-wal"), dir.path().join("sf.db-shm")] {
+            let acl = acl_entries(&p);
+            assert!(
+                acl.len() == 1 && !acl[0].contains("(I)") && acl[0].ends_with(":(F)"),
+                "{}: {acl:?}",
+                p.display()
+            );
+        }
+        let sub = dir.path().join("data");
+        std::fs::create_dir(&sub).unwrap();
+        super::restrict(&sub, 0o700).unwrap();
+        std::fs::write(sub.join("child"), b"x").unwrap();
+        let acl = acl_entries(&sub.join("child"));
+        assert!(
+            acl.len() == 1 && acl[0].ends_with(":(I)(F)"),
+            "inherited owner-only: {acl:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_database_is_owner_only() {

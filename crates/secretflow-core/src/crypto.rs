@@ -84,6 +84,13 @@ impl MasterKey {
                 Error::internal(format!("cannot create master key file: {}", e.kind()))
             }
         })?;
+        // Windows: owner-only before the key is written (Unix already created it 0600).
+        #[cfg(windows)]
+        if let Err(e) = crate::store::restrict(path, 0o600) {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         f.write_all(self.encode().as_bytes())
             .and_then(|_| f.sync_all())
             .map_err(|e| Error::internal(format!("cannot write master key file: {}", e.kind())))

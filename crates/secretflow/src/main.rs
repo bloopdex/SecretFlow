@@ -1394,6 +1394,13 @@ pub fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), C
     }
     let io = |e: std::io::Error| CliError::new(exit::FAILED, format!("cannot write {}: {e}", path.display()));
     let mut f = opts.open(&tmp).map_err(io)?;
+    // Windows: owner-only before anything is written; the rename keeps the ACL.
+    #[cfg(windows)]
+    if let Err(e) = secretflow_core::store::restrict(&tmp, 0o600) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     let r = f.write_all(bytes).and_then(|_| f.sync_all());
     drop(f);
     if let Err(e) = r.and_then(|_| std::fs::rename(&tmp, path)) {

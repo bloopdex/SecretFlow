@@ -13,3 +13,5 @@
 | [009](009-native-tls-aws-lc-rs.md) | Native TLS with rustls + aws-lc-rs (post-quantum hybrid key exchange) |
 | [010](010-adoption-deadlines-escalate.md) | Adoption deadlines escalate (posture finding, audit event), never revoke |
 | [011](011-two-person-approval-and-break-glass.md) | Two-person approval for protected secrets; audited break-glass for admins |
+| [012](012-sealed-authorization-state.md) | One keyed MAC over the authorization state, bound to the audit chain; fail closed on tampering |
+| [013](013-windows-acls.md) | Owner-only ACLs on Windows (icacls), set before any content is written |

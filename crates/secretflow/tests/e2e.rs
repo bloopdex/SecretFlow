@@ -9,6 +9,28 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_secretflow");
 const VALUE: &str = "e2e-db-password-91f3a7";
 
+/// Only the current user can open `path`: mode 0600/0700 on Unix; on Windows exactly one ACL entry with full control
+/// (ADR-013). icacls prints principal names in the system language, but the `:(F)` form is fixed.
+fn assert_owner_only(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert!(mode == 0o600 || mode == 0o700, "{}: {mode:o}", path.display());
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("icacls").arg(path).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let entries: Vec<_> = text.lines().filter(|l| l.contains(":(")).collect();
+        assert!(
+            entries.len() == 1 && entries[0].trim_end().ends_with("(F)"),
+            "{}: {entries:?}",
+            path.display()
+        );
+    }
+}
+
 struct Server(Child);
 
 impl Drop for Server {
@@ -76,6 +98,9 @@ fn full_lifecycle_over_http() {
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
     let root = String::from_utf8(init.stdout).unwrap().trim().to_owned();
     assert!(root.starts_with("sft_"));
+    for p in ["", "master.key", "secretflow.db"] {
+        assert_owner_only(&data.join(p));
+    }
     // A second init must not overwrite anything.
     assert!(
         !Command::new(BIN)
@@ -194,6 +219,7 @@ fn full_lifecycle_over_http() {
         &["render", "database/production", "--out", file.to_str().unwrap()],
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), new);
+    assert_owner_only(&file);
     assert_eq!(
         cli.code(
             &api,
@@ -357,6 +383,14 @@ fn full_lifecycle_over_http() {
         .output()
         .unwrap();
     assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    assert_owner_only(&backup);
+    for p in ["secretflow.db-wal", "secretflow.db-shm"]
+        .map(|n| data.join(n))
+        .iter()
+        .filter(|p| p.exists())
+    {
+        assert_owner_only(p);
+    }
     let c = Command::new(BIN)
         .args(["server", "check", "--data-dir"])
         .arg(&data)
