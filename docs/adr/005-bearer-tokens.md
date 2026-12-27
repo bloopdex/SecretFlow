@@ -11,7 +11,9 @@ The first admin token is printed once by `server init`.
 *Amended (schema 5, Phase 8 review):* each token row also stores an HMAC-SHA256, under a key derived from the master
 key, over its id, identity, digest, expiry and revoked flag. Without it, anyone able to write the database file could
 insert the digest of a token of their choosing. Rows that fail are refused and listed by `server check`; existing
-tokens are sealed once on upgrade (recorded as `system.tokens_sealed`, so a writer cannot replay the upgrade), and
+tokens are sealed once on upgrade, keyed on audit events rather than the migration so an interrupted upgrade still
+seals (`system.tokens_sealed`, or `tokens_sealed` in the `system.init` of a new database), and only over an intact
+audit chain, so a writer cannot delete the marker to get a planted row sealed; the key is checked before migrating, and
 `server rotate-master-key` re-seals them. `server issue-token` issues a token offline with the master key, for a lost
 admin token.
 

@@ -233,7 +233,7 @@ impl std::fmt::Debug for Service {
 impl Service {
     /// Creates a new database with one admin identity and returns its first token (shown once).
     pub fn init(db: &Path, keys: Keyring, admin: &str) -> Result<(Self, CreatedToken)> {
-        validate_name("identity name", admin)?;
+        validate_identity_name(admin)?;
         let mut conn = store::open(db)?;
         store::migrate(&mut conn)?;
         let initialized: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM identities)", [], |r| r.get(0))?;
@@ -269,7 +269,7 @@ impl Service {
             "system.init",
             admin,
             "ok",
-            json!({"admin": admin, "token": token.id}),
+            json!({"admin": admin, "token": token.id, "tokens_sealed": true}),
         )?;
         tx.commit()?;
         Ok((svc, token))
@@ -283,22 +283,34 @@ impl Service {
             ));
         }
         let mut conn = store::open(db)?;
-        let before = store::migrate(&mut conn)?;
-        if !audit::verify_head(&conn, &keys)? {
+        // Check the key before migrating: an upgrade started with the wrong key must change nothing.
+        if store::schema_version(&conn)? > 0 && !audit::verify_head(&conn, &keys)? {
             return Err(Error::new(
                 Kind::Integrity,
                 "wrong_master_key",
                 "the master key does not match this database, or its newest audit event was modified",
             ));
         }
-        // Tokens from before schema 5 had no MAC: seal them once, on the upgrade. The audit event (under the chain)
-        // keeps a database writer from repeating this to seal a planted token.
+        store::migrate(&mut conn)?;
+        // Tokens from before schema 5 had no MAC: seal them once. Databases created with MACs say so in their
+        // system.init event; others get a system.tokens_sealed event. Keyed on those audit events rather than on the
+        // migration, so an interrupted upgrade still seals on the next open.
         let sealed: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed')",
+            "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed'
+                OR (action = 'system.init' AND json_extract(detail, '$.tokens_sealed') = 1))",
             [],
             |r| r.get(0),
         )?;
-        if before < 5 && !sealed {
+        if !sealed {
+            // A database writer could have removed the marker to get a planted row sealed: only seal over an intact
+            // chain. (Truncating the tail back past the marker is caught only by an exported anchor.)
+            let chain = audit::verify(&conn, &keys, None, None)?;
+            if !chain.ok {
+                return Err(Error::integrity(format!(
+                    "audit chain is broken at event {:?}; refusing to seal token rows over it",
+                    chain.first_failure
+                )));
+            }
             let tx = conn.transaction()?;
             let n = seal_tokens(&tx, &keys, None, false)?;
             audit::append(
@@ -1033,8 +1045,12 @@ impl Service {
         }
         let err = Error::conflict(
             "approval_required",
-            "this secret is protected: another identity must approve (`secretflow approval request`), or use \
-             break-glass",
+            if op == "consumer.deregister" {
+                "this secret is protected: removing a consumer needs break-glass (or unprotect it by approval first)"
+            } else {
+                "this secret is protected: another identity must approve (`secretflow approval request`), or use \
+                 break-glass"
+            },
         );
         Err(self.record_failure(&p.name, op, secret.path.as_str(), &err, json!({})))
     }
@@ -1276,11 +1292,7 @@ impl Service {
 
     pub fn create_identity(&mut self, p: &Principal, name: &str, kind: IdentityKind) -> Result<Identity> {
         self.require_system(p, Action::Admin, "identity.create", name)?;
-        validate_name("identity name", name)?;
-        if matches!(name, "system" | "anonymous") {
-            // The audit log uses these as actors; an identity with either name could pass as the server.
-            return Err(Error::invalid("identity names system and anonymous are reserved"));
-        }
+        validate_identity_name(name)?;
         let actor = p.name.clone();
         self.write(p, "identity.create", name, |tx, keys, now| {
             if store::identity(tx, name)?.is_some() {
@@ -1619,6 +1631,12 @@ impl Service {
         expect_seq: Option<i64>,
         expect_mac: Option<&str>,
     ) -> Result<audit::Verification> {
+        if expect_seq.is_some_and(|s| s < 1) || (expect_mac.is_some() && expect_seq.is_none()) {
+            // A check that silently compares nothing would read as a pass.
+            return Err(Error::invalid(
+                "an anchor is expect_seq >= 1, optionally with expect_mac",
+            ));
+        }
         self.require_system(p, Action::Audit, "audit.verify", "-")?;
         audit::verify(&self.conn, &self.keys, expect_seq, expect_mac)
     }
@@ -2081,6 +2099,15 @@ fn validate_description(s: &str) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn validate_identity_name(name: &str) -> Result<()> {
+    validate_name("identity name", name)?;
+    if matches!(name, "system" | "anonymous") {
+        // The audit log uses these as actors; an identity with either name could pass as the server.
+        return Err(Error::invalid("identity names system and anonymous are reserved"));
+    }
+    Ok(())
 }
 
 fn approval_action(op: &str) -> Result<Action> {

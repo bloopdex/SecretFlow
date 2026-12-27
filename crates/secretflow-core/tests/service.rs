@@ -429,6 +429,13 @@ fn audit_chain_detects_tampering_and_wrong_keys() {
     let c3 = rusqlite::Connection::open(&e3.db).unwrap();
     let mut svc3 = Service::open(&e3.db, e3.keyring()).unwrap();
     svc3.create_identity(&e3.admin, "x", IdentityKind::User).unwrap();
+    for (seq, mac) in [(Some(0), None), (None, Some("00"))] {
+        assert_eq!(
+            svc3.audit_verify(&e3.admin, seq, mac).unwrap_err().code,
+            "invalid_request",
+            "an anchor that compares nothing is refused"
+        );
+    }
     let h3 = svc3.audit_verify(&e3.admin, None, None).unwrap();
     let (seq, mac) = (h3.head_seq, h3.head_mac.to_uppercase());
     assert!(svc3.audit_verify(&e3.admin, Some(seq), Some(&mac)).unwrap().ok);
@@ -849,6 +856,9 @@ fn tokens_cannot_outlive_their_issuer_or_probe_other_identities() {
                 .code,
             "invalid_request"
         );
+        let db = e._dir.path().join(format!("{name}.db"));
+        let keys = Keyring::new(&MasterKey::generate(), &[]);
+        assert_eq!(Service::init(&db, keys, name).unwrap_err().code, "invalid_request");
     }
     let v = NewValue {
         value: Some(VALUE.into()),
@@ -889,8 +899,17 @@ fn a_database_writer_cannot_plant_or_alter_tokens() {
     drop(svc);
 
     // Upgrading from schema 4 seals existing tokens once; replaying the upgrade does not seal a planted row.
+    // A schema-4 database: no MAC column, and an init event without the tokens_sealed flag (re-chained with the key).
     let downgrade = "ALTER TABLE tokens DROP COLUMN mac; PRAGMA user_version = 4;";
-    sql(&format!("DELETE FROM tokens WHERE digest = '{digest}'; {downgrade}"));
+    sql(&format!(
+        "DELETE FROM tokens WHERE digest = '{digest}'; {downgrade}
+         UPDATE audit SET detail = json_remove(detail, '$.tokens_sealed') WHERE action = 'system.init';"
+    ));
+    secretflow_core::audit::rechain(&raw, &Keyring::new(&mk, &[])).unwrap();
+    // The wrong key changes nothing, so a later open with the right key still seals.
+    let wrong = Keyring::new(&MasterKey::generate(), &[]);
+    assert_eq!(Service::open(&db, wrong).unwrap_err().code, "wrong_master_key");
+    assert_eq!(secretflow_core::store::schema_version(&raw).unwrap(), 4);
     let mut svc = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
     assert!(svc.authenticate(&root.token).is_ok(), "tokens survive the upgrade");
     drop(svc);
