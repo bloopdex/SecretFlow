@@ -1,0 +1,40 @@
+# Operator walkthrough (post-1.0)
+
+Run on 2026-12-27 with `scripts/operator-walkthrough.sh`. It used the 1.1 release build of this tree and the
+published, checksum-verified 1.0.0 Windows binary, on Windows 11 in Git Bash, with disposable values only. The script
+uses only documented commands. It captures tokens and values into variables and never prints them, and the log was
+searched for both afterwards (no match). Result: **61 checks passed, 0 failed.** The run has not been repeated on
+Linux or macOS; CI covers the same flows there through `crates/secretflow/tests/e2e.rs`.
+
+| # | Step | Checked |
+|---|---|---|
+| 1 | Install | binary runs, prints its version |
+| 2–3 | Initialize with a separate master-key file | admin token on stdout alone; second `init` refuses (exit 5); data dir and key owner-only (one ACL entry) |
+| 4 | Start the server | no token and a wrong token refused (exit 3); admin token works |
+| 5–6 | Identities and tokens | user, application and service identities; reserved name refused (exit 2) |
+| 7–9 | Secrets, environments, grants | value from stdin; generated value; value as an argument refused; environment-scoped grants; `access inspect` |
+| 10–12 | Consumers, fetch, acknowledge | registered consumer fetches; other environment answers not-found; acknowledgement |
+| 13–14 | Rotate with an adoption deadline | completion refused until the consumer adopts; `agent --once` renders an owner-only file, reloads, acknowledges; old version revoked and unreadable |
+| 15 | Provider rotation | `apply` + `verify` provider; target holds the current value; forced completion with a reason |
+| 16–17 | Protected secret: approval, break-glass | revoke and forced completion need approval (exit 5); self-approval refused; second admin approves and it executes; break-glass by an admin, `approval.bypassed` on record |
+| 18 | Revoke access | revoked token refused; disabled identity refused; re-enabled |
+| 19 | Master-key rotation (server stopped) | old key no longer opens the data; new key does; new key file owner-only |
+| 20 | Backup and restore | backup while running, owner-only; the new key does not open a pre-rotation backup; the pre-rotation key restores it (every version opens, chain and seal verify) |
+| 21 | Audit verify and anchor | anchor exported; after master-key rotation the old anchor no longer matches and the rotation event is listed |
+| 22 | Upgrade 1.0.0 → 1.1 | 1.1 opens a 1.0.0 database, migrates and seals once (`initial: true` on record); the value is readable; the database becomes owner-only; 1.0.0 refuses the upgraded file (`schema_too_new`); downgrade = restore the pre-upgrade backup with 1.0.0 |
+
+Failure scenarios:
+
+- wrong master key: `server run` refuses to start;
+- planted `admin` grant written straight into the file: `server check` reports the broken seal, `server run` refuses
+  to start, and removing the row restores a valid seal;
+- corrupted database file: refused with an error, no panic.
+
+## What the walkthrough found
+
+- **`server init` and `server issue-token` printed an empty line before the token on stdout** (1.0.0 too). The
+  documented `TOKEN=$(secretflow server init ...)` then captured a newline plus the token, and every request with it
+  failed (`failed to parse header value`). The e2e test had trimmed stdout, which hid it. Fixed in 1.1; the test now
+  requires stdout to be the token alone, and fails without the fix.
+- `--json` output is pretty-printed. Scripts should parse it with a JSON tool, not a `"key":value` grep (the
+  walkthrough's own first draft did that).

@@ -23,11 +23,14 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | # | Threat | Mitigation | Enforced by |
 |---|---|---|---|
 | T1 | Token theft from the DB | only SHA-256 digests stored; tokens 256-bit random | `store` tests: no token text in DB |
-| T1b | A DB-file writer plants or extends a token | token rows carry an HMAC under a master-key-derived key (ADR-005); failing rows refused and reported by `server check` | `a_database_writer_cannot_plant_or_alter_tokens` |
+| T1b | A DB-file writer plants or extends a token | token rows carry an HMAC under a master-key-derived key (ADR-005); failing rows refused and reported by `server check`; a re-seal does not make them valid | `a_database_writer_cannot_change_authorization`, `an_operator_reseal_does_not_legitimize_planted_tokens` |
+| T1c | A DB-file writer widens grants, re-enables an identity, unprotects or re-scopes a secret, plants an approval, or rolls authorization rows back | one HMAC over all authorization rows, bound to the audit chain; checked before every write and at authentication when another connection wrote; fail closed with `authz_tampered`; whole-tail truncation needs an exported anchor (ADR-012) | `a_database_writer_cannot_change_authorization`, `a_secret_environment_is_part_of_the_seal`, `a_sealed_database_cannot_be_passed_off_as_a_1_0_upgrade` |
+| T1d | A DB-file writer plants a trigger, view or index that acts inside the server's transactions | the schema must equal a freshly migrated one before any write; `trusted_schema=OFF`; re-seal refused | `a_planted_trigger_or_view_is_refused_before_it_can_run` |
+| T1e | Another local account reads or writes SecretFlow files | owner-only files: 0600/0700 on Unix; on Windows a single full-control ACL entry and owner, set before content exists (ADR-013) | `store` ACL tests, `e2e` owner-only checks on Linux, macOS and Windows CI |
 | T2 | Token brute force, or an unauthenticated flood that fills the audit log | 256-bit tokens make guessing infeasible; the first 20 failed authentications a minute are audited one by one, the rest are counted into one `auth.failures_suppressed` event, so failures stop costing durable writes; per-source rate limiting belongs in the reverse proxy | `failed_authentication_floods_*` test |
 | T3 | Authorization bypass (path tricks: `..`, `//`, case, encoding) | strict path grammar validated before any lookup; patterns match on segments, not substrings | `model` + `policy` property tests |
 | T4 | Existence oracle | unknown and forbidden secrets both return `404` to identities lacking `list`; approval and token ids answer like missing ones | `authorization_is_scoped_and_hides_existence`, `tokens_cannot_outlive_*` |
-| T5 | Privilege escalation via grants or tokens | only `admin` may create identities, tokens for others, or grants; a self-issued token cannot outlive its issuer; approvals re-check the requester | `authorization_is_scoped_and_hides_existence`, `tokens_cannot_outlive_*`, `approvals_cover_*` |
+| T5 | Privilege escalation via grants or tokens | only `admin` may create identities, tokens for others, or grants; a self-issued token cannot outlive its issuer, and revoking a token revokes the tokens it issued for itself; approvals re-check the requester | `authorization_is_scoped_and_hides_existence`, `tokens_cannot_outlive_*`, `revoking_a_token_revokes_the_tokens_it_issued_for_itself`, `approvals_cover_*` |
 | T6 | Plaintext at rest | envelope encryption; DB never receives plaintext | test scans DB bytes for the value |
 | T7 | Ciphertext swapping between secrets/versions | AAD binds path + version + key id | `crypto` test |
 | T8 | DB-file thief reads values | needs master key, which is a separate file | design; operations doc |
@@ -41,7 +44,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | T21 | Script injection in the dashboard steals the operator's token | data rendered with textContent only (guard test), CSP without inline code or foreign origins, no framing, token in per-tab session storage | dashboard guard test, e2e CSP check |
 | T14 | Concurrent rotations corrupt state | partial unique index: one open rotation per secret; one current version | concurrency test |
 | T15 | Replay of a captured request | TLS prevents capture; operations are idempotent or state-checked | — |
-| T16 | Backups expose plaintext | backup = SQLite copy of sealed data; key not included; owner-only file on Unix | `emergency_revocation_and_backup_restore` |
+| T16 | Backups expose plaintext | backup = SQLite copy of sealed data; key not included; owner-only file (Unix mode, Windows ACL) | `emergency_revocation_and_backup_restore` |
 | T17 | Lost master key | unrecoverable by design; operations doc requires an offline key backup | documented |
 | T19 | Master key possibly copied (staff change, host incident) | `server rotate-master-key`: verifies the audit chain, re-wraps all data keys, re-seals token rows, re-chains the audit log, atomically | `master_key_rotation_*` tests, e2e |
 | T18 | Memory disclosure | DEKs and plaintext buffers zeroized after use (best effort; Rust cannot guarantee no copies) | — |

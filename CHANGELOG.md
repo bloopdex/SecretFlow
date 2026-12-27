@@ -5,6 +5,34 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+Target 1.1.0. Schema 6: 1.0.x binaries refuse an upgraded database; downgrade by restoring a pre-upgrade backup.
+
+### Security
+
+- The authorization state (identities, grants, tokens, approvals, each secret's environment and protected flag) is
+  sealed with one HMAC bound to the audit chain (ADR-012). Previously a writer of the database file holding any valid
+  token could widen its grants or undo a revocation. Changes made outside SecretFlow now fail closed
+  (`authz_tampered`); `server run` refuses to start, `server check` reports it.
+- The schema must match a freshly migrated database before any write; `PRAGMA trusted_schema=OFF`. A planted trigger
+  or view can no longer run inside the server's transactions.
+- Windows: the data directory, database and its `-wal`/`-shm`, master key, backups, CLI profile and rendered files
+  are owner-only (one full-control ACL entry, owner set), created exclusively and restricted before any content is
+  written (ADR-013). 1.0 left them with the inherited ACL.
+- Revoking a token revokes the tokens it issued for its own identity.
+- At most 50 live self-issued tokens per non-admin identity (`too_many_tokens`) and 20 pending approval requests per
+  requester (`too_many_approvals`).
+- TypeScript SDK: trailing slashes are trimmed in linear time (CodeQL js/polynomial-redos).
+
+### Added
+
+- `secretflow server reseal --reason`: audited operator recovery after reviewing a broken seal.
+- Graceful shutdown on SIGTERM (Unix), as on SIGINT.
+
+### Fixed
+
+- `server init` and `server issue-token` printed an empty line before the token on stdout, so
+  `TOKEN=$(secretflow server init ...)` captured a broken token.
+
 ## 1.0.0 - 2026-12-27
 
 First release. Self-hosted secrets lifecycle management with a consumer registry and adoption-gated rotation:

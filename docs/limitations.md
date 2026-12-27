@@ -1,6 +1,6 @@
 # Known limitations
 
-Current as of 1.0.0. Each item says what would change it.
+Current as of 1.1.0. Each item says what would change it.
 
 | Limitation | Consequence | Plan |
 |---|---|---|
@@ -9,13 +9,17 @@ Current as of 1.0.0. Each item says what would change it.
 | Master key in a file; no KMS/HSM; no unseal | Root of trust is file permissions | KMS/HSM key wrapping (evolution) |
 | Posture thresholds are fixed | 90/7/30 days, not configurable per secret | Per-secret or server-level thresholds when someone needs them |
 | Master-key rotation is offline | The server must be stopped for `server rotate-master-key` | Online re-keying if downtime matters |
-| Windows: the master key, database, backups, `render`/`agent` output and the CLI profile are not ACL-restricted (on Unix they are 0600, the data directory 0700) | Other local users may read them if the directory allows | Put them in a directory only the service account can open; ACLs if Windows servers become a target |
+| Windows ACLs are set with `icacls` (no native API, since `unsafe` is forbidden), and only for files SecretFlow creates or opens | A master key kept outside the data directory by a 1.0 install keeps its old ACL until restricted or rotated; administrators can take any file, on Windows as root can on Unix | A safe ACL crate when one is maintained (ADR-013) |
+| No Windows service integration | Run under Task Scheduler or an existing service wrapper | Native service support if Windows servers become a target |
 | Adoption evidence is delivery, not usage | A consumer that fetched v2 may still hold v1 in memory | Provider-side verification with provider integrations |
 | Consumers that never fetch and are not registered are invisible | Revocation cannot wait for them | `consumer add`; documented |
 | No per-source rate limiting | Beyond 20 a minute, failed authentications are summarized rather than audited one by one, but requests are not slowed; a flood still competes for the single writer | Rate-limit at the reverse proxy; built-in per-source limits if needed |
 | Audit tail truncation detectable only against an exported anchor | ADR-007 | Signed external anchors |
 | `run`, provider and agent children do not get `SECRETFLOW_TOKEN`, but run as the same user | A child can still read the CLI profile file and its token | Give `run`/`agent` a dedicated identity with only the grants they need; run children as another user where it matters |
-| Grants and identities carry no MAC; a token row can be rolled back to an older sealed copy | A DB-file writer with any valid token can widen its grants or undo a revocation | Keep the DB writable only by the server user; MAC the authorization tables (evolution) |
+| The authorization seal cannot detect a whole-database rollback that also truncates the audit tail | A DB-file writer could restore an older file with its seal | Export audit anchors; an external monotonic counter (ADR-012) |
+| Secret lifecycle state (version states, rotations, consumers) is not sealed | A DB-file writer can, say, mark a version revoked or active again; values stay AEAD-protected | Extend the seal if file writers are in scope for availability |
+| Rows already in a 1.0 database when it is upgraded are sealed as they are | A grant planted before the upgrade survives it | Review grants and tokens at upgrade (operations.md) |
+| Self-issued tokens and pending approvals are capped (50 live tokens per non-admin identity, 20 pending approvals per requester) | `too_many_tokens` / `too_many_approvals` | Revoke or let expire; raise if a real workload needs more |
 | Values are UTF-8 strings ≤ 64 KiB | Binary keys must be base64-encoded by the user | Binary values |
 | No dynamic credentials, OIDC workload identity | Static secrets and bearer tokens only | 2.x/3.x, docs/roadmap.md |
 | Creating a secret answers `secret_exists` for an existing path | An identity with `write` but not `list` on a path learns the path is taken | Inherent to create; grant `write` where `list` is acceptable |

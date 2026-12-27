@@ -1,5 +1,39 @@
 # Benchmarks
 
+## 1.1 revalidation (sealed authorization state, Windows ACLs)
+
+Measured 2026-12-27, same machine, method and command as below; single run. Durability settings are unchanged
+(`synchronous=FULL`, every fetch audited).
+
+| Measurement | Operations | Per operation | Throughput |
+|---|---|---|---|
+| seal 32-byte value | 20000 | 3.13µs | 319700/s |
+| open 32-byte value | 20000 | 2.72µs | 367621/s |
+| create secret (service) | 200 | 1.04ms | 961/s |
+| fetch value (service, audited) | 2000 | 953.52µs | 1049/s |
+| rotation: rotate + adopt + complete | 100 | 3.36ms | 298/s |
+| integrity check (all versions + audit chain + seal) | 1 | 11.61ms | 86/s |
+| authorization change, sealed (create token; ~1,000 token rows) | 200 | 1.52ms | 656/s |
+| authenticate after a foreign write (full seal re-verification) | 50 | 851.21µs | 1175/s |
+| authenticate, no foreign write (seal cached) | 2000 | 13.19µs | 75794/s |
+| server startup (open, verify audit head and seal, bind) | 1 | 109.78ms | 9/s |
+| HTTP fetch, 4 concurrent clients | 2000 | 996.91µs | 1003/s |
+
+HTTP fetch latency (4 concurrent clients, loopback, plain HTTP): p50 3.85 ms, p99 6.38 ms, max 8.96 ms.
+
+- **Requests did not get slower.** Fetch throughput and HTTP latency match 1.0 within run-to-run noise. While the
+  server is the only writer, the seal costs one `PRAGMA data_version` per request.
+- **An authorization change costs about 1.5 ms with ~1,000 tokens**: the MAC over every authorization row, plus one
+  audit event, in the same fsync. It grows with the number of identities, grants, tokens and approvals.
+- **A write by another connection** makes the next request re-verify the seal: under 1 ms here.
+- **Startup on Windows went from about 40 ms to about 110 ms**, mostly the `icacls`/`whoami` subprocesses that make
+  the data directory and database owner-only at every open (ADR-013): measured separately, one `icacls` run takes
+  about 9 ms and `whoami` about 13 ms, and an open runs eight and one. This is per start, not per request. On Unix
+  no subprocess runs.
+- The integrity check now verifies the seal and the schema too (about 12 ms on this small database).
+
+## 1.0.0
+
 Measured 2026-12-27 with `cargo run --release --example bench -- target/release/secretflow.exe` (source:
 crates/secretflow/examples/bench.rs). Machine: Windows 11, Intel Core i5-14400F, 16 GB RAM, rustc 1.99.1, release
 build, data on a local disk (the storage medium of that volume was not isolated). Single run; treat the numbers as

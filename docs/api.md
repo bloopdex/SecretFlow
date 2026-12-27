@@ -12,9 +12,9 @@ Errors: `{"error": {"code": "<code>", "message": "<text>"}}`.
 | 401 | `unauthenticated` |
 | 403 | `forbidden` (you may see the secret but not do this) |
 | 404 | `not_found` (also returned when you may not see the secret at all) |
-| 409 | `secret_exists`, `rotation_in_progress`, `adoption_incomplete`, `not_promoted`, `rotation_state`, `version_current`, `version_state`, `identity_exists`, `self_lockout`, `busy` |
+| 409 | `secret_exists`, `rotation_in_progress`, `adoption_incomplete`, `not_promoted`, `rotation_state`, `version_current`, `version_state`, `identity_exists`, `self_lockout`, `busy`, `too_many_tokens` (50 live self-issued tokens), `too_many_approvals` (20 pending requests) |
 | 410 | `secret_revoked`, `version_revoked` |
-| 500 | `integrity_error`, `wrong_master_key`, `internal_error` |
+| 500 | `integrity_error`, `authz_tampered` (the authorization seal does not verify: docs/operations.md), `wrong_master_key`, `internal_error` |
 
 Secret paths appear in URLs as-is (`database/production`). Operations on a secret are custom verbs after a colon:
 `/v1/secrets/database/production:rotate`. Paths cannot contain `:`.

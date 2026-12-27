@@ -10,8 +10,13 @@ secretflow server init --data-dir /var/lib/secretflow --master-key-file /etc/sec
 `init` refuses to overwrite an existing database or key file. It prints the admin token once on stdout.
 
 **The master key is the root of trust.** Without it the database is unreadable, by design. Copy it to offline storage
-(a password manager, a safe) right after `init`, and keep it apart from database backups. On Unix it is created `0600`;
-on Windows restrict the file's ACL yourself (see limitations).
+(a password manager, a safe) right after `init`, and keep it apart from database backups.
+
+Run `init` as the account that will run the server. SecretFlow makes its files owner-only: mode `0600` (data
+directory `0700`) on Unix, and on Windows an ACL with a single full-control entry for that account, which also
+becomes the owner (ADR-013). Files initialized by one account cannot be opened by another. Windows data must be on
+NTFS or ReFS: if the ACL cannot be set, SecretFlow refuses to continue. Administrators (and root) can still take
+these files; neither OS defends against its administrator.
 
 ## Run
 
@@ -29,9 +34,11 @@ secretflow server run --data-dir /var/lib/secretflow --master-key-file /etc/secr
 - Health: `GET /v1/health` (no authentication).
 - Rate limiting: SecretFlow summarizes floods of failed authentications in the audit log but does not slow clients;
   put per-source limits in the reverse proxy or firewall if the API is reachable by untrusted networks.
-- Shutdown: SIGINT/Ctrl-C stops accepting connections and drains in-flight requests. Every operation is a single SQLite
+- Shutdown: SIGINT/Ctrl-C, and SIGTERM on Unix (what `systemctl stop` sends), stop accepting connections and drain
+  in-flight requests. Every operation is a single SQLite
   transaction, so a crash leaves the previous consistent state.
-- Startup verifies the newest audit event with the loaded key and refuses to start with the wrong master key.
+- Startup verifies the newest audit event with the loaded key and refuses to start with the wrong master key. It also
+  refuses to start when the authorization seal does not verify (see *Authorization seal*).
 
 Example systemd unit:
 
@@ -43,7 +50,13 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/secretflow
 PrivateTmp=true
+UMask=0077
 ```
+
+**Windows.** SecretFlow has no Windows service integration (it does not answer the Service Control Manager). Run
+`secretflow server run` from a Task Scheduler task ("run whether the user is logged on or not", at startup, as the
+account that ran `init`), or under a service wrapper you already use. Ctrl-C drains requests; a hard stop is safe
+too, because every operation is one SQLite transaction.
 
 ## Backup and restore
 
@@ -62,8 +75,8 @@ secretflow server check --data-dir /var/lib/secretflow --master-key-file /etc/se
 systemctl start secretflow
 ```
 
-`server check` opens every stored version, verifies the whole audit chain and every token row's MAC; it exits non-zero
-on any failure.
+`server check` opens every stored version, verifies the whole audit chain, every token row's MAC and the authorization
+seal; it exits non-zero on any failure.
 Restoring an older backup brings back versions that were revoked after it was taken: revoke them again (the audit log of
 the running system, if kept, says which).
 
@@ -147,19 +160,57 @@ secretflow server issue-token root --ttl-seconds 3600 --data-dir /var/lib/secret
 
 Every token row carries a MAC under a key derived from the master key, so someone who can write the database file but
 does not hold the master key cannot add a token or change one's identity, expiry or revocation; `server check` lists
-rows that fail. Grants and identities carry no MAC yet: keep the database writable only by the server's user.
+rows that fail. `issue-token` refuses while the authorization seal is broken.
+
+## Authorization seal
+
+Identities, grants, tokens, approvals and each secret's environment and protected flag are sealed together with one
+MAC, bound to the audit chain (ADR-012). A change made to the database file by anything but SecretFlow breaks the seal.
+Then:
+
+- every request gets `authz_tampered`;
+- `server run` refuses to start;
+- `server check` reports `authorization seal BROKEN (...)` and exits non-zero.
+
+To recover:
+
+1. Stop the server and keep a copy of the tampered file for investigation.
+2. Prefer restoring the newest backup taken before the change (see *Backup and restore*). Backups carry their seal.
+3. If no backup fits, review the authorization rows (`identity list`, `grant list` and `token list` against a
+   copy, or the tables directly), remove what you did not create, then accept the current rows:
+
+   ```bash
+   secretflow server reseal --reason "INC-42: reviewed grants after restore" --data-dir /var/lib/secretflow \
+       --master-key-file /etc/secretflow/master.key
+   ```
+
+   The re-seal is audited with the reason and the problem it replaced. It does not make planted or edited token rows
+   valid (they keep their own MAC; issue new tokens with `issue-token`). It refuses when the database schema itself
+   was changed (a planted trigger, view or index): restore a backup then.
+
+A writer who also truncates the whole audit tail can roll the database back undetected by the seal. An exported audit
+anchor detects that (*Audit anchors*).
 
 ## Audit anchors
 
 `secretflow audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
 later, `secretflow audit verify --expect-seq <seq> --expect-mac <mac>` detects a truncated tail, and a log truncated
 and regrown (or rolled back to an old copy) past the anchor. `server rotate-master-key` re-chains the log, so export a
-fresh anchor after it; its `master_key.rotate` event records the previous head to link old anchors to the new chain.
+fresh anchor after it; its `system.master_key_rotated` event records the previous head to link old anchors to the new chain.
 
 ## Upgrades
 
 Schema migrations run automatically at startup, in one transaction. A binary refuses a database written by a newer
 version (`schema_too_new`). Take a backup before upgrading.
+
+**1.0 to 1.1.** Stop the server, take a backup with 1.0, replace the binary, run `server check`, start. The first
+open migrates to schema 6 and seals the existing authorization rows once (an `authz.sealed` event with
+`initial: true`). It does so only after the whole audit chain verifies with the master key. Rows that were already
+in the file at that moment are trusted as they are, so review `grant list` and `token list` around the upgrade. On
+Windows the first open also makes the data directory and database owner-only. A master key file kept outside the
+data directory keeps its old ACL: restrict it yourself (`icacls master.key /inheritance:r /grant:r "%USERNAME%:F"`)
+or rotate the master key, which writes the new key owner-only. To go back to 1.0, restore the pre-upgrade backup:
+1.0 refuses schema 6.
 
 ## Dashboard
 

@@ -95,6 +95,44 @@ fn main() {
     let t = Instant::now();
     svc.check_integrity().unwrap();
     row("integrity check (all versions + audit chain)", 1, t.elapsed());
+
+    // ADR-012 costs. Every authorization change re-MACs all authorization rows: measure it with ~1,000 tokens.
+    for _ in 0..800 {
+        svc.create_token(&admin, "app", None, "bench").unwrap();
+    }
+    let t = Instant::now();
+    for _ in 0..200 {
+        svc.create_token(&admin, "app", None, "bench").unwrap();
+    }
+    row(
+        "authorization change, sealed (create token; ~1,000 token rows)",
+        200,
+        t.elapsed(),
+    );
+    // A commit by another connection makes the next request re-verify the seal (rows + audit since the seal).
+    let other = rusqlite::Connection::open(&db).unwrap();
+    let mut verify = Duration::ZERO;
+    for i in 0..50 {
+        other
+            .execute(
+                "UPDATE secrets SET description = ?1 WHERE path = 'bench/s0'",
+                [format!("{i}")],
+            )
+            .unwrap();
+        let t = Instant::now();
+        svc.authenticate(&app_tok.token).unwrap();
+        verify += t.elapsed();
+    }
+    row(
+        "authenticate after a foreign write (full seal re-verification)",
+        50,
+        verify,
+    );
+    let t = Instant::now();
+    for _ in 0..2000 {
+        svc.authenticate(&app_tok.token).unwrap();
+    }
+    row("authenticate, no foreign write (seal cached)", 2000, t.elapsed());
     drop(svc);
 
     // The real binary: startup to first healthy response, then concurrent fetches over HTTP.
