@@ -1,0 +1,81 @@
+# HTTP API v1
+
+Base URL: `http://127.0.0.1:8200` by default. All bodies are JSON. Every request except `/v1/health` needs
+`Authorization: Bearer <token>`. Every response carries `Cache-Control: no-store`. Request bodies are limited to 128 KiB;
+values to 64 KiB.
+
+Errors: `{"error": {"code": "<code>", "message": "<text>"}}`.
+
+| Status | Codes |
+|---|---|
+| 400 | `invalid_request` |
+| 401 | `unauthenticated` |
+| 403 | `forbidden` (you may see the secret but not do this) |
+| 404 | `not_found` (also returned when you may not see the secret at all) |
+| 409 | `secret_exists`, `rotation_in_progress`, `adoption_incomplete`, `not_promoted`, `rotation_state`, `version_current`, `version_state`, `identity_exists`, `self_lockout`, `busy` |
+| 410 | `secret_revoked`, `version_revoked` |
+| 500 | `integrity_error`, `wrong_master_key`, `internal_error` |
+
+Secret paths appear in URLs as-is (`database/production`). Operations on a secret are custom verbs after a colon:
+`/v1/secrets/database/production:rotate`. Paths cannot contain `:`.
+
+## Secrets
+
+| Method and path | Action needed | Body / query | Returns |
+|---|---|---|---|
+| `GET /v1/secrets` | `list` (filters) | — | secrets you may list (metadata only) |
+| `POST /v1/secrets` | `write` | `{path, environment, description?, max_age_days?, value? \| generate_length?}` | secret view |
+| `GET /v1/secrets/<path>` | `list` | — | secret view: metadata, `versions`, `consumers` (with `evidence` for the current version), open `rotation` |
+| `GET /v1/secrets/<path>:value` | `read` | `?version=N` | `{path, version, value}` — the only response that carries a value |
+| `POST /v1/secrets/<path>:rotate` | `rotate` | `{value? \| generate_length?, reason?, idempotency_key?, stage_only?}` | rotation view |
+| `POST /v1/secrets/<path>:promote` | `rotate` | — | rotation view |
+| `GET /v1/secrets/<path>:rotation` | `list` | — | open (or latest) rotation, adoption recomputed |
+| `POST /v1/secrets/<path>:complete` | `revoke` | `{force?, reason?}` (reason required with force) | rotation view |
+| `POST /v1/secrets/<path>:cancel` | `rotate` | `{reason}` | rotation view |
+| `POST /v1/secrets/<path>:revoke` | `revoke` | `{reason, version?}` — without `version`, the whole secret | `{revoked: true}` |
+| `POST /v1/secrets/<path>:ack` | `read` | `{version}` | consumer view |
+| `POST /v1/secrets/<path>:register` | `write` | `{identity}` | `{ok: true}` |
+| `POST /v1/secrets/<path>:deregister` | `write` | `{identity, reason}` | `{ok: true}` |
+| `GET /v1/rotations` | `list` (filters) | `?limit=N` | rotation views, newest first |
+
+A fetch of `:value` by an `application` or `service` identity records it in the consumer registry (`fetched`
+evidence). Users are audited but not registered as consumers.
+
+Rotation view: `{id, path, from_version, to_version, state, reason, initiated_by, created_at, updated_at, forced,
+consumers_total, consumers_adopted, pending: [identity…]}`.
+
+## Identities, tokens, grants
+
+Identity, grant and audit operations are system-wide: they need a grant with the action on path `**` and no
+environment. Any identity may create, list and revoke its own tokens and inspect its own access.
+
+| Method and path | Action | Body / query |
+|---|---|---|
+| `GET /v1/identities` | `admin` | — |
+| `POST /v1/identities` | `admin` | `{name, kind: user\|application\|service}` |
+| `POST /v1/identities/<name>:disable`, `:enable` | `admin` | — |
+| `GET /v1/identities/<name>/tokens` | `admin` or self | — |
+| `POST /v1/identities/<name>/tokens` | `admin` or self | `{ttl_seconds?, description?}` → `{id, token, expires_at}` (token shown once) |
+| `POST /v1/tokens/<id>:revoke` | `admin` or owner | — |
+| `GET /v1/grants` | `admin` (or self with `?identity=<self>`) | `?identity=` |
+| `POST /v1/grants` | `admin` | `{identity, actions: [...], path, environment?, expires_at?}` |
+| `DELETE /v1/grants/<id>` | `admin` | — |
+| `GET /v1/access/<identity>` | `admin` or self | `?path=` → grants and a decision with reason for every action |
+
+## Audit and status
+
+| Method and path | Action | Query |
+|---|---|---|
+| `GET /v1/audit` | `audit` | `after`, `limit` (≤ 1000), `target` (exact or path prefix) |
+| `GET /v1/audit/verify` | `audit` | `expect_seq` (exported anchor) → `{ok, events, head_seq, head_mac, first_failure, problem}` |
+| `GET /v1/status` | any | — → identity, version, visible secrets, open rotations, expiring versions |
+| `GET /v1/health` | none | — → `{status, version}` |
+
+## Example
+
+```bash
+T=sft_...   # a token
+curl -s -H "Authorization: Bearer $T" http://127.0.0.1:8200/v1/secrets/database/production:value
+curl -s -H "Authorization: Bearer $T" -X POST http://127.0.0.1:8200/v1/secrets/database/production:rotate \
+     -d '{"generate_length": 40, "reason": "quarterly", "idempotency_key": "2027-q1"}'
+```

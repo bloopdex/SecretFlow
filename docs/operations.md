@@ -1,0 +1,72 @@
+# Operations
+
+## Install and initialize
+
+```bash
+cargo build --release -p secretflow          # or a release archive (when published)
+secretflow server init --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key --admin alice
+```
+
+`init` refuses to overwrite an existing database or key file. It prints the admin token once on stdout.
+
+**The master key is the root of trust.** Without it the database is unreadable, by design. Copy it to offline storage
+(a password manager, a safe) right after `init`, and keep it apart from database backups. On Unix it is created `0600`;
+on Windows restrict the file's ACL yourself (see limitations).
+
+## Run
+
+```bash
+secretflow server run --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key --listen 127.0.0.1:8200
+```
+
+- Plain HTTP is served only on loopback. To expose SecretFlow, put a TLS-terminating reverse proxy (Caddy, nginx) in front
+  and pass `--behind-tls-proxy`. Native TLS is planned.
+- Logs: JSON lines on stderr (`SECRETFLOW_LOG=info|debug|warn`). Access lines carry method, path, status and latency —
+  never bodies, values or tokens.
+- Health: `GET /v1/health` (no authentication).
+- Shutdown: SIGINT/Ctrl-C stops accepting connections and drains in-flight requests. Every operation is a single SQLite
+  transaction, so a crash leaves the previous consistent state.
+- Startup verifies the newest audit event with the loaded key and refuses to start with the wrong master key.
+
+Example systemd unit:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/secretflow server run --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key
+User=secretflow
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/secretflow
+PrivateTmp=true
+```
+
+## Backup and restore
+
+```bash
+secretflow server backup --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key --out /backups/sf-$(date +%F).db
+```
+
+The backup is a consistent `VACUUM INTO` copy taken while the server may be running. Values in it stay sealed; it does
+not contain the master key. Restore:
+
+```bash
+systemctl stop secretflow
+cp /backups/sf-2027-01-01.db /var/lib/secretflow/secretflow.db
+rm -f /var/lib/secretflow/secretflow.db-wal /var/lib/secretflow/secretflow.db-shm
+secretflow server check --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key
+systemctl start secretflow
+```
+
+`server check` opens every stored version and verifies the whole audit chain; it exits non-zero on any failure.
+Restoring an older backup brings back versions that were revoked after it was taken: revoke them again (the audit log of
+the running system, if kept, says which).
+
+## Audit anchors
+
+`secretflow audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
+later, `secretflow audit verify --expect-seq <seq>` detects a truncated tail.
+
+## Upgrades
+
+Schema migrations run automatically at startup, in one transaction. A binary refuses a database written by a newer
+version (`schema_too_new`). Take a backup before upgrading.

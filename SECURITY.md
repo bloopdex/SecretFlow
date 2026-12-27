@@ -1,0 +1,35 @@
+# Security policy
+
+SecretFlow manages credentials. Security reports are the highest-priority work on this project.
+
+## Reporting a vulnerability
+
+Report privately: on GitHub, open **Security → Report a vulnerability** for this repository. Do not open a public
+issue.
+
+Include the version (`secretflow --version`), the steps to reproduce and what you expected. **Never include real
+secret values, tokens or master keys**: reproduce with throwaway data.
+
+You get an acknowledgement within 7 days. Fixes ship as patch releases; the advisory is published when the fix is
+available.
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 0.x (pre-release) | latest `main` only; no stability or support promise before 1.0.0 |
+
+## Scope
+
+In scope: authentication and authorization bypass, secret or token disclosure (API, logs, audit, errors, files),
+cryptographic misuse, audit-chain forgery, rotation/revocation state corruption, path handling, denial of service
+that corrupts state.
+
+Out of scope: an attacker with root on the SecretFlow host or read access to the master-key file (see
+[docs/security/threat-model.md](docs/security/threat-model.md)); plain HTTP deliberately enabled with
+`--behind-tls-proxy` without a proxy.
+
+## Security design
+
+[docs/security/threat-model.md](docs/security/threat-model.md) lists the threats, mitigations and the tested invariants.
+Cryptography: [ADR-003](docs/adr/003-envelope-encryption.md). Audit integrity: [ADR-007](docs/adr/007-audit-hmac-chain.md).

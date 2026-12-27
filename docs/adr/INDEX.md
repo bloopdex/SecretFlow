@@ -1,0 +1,12 @@
+# Architecture decision records
+
+| ADR | Decision |
+|---|---|
+| [001](001-scope-and-name.md) | Scope is the secret lifecycle; working name kept (collision recorded) |
+| [002](002-rust-modular-monolith.md) | Rust, one binary, modular monolith |
+| [003](003-envelope-encryption.md) | Envelope encryption: XChaCha20-Poly1305, HKDF, external master key |
+| [004](004-sqlite.md) | SQLite as the single store |
+| [005](005-bearer-tokens.md) | Opaque bearer tokens stored as SHA-256 digests |
+| [006](006-central-policy-engine.md) | One deny-by-default, explainable policy function |
+| [007](007-audit-hmac-chain.md) | Tamper-evident audit log as an HMAC chain |
+| [008](008-adoption-gated-rotation.md) | Rotation state machine; revocation gated on consumer adoption |

@@ -1,0 +1,1209 @@
+//! `secretflow`: the server (`secretflow server …`) and the client CLI in one binary (ADR-002). CLI reference:
+//! docs/cli.md.
+
+mod client;
+mod server;
+
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use serde_json::{Value, json};
+use std::io::{IsTerminal, Read};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use client::{CliError, Client, Config, Profile, exit, q};
+use secretflow_core::crypto::{Keyring, MasterKey};
+use secretflow_core::model::Action;
+use secretflow_core::service::Service;
+
+#[derive(Parser)]
+#[command(
+    name = "secretflow",
+    version,
+    about = "Self-hosted secrets lifecycle management: storage, distribution, adoption-gated rotation, audit"
+)]
+struct Cli {
+    /// Configuration profile (default: the profile marked default by `login`).
+    #[arg(long, global = true, env = "SECRETFLOW_PROFILE")]
+    profile: Option<String>,
+    /// Server URL (overrides the profile).
+    #[arg(long, global = true, env = "SECRETFLOW_SERVER")]
+    server: Option<String>,
+    /// Machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run and administer a server on this machine (works on local files, no network).
+    #[command(subcommand)]
+    Server(ServerCmd),
+    /// Store a token for a server in a profile. The token is read from SECRETFLOW_TOKEN or stdin.
+    Login {
+        #[arg(long, default_value = client::DEFAULT_SERVER)]
+        url: String,
+    },
+    /// Who am I, what is rotating, what expires soon.
+    Status,
+    #[command(subcommand)]
+    Secret(SecretCmd),
+    #[command(subcommand)]
+    Rotation(RotationCmd),
+    #[command(subcommand)]
+    Consumer(ConsumerCmd),
+    #[command(subcommand)]
+    Identity(IdentityCmd),
+    #[command(subcommand)]
+    Token(TokenCmd),
+    #[command(subcommand)]
+    Grant(GrantCmd),
+    #[command(subcommand)]
+    Access(AccessCmd),
+    #[command(subcommand)]
+    Policy(PolicyCmd),
+    #[command(subcommand)]
+    Audit(AuditCmd),
+    /// Run a command with secrets in its environment: `secretflow run -e DB_PASSWORD=database/production -- ./app`.
+    Run {
+        /// NAME=PATH[@VERSION], repeatable.
+        #[arg(short = 'e', long = "env", required = true)]
+        vars: Vec<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Write a secret value to a file readable only by the current user.
+    Render {
+        path: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        version: Option<i64>,
+        /// Replace an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print shell completions.
+    Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Subcommand)]
+enum ServerCmd {
+    /// Create a database and a master key, and print the first admin token (once).
+    Init {
+        #[command(flatten)]
+        loc: DataLoc,
+        #[arg(long, default_value = "admin")]
+        admin: String,
+    },
+    /// Serve the HTTP API.
+    Run {
+        #[command(flatten)]
+        loc: DataLoc,
+        #[arg(long, default_value = "127.0.0.1:8200", env = "SECRETFLOW_LISTEN")]
+        listen: SocketAddr,
+        /// Allow plain HTTP on a non-loopback address because a TLS-terminating proxy is in front.
+        #[arg(long)]
+        behind_tls_proxy: bool,
+    },
+    /// Write a consistent copy of the database. Values stay sealed; the master key is NOT included.
+    Backup {
+        #[command(flatten)]
+        loc: DataLoc,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Open every stored version and verify the audit chain (use after restoring a backup).
+    Check {
+        #[command(flatten)]
+        loc: DataLoc,
+    },
+}
+
+#[derive(Args)]
+struct DataLoc {
+    /// Directory holding secretflow.db (and master.key unless --master-key-file is given).
+    #[arg(long, env = "SECRETFLOW_DATA_DIR", default_value = ".")]
+    data_dir: PathBuf,
+    /// Master key file. Keep it apart from the database and its backups.
+    #[arg(long, env = "SECRETFLOW_MASTER_KEY_FILE")]
+    master_key_file: Option<PathBuf>,
+}
+
+impl DataLoc {
+    fn db(&self) -> PathBuf {
+        self.data_dir.join("secretflow.db")
+    }
+    fn key(&self) -> PathBuf {
+        self.master_key_file
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("master.key"))
+    }
+    fn open(&self) -> Result<Service, CliError> {
+        let key = MasterKey::read(&self.key())?;
+        Ok(Service::open(&self.db(), Keyring::new(&key, &[]))?)
+    }
+}
+
+#[derive(Args)]
+struct ValueSource {
+    /// Read the value from stdin (values are never taken as arguments: they would land in shell history).
+    #[arg(long, conflicts_with = "generate")]
+    value_stdin: bool,
+    /// Generate a random alphanumeric value of this length (default when no value is given: 32).
+    #[arg(long)]
+    generate: Option<usize>,
+}
+
+impl ValueSource {
+    fn to_json(&self) -> Result<Value, CliError> {
+        if self.value_stdin {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .map_err(|e| CliError::new(exit::USAGE, format!("cannot read stdin: {e}")))?;
+            let v = s
+                .strip_suffix('\n')
+                .map(|v| v.strip_suffix('\r').unwrap_or(v))
+                .unwrap_or(&s)
+                .to_owned();
+            Ok(json!({"value": v}))
+        } else {
+            Ok(json!({"generate_length": self.generate}))
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum SecretCmd {
+    /// Create a secret with its first version.
+    Create {
+        path: String,
+        #[arg(long = "env")]
+        environment: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Rotation deadline: versions expire this many days after creation (reported by `status`).
+        #[arg(long)]
+        max_age_days: Option<i64>,
+        #[command(flatten)]
+        value: ValueSource,
+    },
+    List,
+    /// Metadata, versions, consumers and the open rotation. Never the value.
+    Show {
+        path: String,
+    },
+    Versions {
+        path: String,
+    },
+    /// Print the value to stdout.
+    Get {
+        path: String,
+        #[arg(long)]
+        version: Option<i64>,
+    },
+    /// Create a new version and open the adoption window (see `rotation`).
+    Rotate {
+        path: String,
+        #[command(flatten)]
+        value: ValueSource,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Keep the new version staged; promote later with `rotation promote`.
+        #[arg(long)]
+        stage_only: bool,
+    },
+    /// Revoke one version, or (without --version) the whole secret.
+    Revoke {
+        path: String,
+        #[arg(long)]
+        version: Option<i64>,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Tell the server this identity has loaded a version (adoption evidence).
+    Ack {
+        path: String,
+        #[arg(long)]
+        version: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum RotationCmd {
+    /// Adoption status of the open (or latest) rotation of a secret.
+    Status {
+        path: String,
+    },
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    Promote {
+        path: String,
+    },
+    /// Revoke the old version. Refused until every registered consumer adopted, unless --force with --reason.
+    Complete {
+        path: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    Cancel {
+        path: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConsumerCmd {
+    List {
+        path: String,
+    },
+    /// Register a consumer before its first fetch, so rotation waits for it.
+    Add {
+        path: String,
+        identity: String,
+    },
+    Remove {
+        path: String,
+        identity: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityCmd {
+    Create {
+        name: String,
+        #[arg(long, value_parser = ["user", "application", "service"])]
+        kind: String,
+    },
+    List,
+    Disable {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Create a token (printed once).
+    Create {
+        identity: String,
+        #[arg(long)]
+        ttl_seconds: Option<i64>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    List {
+        identity: String,
+    },
+    Revoke {
+        id: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum GrantCmd {
+    Add {
+        identity: String,
+        /// Comma-separated: read,list,write,rotate,revoke,admin,audit
+        #[arg(long, value_delimiter = ',')]
+        actions: Vec<String>,
+        /// Pattern: exact path, `*` for one segment, trailing `**` for any depth.
+        #[arg(long)]
+        path: String,
+        #[arg(long = "env")]
+        environment: Option<String>,
+        #[arg(long)]
+        expires_in_seconds: Option<i64>,
+    },
+    List {
+        identity: Option<String>,
+    },
+    Remove {
+        id: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccessCmd {
+    /// Explain what an identity may do (optionally on one secret path).
+    Inspect {
+        identity: String,
+        #[arg(long)]
+        path: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    /// Validate a grants file (JSON array of {identity, actions, path, environment?}) offline.
+    Validate { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    List {
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+        /// Only events for this target (and paths below it).
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Verify the HMAC chain. Pass a previously exported head as --expect-seq to detect truncation.
+    Verify {
+        #[arg(long)]
+        expect_seq: Option<i64>,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let json_out = cli.json;
+    let code = match run(cli) {
+        Ok(()) => 0,
+        Err(e) => {
+            if json_out {
+                eprintln!("{}", json!({"error": e.message, "exit_code": e.code}));
+            } else {
+                eprintln!("error: {}", e.message);
+            }
+            e.code
+        }
+    };
+    std::process::exit(code);
+}
+
+struct Out {
+    json: bool,
+}
+
+impl Out {
+    /// JSON mode prints the raw response; human mode prints `human(value)`.
+    fn show(&self, v: &Value, human: impl FnOnce(&Value) -> String) {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(v).expect("JSON"));
+        } else {
+            println!("{}", human(v));
+        }
+    }
+}
+
+fn client(cli: &Cli) -> Result<Client, CliError> {
+    let cfg = Config::load()?;
+    let name = cli.profile.clone().or(cfg.default.clone());
+    let profile = name.as_ref().and_then(|n| cfg.profiles.get(n)).cloned();
+    if let (Some(n), None) = (&cli.profile, &profile) {
+        return Err(CliError::new(
+            exit::USAGE,
+            format!("no profile named '{n}'; run `secretflow login --profile {n}`"),
+        ));
+    }
+    let server = cli
+        .server
+        .clone()
+        .or(profile.as_ref().map(|p| p.server.clone()))
+        .unwrap_or_else(|| client::DEFAULT_SERVER.into());
+    let token = std::env::var("SECRETFLOW_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .or(profile.and_then(|p| p.token));
+    Ok(Client::new(server, token))
+}
+
+fn run(cli: Cli) -> Result<(), CliError> {
+    let out = Out { json: cli.json };
+    match &cli.cmd {
+        Cmd::Server(cmd) => return server_cmd(cmd, &out),
+        Cmd::Completions { shell } => {
+            clap_complete::generate(*shell, &mut Cli::command(), "secretflow", &mut std::io::stdout());
+            return Ok(());
+        }
+        Cmd::Policy(PolicyCmd::Validate { file }) => return policy_validate(file, &out),
+        Cmd::Login { url } => return login(&cli, url, &out),
+        _ => {}
+    }
+    let c = client(&cli)?;
+    match cli.cmd {
+        Cmd::Status => {
+            let v = c.get("/v1/status")?;
+            out.show(&v, |v| {
+                let mut s = format!(
+                    "identity  {} ({})\nserver    {} {}\nsecrets   {} visible\n",
+                    v["identity"].as_str().unwrap_or("?"),
+                    v["kind"].as_str().unwrap_or("?"),
+                    c.server,
+                    v["server_version"].as_str().unwrap_or("?"),
+                    v["visible_secrets"]
+                );
+                for r in v["open_rotations"].as_array().into_iter().flatten() {
+                    s += &format!(
+                        "rotating  {} v{}→v{} {} ({}/{} consumers adopted)\n",
+                        r["path"].as_str().unwrap_or(""),
+                        r["from_version"],
+                        r["to_version"],
+                        r["state"].as_str().unwrap_or(""),
+                        r["consumers_adopted"],
+                        r["consumers_total"]
+                    );
+                }
+                for e in v["expiring"].as_array().into_iter().flatten() {
+                    let what = if e["expired"].as_bool() == Some(true) {
+                        "EXPIRED"
+                    } else {
+                        "expires"
+                    };
+                    s += &format!(
+                        "{what:9} {} v{} at {}\n",
+                        e["path"].as_str().unwrap_or(""),
+                        e["version"],
+                        ts(&e["expires_at"])
+                    );
+                }
+                s.trim_end().to_owned()
+            });
+        }
+        Cmd::Secret(cmd) => secret_cmd(&c, cmd, &out)?,
+        Cmd::Rotation(cmd) => rotation_cmd(&c, cmd, &out)?,
+        Cmd::Consumer(cmd) => match cmd {
+            ConsumerCmd::List { path } => {
+                let v = c.get(&format!("/v1/secrets/{}", q(&path)))?;
+                out.show(&v["consumers"], consumers_table);
+            }
+            ConsumerCmd::Add { path, identity } => {
+                c.post(
+                    &format!("/v1/secrets/{}:register", q(&path)),
+                    &json!({"identity": identity}),
+                )?;
+                out.show(&json!({"ok": true}), |_| {
+                    format!("{identity} is a registered consumer of {path}")
+                });
+            }
+            ConsumerCmd::Remove { path, identity, reason } => {
+                c.post(
+                    &format!("/v1/secrets/{}:deregister", q(&path)),
+                    &json!({"identity": identity, "reason": reason}),
+                )?;
+                out.show(&json!({"ok": true}), |_| {
+                    format!("{identity} removed from the consumers of {path}")
+                });
+            }
+        },
+        Cmd::Identity(cmd) => match cmd {
+            IdentityCmd::Create { name, kind } => {
+                let v = c.post("/v1/identities", &json!({"name": name, "kind": kind}))?;
+                out.show(&v, |v| {
+                    format!(
+                        "created {} identity {}",
+                        v["kind"].as_str().unwrap_or(""),
+                        v["name"].as_str().unwrap_or("")
+                    )
+                });
+            }
+            IdentityCmd::List => {
+                let v = c.get("/v1/identities")?;
+                out.show(&v, |v| {
+                    table(&["NAME", "KIND", "STATE"], v, |i| {
+                        vec![
+                            s(&i["name"]),
+                            s(&i["kind"]),
+                            if i["disabled"].as_bool() == Some(true) {
+                                "disabled".into()
+                            } else {
+                                "active".into()
+                            },
+                        ]
+                    })
+                });
+            }
+            IdentityCmd::Disable { name } => {
+                c.post(&format!("/v1/identities/{}:disable", q(&name)), &json!({}))?;
+                out.show(&json!({"disabled": true}), |_| {
+                    format!("{name} disabled: its tokens no longer authenticate")
+                });
+            }
+            IdentityCmd::Enable { name } => {
+                c.post(&format!("/v1/identities/{}:enable", q(&name)), &json!({}))?;
+                out.show(&json!({"disabled": false}), |_| format!("{name} enabled"));
+            }
+        },
+        Cmd::Token(cmd) => match cmd {
+            TokenCmd::Create {
+                identity,
+                ttl_seconds,
+                description,
+            } => {
+                let v = c.post(
+                    &format!("/v1/identities/{}/tokens", q(&identity)),
+                    &json!({"ttl_seconds": ttl_seconds, "description": description}),
+                )?;
+                // The token goes to stdout alone so it can be piped; the notice goes to stderr.
+                if out.json {
+                    out.show(&v, |_| String::new())
+                } else {
+                    eprintln!("token {} for {} (shown once; store it now)", v["id"], identity);
+                    println!("{}", s(&v["token"]));
+                }
+            }
+            TokenCmd::List { identity } => {
+                let v = c.get(&format!("/v1/identities/{}/tokens", q(&identity)))?;
+                out.show(&v, |v| {
+                    table(&["ID", "DESCRIPTION", "CREATED", "EXPIRES", "STATE"], v, |t| {
+                        vec![
+                            t["id"].to_string(),
+                            s(&t["description"]),
+                            ts(&t["created_at"]),
+                            ts(&t["expires_at"]),
+                            if t["revoked"].as_bool() == Some(true) {
+                                "revoked".into()
+                            } else {
+                                "active".into()
+                            },
+                        ]
+                    })
+                });
+            }
+            TokenCmd::Revoke { id } => {
+                c.post(&format!("/v1/tokens/{id}:revoke"), &json!({}))?;
+                out.show(&json!({"revoked": true}), |_| format!("token {id} revoked"));
+            }
+        },
+        Cmd::Grant(cmd) => match cmd {
+            GrantCmd::Add {
+                identity,
+                actions,
+                path,
+                environment,
+                expires_in_seconds,
+            } => {
+                for a in &actions {
+                    Action::parse(a)?;
+                }
+                let expires_at = expires_in_seconds.map(|s| secretflow_core::model::now() + s);
+                let v = c.post(
+                    "/v1/grants",
+                    &json!({"identity": identity, "actions": actions, "path": path,
+                    "environment": environment, "expires_at": expires_at}),
+                )?;
+                out.show(&v, |v| format!("grant {} added", v["id"]));
+            }
+            GrantCmd::List { identity } => {
+                let path = match &identity {
+                    Some(i) => format!("/v1/grants?identity={}", q(i)),
+                    None => "/v1/grants".into(),
+                };
+                let v = c.get(&path)?;
+                out.show(&v, grants_table);
+            }
+            GrantCmd::Remove { id } => {
+                c.delete(&format!("/v1/grants/{id}"))?;
+                out.show(&json!({"deleted": true}), |_| format!("grant {id} removed"));
+            }
+        },
+        Cmd::Access(AccessCmd::Inspect { identity, path }) => {
+            let url = match &path {
+                Some(p) => format!("/v1/access/{}?path={}", q(&identity), q(p)),
+                None => format!("/v1/access/{}", q(&identity)),
+            };
+            let v = c.get(&url)?;
+            out.show(&v, |v| {
+                let mut o = format!(
+                    "{} ({}){}\n\ngrants:\n{}",
+                    s(&v["identity"]["name"]),
+                    s(&v["identity"]["kind"]),
+                    if v["identity"]["disabled"].as_bool() == Some(true) {
+                        " DISABLED"
+                    } else {
+                        ""
+                    },
+                    grants_table(&v["grants"])
+                );
+                if let Some(p) = v["path"].as_str() {
+                    o += &format!(
+                        "\n\ndecisions for {p} (environment: {}):\n",
+                        v["environment"].as_str().unwrap_or("unknown")
+                    );
+                    for d in v["decisions"].as_array().into_iter().flatten() {
+                        o += &format!(
+                            "  {:7} {:5}  {}\n",
+                            s(&d[0]),
+                            if d[1]["allowed"].as_bool() == Some(true) {
+                                "allow"
+                            } else {
+                                "deny"
+                            },
+                            s(&d[1]["reason"])
+                        );
+                    }
+                }
+                o.trim_end().to_owned()
+            });
+        }
+        Cmd::Audit(cmd) => match cmd {
+            AuditCmd::List { after, limit, target } => {
+                let mut url = format!("/v1/audit?after={after}&limit={limit}");
+                if let Some(t) = &target {
+                    url += &format!("&target={}", q(t));
+                }
+                let v = c.get(&url)?;
+                out.show(&v, |v| {
+                    table(&["SEQ", "TIME", "ACTOR", "ACTION", "TARGET", "OUTCOME"], v, |e| {
+                        vec![
+                            e["seq"].to_string(),
+                            ts(&e["at"]),
+                            s(&e["actor"]),
+                            s(&e["action"]),
+                            s(&e["target"]),
+                            s(&e["outcome"]),
+                        ]
+                    })
+                });
+            }
+            AuditCmd::Verify { expect_seq } => {
+                let url = match expect_seq {
+                    Some(n) => format!("/v1/audit/verify?expect_seq={n}"),
+                    None => "/v1/audit/verify".into(),
+                };
+                let v = c.get(&url)?;
+                let okay = v["ok"].as_bool() == Some(true);
+                out.show(&v, |v| {
+                    if okay {
+                        format!(
+                            "audit chain intact: {} events\nanchor: seq {} mac {}",
+                            v["events"],
+                            v["head_seq"],
+                            s(&v["head_mac"])
+                        )
+                    } else {
+                        format!(
+                            "AUDIT CHAIN BROKEN at event {}: {}",
+                            v["first_failure"],
+                            s(&v["problem"])
+                        )
+                    }
+                });
+                if !okay {
+                    return Err(CliError::new(exit::FAILED, "audit verification failed"));
+                }
+            }
+        },
+        Cmd::Run { vars, command } => return run_with_env(&c, &vars, &command),
+        Cmd::Render {
+            path,
+            out: file,
+            version,
+            force,
+        } => {
+            let v = fetch(&c, &path, version)?;
+            write_private(&file, s(&v["value"]).as_bytes(), force)?;
+            eprintln!("wrote {} v{} to {}", path, v["version"], file.display());
+        }
+        Cmd::Server(_) | Cmd::Completions { .. } | Cmd::Policy(_) | Cmd::Login { .. } => unreachable!("handled above"),
+    }
+    Ok(())
+}
+
+fn fetch(c: &Client, path: &str, version: Option<i64>) -> Result<Value, CliError> {
+    let url = match version {
+        Some(n) => format!("/v1/secrets/{}:value?version={n}", q(path)),
+        None => format!("/v1/secrets/{}:value", q(path)),
+    };
+    c.get(&url)
+}
+
+fn secret_cmd(c: &Client, cmd: SecretCmd, out: &Out) -> Result<(), CliError> {
+    match cmd {
+        SecretCmd::Create {
+            path,
+            environment,
+            description,
+            max_age_days,
+            value,
+        } => {
+            let mut body = value.to_json()?;
+            body["path"] = json!(path);
+            body["environment"] = json!(environment);
+            body["description"] = json!(description);
+            body["max_age_days"] = json!(max_age_days);
+            let v = c.post("/v1/secrets", &body)?;
+            out.show(&v, |v| {
+                format!(
+                    "created {} (environment {}) version {}",
+                    s(&v["path"]),
+                    s(&v["environment"]),
+                    v["current_version"]
+                )
+            });
+        }
+        SecretCmd::List => {
+            let v = c.get("/v1/secrets")?;
+            out.show(&v, |v| {
+                table(&["PATH", "ENVIRONMENT", "STATE", "CURRENT", "UPDATED"], v, |x| {
+                    vec![
+                        s(&x["path"]),
+                        s(&x["environment"]),
+                        s(&x["state"]),
+                        x["current_version"].to_string(),
+                        ts(&x["updated_at"]),
+                    ]
+                })
+            });
+        }
+        SecretCmd::Show { path } => {
+            let v = c.get(&format!("/v1/secrets/{}", q(&path)))?;
+            out.show(&v, |v| {
+                let mut o = format!("path         {}\nenvironment  {}\nstate        {}\nowner        {}\ncurrent      v{}\nmax age      {}\n",
+                    s(&v["path"]), s(&v["environment"]), s(&v["state"]), s(&v["owner"]), v["current_version"],
+                    v["max_age_days"].as_i64().map_or("none".into(), |d| format!("{d} days")));
+                if !s(&v["description"]).is_empty() {
+                    o += &format!("description  {}\n", s(&v["description"]));
+                }
+                o += &format!("\nversions:\n{}\n\nconsumers:\n{}", versions_table(&v["versions"]), consumers_table(&v["consumers"]));
+                if v["rotation"].is_object() {
+                    o += &format!("\n\nopen rotation:\n{}", rotation_text(&v["rotation"]));
+                }
+                o
+            });
+        }
+        SecretCmd::Versions { path } => {
+            let v = c.get(&format!("/v1/secrets/{}", q(&path)))?;
+            out.show(&v["versions"], versions_table);
+        }
+        SecretCmd::Get { path, version } => {
+            let v = fetch(c, &path, version)?;
+            if out.json {
+                out.show(&v, |_| String::new())
+            } else {
+                use std::io::Write;
+                let mut so = std::io::stdout();
+                let _ = so.write_all(s(&v["value"]).as_bytes());
+                if so.is_terminal() {
+                    let _ = so.write_all(b"\n");
+                }
+            }
+        }
+        SecretCmd::Rotate {
+            path,
+            value,
+            reason,
+            idempotency_key,
+            stage_only,
+        } => {
+            let mut body = value.to_json()?;
+            body["reason"] = json!(reason);
+            body["idempotency_key"] = json!(idempotency_key);
+            body["stage_only"] = json!(stage_only);
+            let v = c.post(&format!("/v1/secrets/{}:rotate", q(&path)), &body)?;
+            out.show(&v, rotation_text);
+        }
+        SecretCmd::Revoke { path, version, reason } => {
+            c.post(
+                &format!("/v1/secrets/{}:revoke", q(&path)),
+                &json!({"version": version, "reason": reason}),
+            )?;
+            out.show(&json!({"revoked": true}), |_| match version {
+                Some(n) => format!("revoked {path} v{n}"),
+                None => format!("revoked {path}: every version is revoked"),
+            });
+        }
+        SecretCmd::Ack { path, version } => {
+            let v = c.post(&format!("/v1/secrets/{}:ack", q(&path)), &json!({"version": version}))?;
+            out.show(&v, |_| format!("acknowledged {path} v{version}"));
+        }
+    }
+    Ok(())
+}
+
+fn rotation_cmd(c: &Client, cmd: RotationCmd, out: &Out) -> Result<(), CliError> {
+    let v = match cmd {
+        RotationCmd::Status { path } => c.get(&format!("/v1/secrets/{}:rotation", q(&path)))?,
+        RotationCmd::List { limit } => {
+            let v = c.get(&format!("/v1/rotations?limit={limit}"))?;
+            out.show(&v, |v| {
+                table(&["ID", "PATH", "FROM", "TO", "STATE", "ADOPTED", "UPDATED"], v, |r| {
+                    vec![
+                        r["id"].to_string(),
+                        s(&r["path"]),
+                        r["from_version"].to_string(),
+                        r["to_version"].to_string(),
+                        s(&r["state"]),
+                        format!("{}/{}", r["consumers_adopted"], r["consumers_total"]),
+                        ts(&r["updated_at"]),
+                    ]
+                })
+            });
+            return Ok(());
+        }
+        RotationCmd::Promote { path } => c.post(&format!("/v1/secrets/{}:promote", q(&path)), &json!({}))?,
+        RotationCmd::Complete { path, force, reason } => c.post(
+            &format!("/v1/secrets/{}:complete", q(&path)),
+            &json!({"force": force, "reason": reason}),
+        )?,
+        RotationCmd::Cancel { path, reason } => {
+            c.post(&format!("/v1/secrets/{}:cancel", q(&path)), &json!({"reason": reason}))?
+        }
+    };
+    out.show(&v, rotation_text);
+    Ok(())
+}
+
+fn rotation_text(r: &Value) -> String {
+    let mut o = format!(
+        "rotation {} of {}: v{} → v{}  state {}{}\nadoption {}/{} consumers",
+        r["id"],
+        s(&r["path"]),
+        r["from_version"],
+        r["to_version"],
+        s(&r["state"]),
+        if r["forced"].as_bool() == Some(true) {
+            " (FORCED)"
+        } else {
+            ""
+        },
+        r["consumers_adopted"],
+        r["consumers_total"]
+    );
+    if let Some(p) = r["pending"].as_array().filter(|p| !p.is_empty()) {
+        o += &format!("\nwaiting for: {}", p.iter().map(s).collect::<Vec<_>>().join(", "));
+    }
+    if r["consumers_total"] == 0 {
+        o += "\nnote: no registered consumers; register them with `secretflow consumer add` so revocation waits for them";
+    }
+    o
+}
+
+fn versions_table(v: &Value) -> String {
+    table(&["VERSION", "STATE", "CREATED", "BY", "EXPIRES"], v, |x| {
+        vec![
+            x["number"].to_string(),
+            s(&x["state"]),
+            ts(&x["created_at"]),
+            s(&x["created_by"]),
+            ts(&x["expires_at"]),
+        ]
+    })
+}
+
+fn consumers_table(v: &Value) -> String {
+    table(
+        &["IDENTITY", "REGISTERED", "FETCHED", "ACKED", "EVIDENCE (CURRENT)"],
+        v,
+        |x| {
+            vec![
+                s(&x["identity"]),
+                if x["explicit"].as_bool() == Some(true) {
+                    "explicit".into()
+                } else {
+                    "observed".into()
+                },
+                opt_v(&x["last_fetched_version"]),
+                opt_v(&x["last_acked_version"]),
+                s(&x["evidence"]),
+            ]
+        },
+    )
+}
+
+fn grants_table(v: &Value) -> String {
+    table(&["ID", "IDENTITY", "ACTIONS", "PATH", "ENV", "EXPIRES"], v, |g| {
+        vec![
+            g["id"].to_string(),
+            s(&g["identity"]),
+            g["actions"]
+                .as_array()
+                .map(|a| a.iter().map(s).collect::<Vec<_>>().join(","))
+                .unwrap_or_default(),
+            s(&g["path"]),
+            g["environment"].as_str().unwrap_or("any").into(),
+            ts(&g["expires_at"]),
+        ]
+    })
+}
+
+fn opt_v(v: &Value) -> String {
+    v.as_i64().map_or("-".into(), |n| format!("v{n}"))
+}
+
+fn s(v: &Value) -> String {
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| if v.is_null() { "-".into() } else { v.to_string() })
+}
+
+fn ts(v: &Value) -> String {
+    v.as_i64().map_or("-".into(), secretflow_core::model::rfc3339)
+}
+
+fn table(headers: &[&str], rows: &Value, f: impl Fn(&Value) -> Vec<String>) -> String {
+    let rows: Vec<Vec<String>> = rows.as_array().into_iter().flatten().map(f).collect();
+    if rows.is_empty() {
+        return "(none)".into();
+    }
+    let mut w: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for r in &rows {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(c.chars().count());
+        }
+    }
+    let line = |cells: Vec<String>| {
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:<width$}", width = w[i]))
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_owned()
+    };
+    std::iter::once(line(headers.iter().map(|h| h.to_string()).collect()))
+        .chain(rows.into_iter().map(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn run_with_env(c: &Client, vars: &[String], command: &[String]) -> Result<(), CliError> {
+    let mut env = Vec::new();
+    for spec in vars {
+        let (name, target) = spec
+            .split_once('=')
+            .ok_or_else(|| CliError::new(exit::USAGE, format!("expected NAME=PATH, got '{spec}'")))?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(CliError::new(
+                exit::USAGE,
+                format!("invalid environment variable name '{name}'"),
+            ));
+        }
+        let (path, version) = match target.split_once('@') {
+            Some((p, v)) => (
+                p,
+                Some(
+                    v.parse()
+                        .map_err(|_| CliError::new(exit::USAGE, format!("invalid version in '{spec}'")))?,
+                ),
+            ),
+            None => (target, None),
+        };
+        let v = fetch(c, path, version)?;
+        env.push((name.to_owned(), zeroize::Zeroizing::new(s(&v["value"]))));
+    }
+    let status = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env_remove("SECRETFLOW_TOKEN") // the child gets the secrets it asked for, not the means to fetch more
+        .status()
+        .map_err(|e| CliError::new(exit::FAILED, format!("cannot start '{}': {e}", command[0])))?;
+    std::process::exit(status.code().unwrap_or(exit::FAILED));
+}
+
+/// Writes a file only the current user can read: a temporary file in the same directory, then a rename.
+pub fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), CliError> {
+    use std::io::Write;
+    if !overwrite && path.exists() {
+        return Err(CliError::new(
+            exit::CONFLICT,
+            format!("{} exists; pass --force to replace it", path.display()),
+        ));
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("secretflow"),
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let io = |e: std::io::Error| CliError::new(exit::FAILED, format!("cannot write {}: {e}", path.display()));
+    let mut f = opts.open(&tmp).map_err(io)?;
+    let r = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = r.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    Ok(())
+}
+
+fn login(cli: &Cli, url: &str, out: &Out) -> Result<(), CliError> {
+    let token = match std::env::var("SECRETFLOW_TOKEN").ok().filter(|t| !t.is_empty()) {
+        Some(t) => t,
+        None => {
+            if std::io::stdin().is_terminal() {
+                eprint!("token: ");
+            }
+            let mut t = String::new();
+            std::io::stdin()
+                .read_line(&mut t)
+                .map_err(|e| CliError::new(exit::USAGE, format!("cannot read token: {e}")))?;
+            t.trim().to_owned()
+        }
+    };
+    let server = cli.server.clone().unwrap_or_else(|| url.to_owned());
+    let v = Client::new(server.clone(), Some(token.clone())).get("/v1/status")?;
+    let name = cli.profile.clone().unwrap_or_else(|| "default".into());
+    let mut cfg = Config::load()?;
+    cfg.profiles.insert(
+        name.clone(),
+        Profile {
+            server,
+            token: Some(token),
+        },
+    );
+    if cfg.default.is_none() || cli.profile.is_none() {
+        cfg.default = Some(name.clone());
+    }
+    cfg.save()?;
+    out.show(&json!({"profile": name, "identity": v["identity"]}), |_| {
+        format!(
+            "logged in as {} (profile {name}, saved to {})",
+            s(&v["identity"]),
+            client::config_path().display()
+        )
+    });
+    Ok(())
+}
+
+fn policy_validate(file: &Path, out: &Out) -> Result<(), CliError> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| CliError::new(exit::USAGE, format!("cannot read {}: {e}", file.display())))?;
+    let grants: Vec<secretflow_core::service::NewGrant> =
+        serde_json::from_str(&text).map_err(|e| CliError::new(exit::USAGE, format!("{}: {e}", file.display())))?;
+    let mut problems = Vec::new();
+    for (i, g) in grants.iter().enumerate() {
+        let mut check = |r: secretflow_core::Result<()>| {
+            if let Err(e) = r {
+                problems.push(format!("grant {i} ({}): {}", g.identity, e.message));
+            }
+        };
+        check(secretflow_core::model::validate_name("identity", &g.identity));
+        check(secretflow_core::policy::validate_pattern(&g.path));
+        if let Some(env) = &g.environment {
+            check(secretflow_core::model::validate_name("environment", env));
+        }
+        if g.actions.is_empty() {
+            check(Err(secretflow_core::Error::invalid("no actions")));
+        }
+        if g.actions.contains(&Action::Admin) && g.path != "**" {
+            problems.push(format!("grant {i} ({}): warning: admin on '{}' does not cover identity, grant or audit management (needs '**')", g.identity, g.path));
+        }
+    }
+    let errors = problems.iter().filter(|p| !p.contains("warning:")).count();
+    out.show(&json!({"grants": grants.len(), "problems": problems}), |_| {
+        if problems.is_empty() {
+            format!("{}: {} grants valid", file.display(), grants.len())
+        } else {
+            problems.join("\n")
+        }
+    });
+    if errors > 0 {
+        return Err(CliError::new(exit::USAGE, format!("{errors} invalid grants")));
+    }
+    Ok(())
+}
+
+fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
+    match cmd {
+        ServerCmd::Init { loc, admin } => {
+            std::fs::create_dir_all(&loc.data_dir)
+                .map_err(|e| CliError::new(exit::FAILED, format!("cannot create {}: {e}", loc.data_dir.display())))?;
+            if loc.db().exists() {
+                return Err(CliError::new(
+                    exit::CONFLICT,
+                    format!("{} already exists", loc.db().display()),
+                ));
+            }
+            let key = MasterKey::generate();
+            key.write_new(&loc.key())?;
+            let (_, token) = Service::init(&loc.db(), Keyring::new(&key, &[]), admin)?;
+            out.show(
+                &json!({"database": loc.db(), "master_key_file": loc.key(), "admin": admin, "token": token.token}),
+                |_| String::new(),
+            );
+            if !out.json {
+                eprintln!(
+                    "initialized {}\nmaster key: {}  — back it up OFFLINE and keep it apart from database backups;",
+                    loc.db().display(),
+                    loc.key().display()
+                );
+                eprintln!("without it every secret is lost.\nadmin '{admin}' token (shown once):");
+                println!("{}", token.token.as_str());
+            }
+            Ok(())
+        }
+        ServerCmd::Run {
+            loc,
+            listen,
+            behind_tls_proxy,
+        } => {
+            init_logging();
+            server::check_listen(listen, *behind_tls_proxy)?;
+            let mut svc = loc.open()?;
+            svc.record_system_event(
+                "system.start",
+                json!({"listen": listen.to_string(), "version": env!("CARGO_PKG_VERSION")}),
+            )?;
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| CliError::new(exit::FAILED, format!("cannot start runtime: {e}")))?;
+            rt.block_on(server::serve(svc, *listen))
+                .map_err(|e| CliError::new(exit::FAILED, format!("server error: {e}")))
+        }
+        ServerCmd::Backup { loc, out: dest } => {
+            let svc = loc.open()?;
+            svc.backup(dest)?;
+            out.show(&json!({"backup": dest}), |_| {
+                format!("backup written to {} (master key not included)", dest.display())
+            });
+            Ok(())
+        }
+        ServerCmd::Check { loc } => {
+            let svc = loc.open()?;
+            let r = svc.check_integrity()?;
+            let v = serde_json::to_value(&r).expect("JSON");
+            out.show(&v, |_| {
+                format!(
+                    "{}: {} versions opened, {} failed; audit chain {} ({} events)",
+                    if r.ok { "OK" } else { "FAILED" },
+                    r.versions_checked,
+                    r.versions_failed.len(),
+                    if r.audit.ok { "intact" } else { "BROKEN" },
+                    r.audit.events
+                )
+            });
+            if r.ok {
+                Ok(())
+            } else {
+                Err(CliError::new(exit::FAILED, "integrity check failed"))
+            }
+        }
+    }
+}
+
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("SECRETFLOW_LOG").unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+}

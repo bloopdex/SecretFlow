@@ -1,0 +1,31 @@
+[package]
+name = "secretflow-core"
+description = "SecretFlow domain model, cryptography, policy engine, rotation engine and store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# Not on crates.io: the package name is an open decision (docs/research/phase-0-research.md §8).
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

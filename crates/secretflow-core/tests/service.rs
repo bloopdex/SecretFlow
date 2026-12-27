@@ -1,0 +1,588 @@
+//! End-to-end tests of the service against a real SQLite file: the security invariants of
+//! docs/security/threat-model.md and the rotation rules of ADR-008.
+
+use secretflow_core::crypto::{Keyring, MasterKey};
+use secretflow_core::model::{Action, IdentityKind, RotationState, VersionState};
+use secretflow_core::service::{CreateSecret, NewGrant, NewValue, Principal, RotateRequest, Service};
+use std::path::PathBuf;
+
+const VALUE: &str = "pg-password-c4f1d9e2b7a8";
+
+struct Env {
+    _dir: tempfile::TempDir,
+    db: PathBuf,
+    key: String,
+    svc: Service,
+    admin: Principal,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sf.db");
+        let mk = MasterKey::generate();
+        let key = mk.encode().to_string();
+        let (mut svc, tok) = Service::init(&db, Keyring::new(&mk, &[]), "root").unwrap();
+        let admin = svc.authenticate(&tok.token).unwrap();
+        Env {
+            _dir: dir,
+            db,
+            key,
+            svc,
+            admin,
+        }
+    }
+
+    fn keyring(&self) -> Keyring {
+        Keyring::new(&MasterKey::decode(&self.key).unwrap(), &[])
+    }
+
+    /// An identity with a token and grants; returns its principal.
+    fn identity(&mut self, name: &str, kind: IdentityKind, grants: &[(&[Action], &str, Option<&str>)]) -> Principal {
+        self.svc.create_identity(&self.admin, name, kind).unwrap();
+        for (actions, path, env) in grants {
+            self.svc
+                .add_grant(
+                    &self.admin,
+                    NewGrant {
+                        identity: name.into(),
+                        actions: actions.to_vec(),
+                        path: (*path).into(),
+                        environment: env.map(Into::into),
+                        expires_at: None,
+                    },
+                )
+                .unwrap();
+        }
+        let t = self.svc.create_token(&self.admin, name, None, "test").unwrap();
+        self.svc.authenticate(&t.token).unwrap()
+    }
+
+    fn create(&mut self, path: &str, value: &str) {
+        self.svc
+            .create_secret(
+                &self.admin,
+                CreateSecret {
+                    path: path.into(),
+                    environment: "production".into(),
+                    description: String::new(),
+                    max_age_days: Some(30),
+                    value: NewValue {
+                        value: Some(value.into()),
+                        generate_length: None,
+                    },
+                },
+            )
+            .unwrap();
+    }
+
+    fn rotate_to(&mut self, path: &str, value: &str) -> secretflow_core::service::RotationView {
+        self.svc
+            .rotate(
+                &self.admin,
+                path,
+                RotateRequest {
+                    value: NewValue {
+                        value: Some(value.into()),
+                        generate_length: None,
+                    },
+                    reason: "scheduled".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    }
+
+    fn db_bytes(&self) -> Vec<u8> {
+        let mut all = std::fs::read(&self.db).unwrap();
+        // WAL content is part of the database until checkpointed.
+        if let Ok(wal) = std::fs::read(self.db.with_extension("db-wal")) {
+            all.extend(wal);
+        }
+        all
+    }
+}
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+#[test]
+fn values_and_tokens_never_reach_disk_audit_or_metadata() {
+    let mut e = Env::new();
+    e.create("database/production", VALUE);
+    let app = e.identity(
+        "api",
+        IdentityKind::Application,
+        &[(&[Action::Read], "database/*", Some("production"))],
+    );
+    let tok = e.svc.create_token(&e.admin, "api", None, "second").unwrap();
+    assert_eq!(
+        *e.svc.fetch_value(&app, "database/production", None).unwrap().value,
+        VALUE
+    );
+
+    let bytes = e.db_bytes();
+    assert!(!contains(&bytes, VALUE), "plaintext value found in the database file");
+    assert!(!contains(&bytes, &tok.token), "token found in the database file");
+
+    let events = e.svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    let audit = serde_json::to_string(&events).unwrap();
+    assert!(!audit.contains(VALUE) && !audit.contains(tok.token.as_str()));
+
+    let meta = serde_json::to_string(&e.svc.describe(&e.admin, "database/production").unwrap()).unwrap();
+    assert!(!meta.contains(VALUE));
+    let fetched = e.svc.fetch_value(&app, "database/production", None).unwrap();
+    assert!(!format!("{fetched:?}").contains(VALUE), "Debug must redact the value");
+}
+
+#[test]
+fn authorization_is_scoped_and_hides_existence() {
+    let mut e = Env::new();
+    e.create("database/production", VALUE);
+    e.create("payments/stripe", "sk_test_x");
+    let app = e.identity(
+        "api",
+        IdentityKind::Application,
+        &[(&[Action::Read], "database/*", Some("production"))],
+    );
+    let viewer = e.identity("viewer", IdentityKind::User, &[(&[Action::List], "**", None)]);
+    let staging = e.identity(
+        "stg",
+        IdentityKind::Service,
+        &[(&[Action::Read, Action::List], "**", Some("staging"))],
+    );
+
+    assert!(e.svc.fetch_value(&app, "database/production", None).is_ok());
+    // No grant at all: same answer as a missing secret.
+    assert_eq!(
+        e.svc.fetch_value(&app, "payments/stripe", None).unwrap_err().code,
+        "not_found"
+    );
+    assert_eq!(
+        e.svc.fetch_value(&app, "payments/nope", None).unwrap_err().code,
+        "not_found"
+    );
+    // Can see it, cannot read it: forbidden.
+    assert_eq!(
+        e.svc.fetch_value(&viewer, "payments/stripe", None).unwrap_err().code,
+        "forbidden"
+    );
+    // Environment restriction.
+    assert_eq!(
+        e.svc
+            .fetch_value(&staging, "database/production", None)
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert!(e.svc.list_secrets(&staging).unwrap().is_empty());
+    assert_eq!(e.svc.list_secrets(&viewer).unwrap().len(), 2);
+    // Non-admins cannot manage identities or grants, or read the audit log.
+    assert_eq!(
+        e.svc
+            .create_identity(&app, "evil", IdentityKind::User)
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+    assert_eq!(e.svc.audit_list(&viewer, 0, 10, None).unwrap_err().code, "forbidden");
+    let grant = NewGrant {
+        identity: "api".into(),
+        actions: vec![Action::Admin],
+        path: "**".into(),
+        environment: None,
+        expires_at: None,
+    };
+    assert_eq!(e.svc.add_grant(&app, grant).unwrap_err().code, "forbidden");
+    // Path tricks are rejected before any lookup.
+    for bad in [
+        "database/../payments/stripe",
+        "Database/production",
+        "database//production",
+        "database/production/",
+    ] {
+        assert_eq!(
+            e.svc.fetch_value(&app, bad, None).unwrap_err().code,
+            "invalid_request",
+            "{bad}"
+        );
+    }
+    // Denials are audited.
+    let denied = e
+        .svc
+        .audit_list(&e.admin, 0, 1000, None)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.outcome == "denied")
+        .count();
+    assert!(denied >= 4, "{denied}");
+}
+
+#[test]
+fn revocation_waits_for_every_consumer_to_adopt() {
+    let mut e = Env::new();
+    e.create("database/production", VALUE);
+    let api = e.identity(
+        "api",
+        IdentityKind::Application,
+        &[(&[Action::Read], "database/**", None)],
+    );
+    let worker = e.identity(
+        "worker",
+        IdentityKind::Service,
+        &[(&[Action::Read], "database/**", None)],
+    );
+    e.svc.fetch_value(&api, "database/production", None).unwrap();
+    // `worker` is offline: registered explicitly, never fetched.
+    e.svc
+        .register_consumer(&e.admin, "database/production", "worker")
+        .unwrap();
+
+    let r = e.rotate_to("database/production", "new-password-2");
+    assert_eq!(r.rotation.state, RotationState::Adopting);
+    assert_eq!((r.rotation.from_version, r.rotation.to_version), (Some(1), 2));
+    assert_eq!(r.pending, vec!["api", "worker"]);
+
+    // The old version stays readable during the overlap window.
+    assert_eq!(
+        *e.svc.fetch_value(&api, "database/production", Some(1)).unwrap().value,
+        VALUE
+    );
+
+    let err = e
+        .svc
+        .complete_rotation(&e.admin, "database/production", false, "")
+        .unwrap_err();
+    assert_eq!(err.code, "adoption_incomplete");
+    assert!(err.message.contains("api") && err.message.contains("worker"));
+
+    assert_eq!(
+        *e.svc.fetch_value(&api, "database/production", None).unwrap().value,
+        "new-password-2"
+    );
+    e.svc.acknowledge(&worker, "database/production", 2).unwrap();
+    let s = e.svc.rotation_status(&e.admin, "database/production").unwrap();
+    assert_eq!(s.rotation.state, RotationState::Adopted);
+    assert!(s.pending.is_empty());
+
+    let done = e
+        .svc
+        .complete_rotation(&e.admin, "database/production", false, "")
+        .unwrap();
+    assert_eq!(done.rotation.state, RotationState::Completed);
+    assert!(!done.rotation.forced);
+    let err = e.svc.fetch_value(&api, "database/production", Some(1)).unwrap_err();
+    assert_eq!(err.code, "version_revoked");
+    // A consumer still asking for the old version shows up in the audit log.
+    let ev = e
+        .svc
+        .audit_list(&e.admin, 0, 1000, Some("database/production"))
+        .unwrap();
+    assert!(
+        ev.iter()
+            .any(|a| a.actor == "api" && a.action == "secret.read" && a.outcome == "version_revoked")
+    );
+}
+
+#[test]
+fn forced_completion_records_reason_and_stragglers() {
+    let mut e = Env::new();
+    e.create("api/key", VALUE);
+    let api = e.identity("api", IdentityKind::Application, &[(&[Action::Read], "api/key", None)]);
+    e.svc.fetch_value(&api, "api/key", None).unwrap();
+    e.rotate_to("api/key", "v2-value-xxxxxxxx");
+    assert_eq!(
+        e.svc
+            .complete_rotation(&e.admin, "api/key", true, " ")
+            .unwrap_err()
+            .code,
+        "invalid_request"
+    );
+    let r = e
+        .svc
+        .complete_rotation(&e.admin, "api/key", true, "leaked in CI logs")
+        .unwrap();
+    assert!(r.rotation.forced);
+    let ev = e.svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    let done = ev.iter().find(|a| a.action == "rotation.complete").unwrap();
+    assert_eq!(done.detail["pending_consumers"], serde_json::json!(["api"]));
+    assert_eq!(done.detail["reason"], "leaked in CI logs");
+}
+
+#[test]
+fn cancel_restores_the_old_version_and_rotations_are_exclusive_and_idempotent() {
+    let mut e = Env::new();
+    e.create("db/x", VALUE);
+    let req = |key: &str| RotateRequest {
+        idempotency_key: Some(key.into()),
+        reason: "r".into(),
+        ..Default::default()
+    };
+    let first = e.svc.rotate(&e.admin, "db/x", req("k1")).unwrap();
+    let replay = e.svc.rotate(&e.admin, "db/x", req("k1")).unwrap();
+    assert_eq!(first.rotation.id, replay.rotation.id);
+    assert_eq!(
+        e.svc.rotate(&e.admin, "db/x", req("k2")).unwrap_err().code,
+        "rotation_in_progress"
+    );
+
+    let c = e.svc.cancel_rotation(&e.admin, "db/x", "provider outage").unwrap();
+    assert_eq!(c.rotation.state, RotationState::Cancelled);
+    let v = e.svc.describe(&e.admin, "db/x").unwrap();
+    assert_eq!(v.secret.current_version, Some(1));
+    assert_eq!(
+        v.versions.iter().find(|v| v.number == 2).unwrap().state,
+        VersionState::Revoked
+    );
+    assert_eq!(*e.svc.fetch_value(&e.admin, "db/x", None).unwrap().value, VALUE);
+    // A new rotation is possible again and gets the next number.
+    assert_eq!(e.rotate_to("db/x", "third-value").rotation.to_version, 3);
+}
+
+#[test]
+fn concurrent_rotations_admit_exactly_one() {
+    let e = Env::new();
+    let mut s = Service::open(&e.db, e.keyring()).unwrap();
+    s.create_secret(
+        &e.admin,
+        CreateSecret {
+            path: "db/race".into(),
+            environment: "prod".into(),
+            description: String::new(),
+            max_age_days: None,
+            value: NewValue {
+                value: Some(VALUE.into()),
+                generate_length: None,
+            },
+        },
+    )
+    .unwrap();
+    let results: Vec<_> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (db, admin, key) = (&e.db, &e.admin, &e.key);
+                sc.spawn(move || {
+                    let mut s = Service::open(db, Keyring::new(&MasterKey::decode(key).unwrap(), &[])).unwrap();
+                    s.rotate(
+                        admin,
+                        "db/race",
+                        RotateRequest {
+                            reason: "race".into(),
+                            ..Default::default()
+                        },
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(ok, 1, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .all(|e| e.code == "rotation_in_progress")
+    );
+    let v = s.describe(&e.admin, "db/race").unwrap();
+    assert_eq!(
+        v.versions.iter().filter(|v| v.state == VersionState::Current).count(),
+        1
+    );
+    assert!(s.check_integrity().unwrap().ok);
+}
+
+#[test]
+fn audit_chain_detects_tampering_and_wrong_keys() {
+    let mut e = Env::new();
+    e.create("a/b", VALUE);
+    e.rotate_to("a/b", "second-value");
+    let v = e.svc.audit_verify(&e.admin, None).unwrap();
+    assert!(v.ok, "{v:?}");
+    let head = v.head_seq;
+
+    let conn = rusqlite::Connection::open(&e.db).unwrap();
+    conn.execute("UPDATE audit SET actor = 'mallory' WHERE seq = 2", [])
+        .unwrap();
+    let v = e.svc.audit_verify(&e.admin, None).unwrap();
+    assert_eq!((v.ok, v.first_failure), (false, Some(2)));
+    conn.execute("UPDATE audit SET actor = 'root' WHERE seq = 2", [])
+        .unwrap();
+    assert!(e.svc.audit_verify(&e.admin, None).unwrap().ok);
+
+    conn.execute("DELETE FROM audit WHERE seq = 3", []).unwrap();
+    assert_eq!(e.svc.audit_verify(&e.admin, None).unwrap().first_failure, Some(3));
+
+    // Truncating the tail is only visible against an exported anchor.
+    let e2 = Env::new();
+    let c2 = rusqlite::Connection::open(&e2.db).unwrap();
+    let mut svc2 = Service::open(&e2.db, e2.keyring()).unwrap();
+    svc2.create_identity(&e2.admin, "x", IdentityKind::User).unwrap();
+    let anchor = svc2.audit_verify(&e2.admin, None).unwrap().head_seq;
+    c2.execute("DELETE FROM audit WHERE seq = ?1", [anchor]).unwrap();
+    assert!(svc2.audit_verify(&e2.admin, None).unwrap().ok);
+    assert!(!svc2.audit_verify(&e2.admin, Some(anchor)).unwrap().ok);
+    let _ = head;
+
+    let wrong = Keyring::new(&MasterKey::generate(), &[]);
+    assert_eq!(Service::open(&e2.db, wrong).unwrap_err().code, "wrong_master_key");
+}
+
+#[test]
+fn tokens_expire_revoke_and_follow_their_identity() {
+    let mut e = Env::new();
+    e.svc.fixed_now = Some(1_000_000);
+    e.svc.create_identity(&e.admin, "ci", IdentityKind::Service).unwrap();
+    let t = e.svc.create_token(&e.admin, "ci", Some(60), "short").unwrap();
+    assert!(e.svc.authenticate(&t.token).is_ok());
+    e.svc.fixed_now = Some(1_000_060);
+    assert_eq!(e.svc.authenticate(&t.token).unwrap_err().code, "unauthenticated");
+
+    let t2 = e.svc.create_token(&e.admin, "ci", None, "long").unwrap();
+    let ci = e.svc.authenticate(&t2.token).unwrap();
+    e.svc.revoke_token(&ci, t2.id).unwrap(); // own token
+    assert!(e.svc.authenticate(&t2.token).is_err());
+
+    let t3 = e.svc.create_token(&e.admin, "ci", None, "again").unwrap();
+    e.svc.set_identity_disabled(&e.admin, "ci", true).unwrap();
+    assert!(e.svc.authenticate(&t3.token).is_err());
+    assert_eq!(
+        e.svc.set_identity_disabled(&e.admin, "root", true).unwrap_err().code,
+        "self_lockout"
+    );
+    assert!(e.svc.authenticate("sft_not-a-real-token").is_err());
+    let ev = e.svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    assert!(
+        ev.iter()
+            .filter(|a| a.action == "auth.authenticate" && a.outcome == "denied")
+            .count()
+            >= 4
+    );
+}
+
+#[test]
+fn grants_expire_and_access_inspect_explains() {
+    let mut e = Env::new();
+    e.create("database/production", VALUE);
+    e.svc.fixed_now = Some(model_now());
+    e.svc.create_identity(&e.admin, "temp", IdentityKind::User).unwrap();
+    let g = NewGrant {
+        identity: "temp".into(),
+        actions: vec![Action::Read, Action::List],
+        path: "database/*".into(),
+        environment: None,
+        expires_at: Some(model_now() + 3600),
+    };
+    e.svc.add_grant(&e.admin, g).unwrap();
+    let t = e.svc.create_token(&e.admin, "temp", None, "").unwrap();
+    let temp = e.svc.authenticate(&t.token).unwrap();
+    assert!(e.svc.fetch_value(&temp, "database/production", None).is_ok());
+    let report = e.svc.inspect(&e.admin, "temp", Some("database/production")).unwrap();
+    let read = report.decisions.iter().find(|(a, _)| *a == Action::Read).unwrap();
+    assert!(read.1.allowed && read.1.reason.contains("allows read"));
+    e.svc.fixed_now = Some(model_now() + 3600);
+    assert_eq!(
+        e.svc.fetch_value(&temp, "database/production", None).unwrap_err().code,
+        "not_found"
+    );
+    let report = e.svc.inspect(&temp, "temp", Some("database/production")).unwrap();
+    assert!(report.decisions.iter().all(|(_, d)| !d.allowed));
+    // Inspecting someone else needs admin.
+    assert_eq!(e.svc.inspect(&temp, "root", None).unwrap_err().code, "forbidden");
+}
+
+fn model_now() -> i64 {
+    secretflow_core::model::now()
+}
+
+#[test]
+fn expiring_versions_are_reported() {
+    let mut e = Env::new();
+    e.create("db/old", VALUE); // max age 30 days
+    let st = e.svc.status(&e.admin).unwrap();
+    assert!(st.expiring.is_empty());
+    e.svc.fixed_now = Some(model_now() + 20 * 86_400);
+    assert_eq!(e.svc.status(&e.admin).unwrap().expiring.len(), 1);
+    e.svc.fixed_now = Some(model_now() + 31 * 86_400);
+    assert!(e.svc.status(&e.admin).unwrap().expiring[0].expired);
+}
+
+#[test]
+fn emergency_revocation_and_backup_restore() {
+    let mut e = Env::new();
+    e.create("db/a", VALUE);
+    e.create("db/b", "other-value-123");
+    let backup = e.db.with_file_name("backup.db");
+    e.svc.backup(&backup).unwrap();
+    assert_eq!(e.svc.backup(&backup).unwrap_err().code, "backup_exists");
+    let bytes = std::fs::read(&backup).unwrap();
+    assert!(!contains(&bytes, VALUE), "plaintext in backup");
+
+    e.svc.revoke_secret(&e.admin, "db/a", "compromised").unwrap();
+    assert_eq!(
+        e.svc.fetch_value(&e.admin, "db/a", None).unwrap_err().code,
+        "secret_revoked"
+    );
+    assert_eq!(
+        e.svc
+            .rotate(&e.admin, "db/a", RotateRequest::default())
+            .unwrap_err()
+            .code,
+        "secret_revoked"
+    );
+
+    // The backup opens with the key, verifies, and still holds the pre-revocation state.
+    let mut restored = Service::open(&backup, e.keyring()).unwrap();
+    let report = restored.check_integrity().unwrap();
+    assert!(report.ok && report.versions_checked == 2, "{report:?}");
+    assert_eq!(*restored.fetch_value(&e.admin, "db/a", None).unwrap().value, VALUE);
+    // Without the key the backup is useless.
+    assert!(Service::open(&backup, Keyring::new(&MasterKey::generate(), &[])).is_err());
+}
+
+#[test]
+fn values_are_validated_and_generated() {
+    let mut e = Env::new();
+    let mk = |v: NewValue| CreateSecret {
+        path: "g/x".into(),
+        environment: "prod".into(),
+        description: String::new(),
+        max_age_days: None,
+        value: v,
+    };
+    let both = NewValue {
+        value: Some("a".into()),
+        generate_length: Some(20),
+    };
+    assert!(e.svc.create_secret(&e.admin, mk(both)).is_err());
+    assert!(
+        e.svc
+            .create_secret(
+                &e.admin,
+                mk(NewValue {
+                    value: Some(String::new()),
+                    generate_length: None
+                })
+            )
+            .is_err()
+    );
+    assert!(
+        e.svc
+            .create_secret(
+                &e.admin,
+                mk(NewValue {
+                    value: None,
+                    generate_length: Some(8)
+                })
+            )
+            .is_err()
+    );
+    e.svc.create_secret(&e.admin, mk(NewValue::default())).unwrap();
+    let v = e.svc.fetch_value(&e.admin, "g/x", None).unwrap();
+    assert_eq!(v.value.len(), 32);
+    assert_eq!(
+        e.svc.create_secret(&e.admin, mk(NewValue::default())).unwrap_err().code,
+        "secret_exists"
+    );
+}

@@ -1,0 +1,52 @@
+# Threat model
+
+STRIDE over the trust boundaries in `docs/architecture.md`. Each mitigation names the test that enforces it, or is
+marked **(planned)**.
+
+## Assets
+
+Secret values · the master key · bearer tokens · grants (who can read what) · the audit trail · the consumer registry
+(it is the evidence for revocation decisions).
+
+## Actors
+
+| Actor | Capabilities assumed |
+|---|---|
+| Unauthenticated network client | can reach the API port |
+| Authenticated identity | holds a valid token with some grants |
+| Database-file thief | reads (or writes) the SQLite file or a backup, not the key file |
+| Host compromise (root) | everything: **out of scope** — a secrets manager on a compromised host cannot protect what it serves |
+| Operator mistake | wrong grant, accidental revoke, lost key |
+
+## Threats and mitigations
+
+| # | Threat | Mitigation | Enforced by |
+|---|---|---|---|
+| T1 | Token theft from the DB | only SHA-256 digests stored; tokens 256-bit random | `store` tests: no token text in DB |
+| T2 | Token brute force | 256-bit tokens make guessing infeasible; failed auth is audited (rate limiting **planned**) | — |
+| T3 | Authorization bypass (path tricks: `..`, `//`, case, encoding) | strict path grammar validated before any lookup; patterns match on segments, not substrings | `model` + `policy` property tests |
+| T4 | Existence oracle | unknown and forbidden secrets both return `404` to identities lacking `list` | API test |
+| T5 | Privilege escalation via grants | only `admin` may create identities, tokens for others, or grants | API test |
+| T6 | Plaintext at rest | envelope encryption; DB never receives plaintext | test scans DB bytes for the value |
+| T7 | Ciphertext swapping between secrets/versions | AAD binds path + version + key id | `crypto` test |
+| T8 | DB-file thief reads values | needs master key, which is a separate file | design; operations doc |
+| T9 | Audit tampering by a DB writer | HMAC chain keyed from master key; `audit verify` | `audit` tests (edit, delete, reorder) |
+| T10 | Audit tail truncation | detectable only against an exported anchor (`audit verify --expect-seq`) | documented limitation |
+| T11 | Secret leakage via logs/errors/metadata | values only in the `:value` response; `Debug` of secret types redacted; error messages fixed strings | test: value absent from logs, audit, errors, metadata |
+| T12 | Network eavesdropping | TLS (rustls); plain HTTP refused on non-loopback addresses | server config test |
+| T13 | Old credential stays valid after rotation | revocation gated on adoption; fetches of revoked versions audited as failures | rotation tests |
+| T14 | Concurrent rotations corrupt state | partial unique index: one open rotation per secret; one current version | concurrency test |
+| T15 | Replay of a captured request | TLS prevents capture; operations are idempotent or state-checked | — |
+| T16 | Backups expose plaintext | backup = SQLite copy of sealed data; key not included | backup test |
+| T17 | Lost master key | unrecoverable by design; operations doc requires an offline key backup | documented |
+| T18 | Memory disclosure | DEKs and plaintext buffers zeroized after use (best effort; Rust cannot guarantee no copies) | — |
+
+## Security invariants (tested)
+
+1. Plaintext values never appear in logs, audit events, error bodies, metadata responses or the database file.
+2. Tokens never appear in logs, audit events or the database file.
+3. Every value fetch requires a valid token and an `allowed` decision from `policy::authorize`.
+4. Sealed data opens only with the right key and the right (path, version) binding.
+5. Every state-changing operation and every denied access produces exactly one audit event.
+6. The audit chain verifies after any sequence of operations and fails after any modification.
+7. There is never more than one `current` version or one open rotation per secret.

@@ -1,0 +1,174 @@
+//! Tamper-evident audit log (ADR-007). Events are appended inside the caller's transaction, so an operation and its
+//! event commit together. Callers must never put values, keys or tokens in `detail`.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::crypto::{Keyring, hex};
+use crate::error::Result;
+use crate::model::{AuditEvent, Timestamp};
+
+/// The bytes covered by the MAC. `serde_json::Map` is ordered by key, so `detail` serializes canonically.
+fn message(seq: i64, at: Timestamp, actor: &str, action: &str, target: &str, outcome: &str, detail: &Value) -> Vec<u8> {
+    serde_json::to_vec(&json!([seq, at, actor, action, target, outcome, detail])).expect("JSON values serialize")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn append(
+    conn: &Connection,
+    keys: &Keyring,
+    at: Timestamp,
+    actor: &str,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    detail: Value,
+) -> Result<i64> {
+    let (prev_seq, prev_mac): (i64, Vec<u8>) = conn
+        .query_row("SELECT seq, mac FROM audit ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .unwrap_or((0, Vec::new()));
+    let seq = prev_seq + 1;
+    let (key_id, mac) = keys.audit_mac(&prev_mac, &message(seq, at, actor, action, target, outcome, &detail));
+    conn.execute(
+        "INSERT INTO audit (seq, at, actor, action, target, outcome, detail, key_id, mac)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![seq, at, actor, action, target, outcome, detail.to_string(), key_id, mac],
+    )?;
+    Ok(seq)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Verification {
+    pub ok: bool,
+    pub events: i64,
+    pub head_seq: i64,
+    /// Export this with `head_seq`: it is the anchor that makes tail truncation detectable later.
+    pub head_mac: String,
+    pub first_failure: Option<i64>,
+    pub problem: Option<String>,
+}
+
+/// Recomputes the whole chain. Detects edited, inserted, deleted-in-the-middle and reordered events.
+/// `expect_seq`: a previously exported head; a shorter log means the tail was truncated.
+pub fn verify(conn: &Connection, keys: &Keyring, expect_seq: Option<i64>) -> Result<Verification> {
+    let mut st =
+        conn.prepare("SELECT seq, at, actor, action, target, outcome, detail, key_id, mac FROM audit ORDER BY seq")?;
+    let mut rows = st.query([])?;
+    let mut prev: Vec<u8> = Vec::new();
+    let mut expected = 1;
+    let fail = |seq: i64, why: &str| (Some(seq), Some(why.to_owned()));
+    let mut failure = (None, None);
+    while let Some(r) = rows.next()? {
+        let seq: i64 = r.get(0)?;
+        let detail: String = r.get(6)?;
+        let key_id: String = r.get(7)?;
+        let mac: Vec<u8> = r.get(8)?;
+        if seq != expected {
+            failure = fail(expected, "missing or reordered event");
+            break;
+        }
+        let detail: Value = match serde_json::from_str(&detail) {
+            Ok(v) => v,
+            Err(_) => {
+                failure = fail(seq, "detail is not valid JSON");
+                break;
+            }
+        };
+        let msg = message(
+            seq,
+            r.get(1)?,
+            &r.get::<_, String>(2)?,
+            &r.get::<_, String>(3)?,
+            &r.get::<_, String>(4)?,
+            &r.get::<_, String>(5)?,
+            &detail,
+        );
+        if !keys.audit_mac_matches(&key_id, &prev, &msg, &mac) {
+            failure = fail(seq, "MAC mismatch: the event or its predecessor was modified");
+            break;
+        }
+        prev = mac;
+        expected += 1;
+    }
+    let head_seq = expected - 1;
+    if failure.0.is_none()
+        && let Some(e) = expect_seq
+        && head_seq < e
+    {
+        failure = (
+            Some(head_seq + 1),
+            Some(format!(
+                "log ends at {head_seq}, anchor expects at least {e}: truncated"
+            )),
+        );
+    }
+    Ok(Verification {
+        ok: failure.0.is_none(),
+        events: head_seq,
+        head_seq,
+        head_mac: hex(&prev),
+        first_failure: failure.0,
+        problem: failure.1,
+    })
+}
+
+pub fn list(conn: &Connection, after: i64, limit: i64, target_prefix: Option<&str>) -> Result<Vec<AuditEvent>> {
+    let mut st = conn.prepare_cached(
+        "SELECT seq, at, actor, action, target, outcome, detail FROM audit
+         WHERE seq > ?1 AND (?3 IS NULL OR target = ?3 OR target LIKE ?3 || '/%' ESCAPE '\\')
+         ORDER BY seq LIMIT ?2",
+    )?;
+    let prefix = target_prefix.map(|p| p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let rows = st.query_map(params![after, limit, prefix], |r| {
+        let detail: String = r.get(6)?;
+        Ok(AuditEvent {
+            seq: r.get(0)?,
+            at: r.get(1)?,
+            actor: r.get(2)?,
+            action: r.get(3)?,
+            target: r.get(4)?,
+            outcome: r.get(5)?,
+            detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Checks only the newest event: cheap, run at every open. A wrong master key fails here first.
+pub fn verify_head(conn: &Connection, keys: &Keyring) -> Result<bool> {
+    let mut st = conn.prepare(
+        "SELECT seq, at, actor, action, target, outcome, detail, key_id, mac FROM audit ORDER BY seq DESC LIMIT 2",
+    )?;
+    let rows: Vec<_> = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                [
+                    r.get::<_, String>(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ],
+                r.get::<_, Vec<u8>>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some((seq, at, [actor, action, target, outcome, detail, key_id], mac)) = rows.first() else {
+        return Ok(true);
+    };
+    let prev = rows.get(1).map(|r| r.3.clone()).unwrap_or_default();
+    let detail: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+    Ok(keys.audit_mac_matches(
+        key_id,
+        &prev,
+        &message(*seq, *at, actor, action, target, outcome, &detail),
+        mac,
+    ))
+}

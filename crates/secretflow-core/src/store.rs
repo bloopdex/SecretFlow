@@ -1,0 +1,395 @@
+//! SQLite persistence (ADR-004): connection setup, numbered migrations and row mapping. The store never sees
+//! plaintext values; it receives `Sealed` blobs from `crypto`.
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::path::Path;
+
+use crate::crypto::Sealed;
+use crate::error::{Error, Result};
+use crate::model::*;
+
+/// Each entry upgrades the schema by one version; `PRAGMA user_version` records how many have been applied.
+/// Never edit a released migration: append a new one.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE identities (
+    name        TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    disabled    INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+) STRICT;
+CREATE TABLE tokens (
+    id          INTEGER PRIMARY KEY,
+    identity    TEXT NOT NULL REFERENCES identities(name),
+    digest      TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER,
+    revoked     INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE grants (
+    id          INTEGER PRIMARY KEY,
+    identity    TEXT NOT NULL REFERENCES identities(name),
+    actions     TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    environment TEXT,
+    expires_at  INTEGER,
+    created_by  TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+) STRICT;
+CREATE INDEX grants_identity ON grants(identity);
+CREATE TABLE secrets (
+    path         TEXT PRIMARY KEY,
+    environment  TEXT NOT NULL,
+    description  TEXT NOT NULL,
+    owner        TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    max_age_days INTEGER,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+) STRICT;
+CREATE TABLE versions (
+    path        TEXT NOT NULL REFERENCES secrets(path),
+    number      INTEGER NOT NULL,
+    state       TEXT NOT NULL,
+    key_id      TEXT NOT NULL,
+    dek         BLOB NOT NULL,
+    value       BLOB NOT NULL,
+    created_by  TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER,
+    PRIMARY KEY (path, number)
+) STRICT;
+CREATE UNIQUE INDEX versions_one_current ON versions(path) WHERE state = 'current';
+CREATE TABLE consumers (
+    path                 TEXT NOT NULL REFERENCES secrets(path),
+    identity             TEXT NOT NULL REFERENCES identities(name),
+    explicit             INTEGER NOT NULL,
+    last_fetched_version INTEGER,
+    last_fetched_at      INTEGER,
+    last_acked_version   INTEGER,
+    last_acked_at        INTEGER,
+    PRIMARY KEY (path, identity)
+) STRICT;
+CREATE TABLE rotations (
+    id              INTEGER PRIMARY KEY,
+    path            TEXT NOT NULL REFERENCES secrets(path),
+    from_version    INTEGER,
+    to_version      INTEGER NOT NULL,
+    state           TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    initiated_by    TEXT NOT NULL,
+    idempotency_key TEXT,
+    forced          INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX rotations_one_open ON rotations(path) WHERE state IN ('staged', 'adopting', 'adopted');
+CREATE UNIQUE INDEX rotations_idempotency ON rotations(path, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE TABLE audit (
+    seq     INTEGER PRIMARY KEY,
+    at      INTEGER NOT NULL,
+    actor   TEXT NOT NULL,
+    action  TEXT NOT NULL,
+    target  TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail  TEXT NOT NULL,
+    key_id  TEXT NOT NULL,
+    mac     BLOB NOT NULL
+) STRICT;
+"#];
+
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+pub fn open(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    // Overwrite deleted content so revoked-and-deleted sealed blobs do not linger in free pages.
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    Ok(())
+}
+
+pub fn schema_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+}
+
+/// Applies pending migrations in one transaction. Refuses a database written by a newer SecretFlow.
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    let current = schema_version(conn)?;
+    if current > SCHEMA_VERSION {
+        return Err(Error::conflict(
+            "schema_too_new",
+            format!(
+                "database schema {current} is newer than this binary supports ({SCHEMA_VERSION}); upgrade SecretFlow"
+            ),
+        ));
+    }
+    let tx = conn.transaction()?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn identity(conn: &Connection, name: &str) -> Result<Option<Identity>> {
+    Ok(conn
+        .query_row(
+            "SELECT name, kind, disabled, created_at FROM identities WHERE name = ?1",
+            [name],
+            map_identity,
+        )
+        .optional()?)
+}
+
+pub fn map_identity(r: &Row) -> rusqlite::Result<Identity> {
+    Ok(Identity {
+        name: r.get(0)?,
+        kind: parse_col(r, 1, IdentityKind::parse)?,
+        disabled: r.get(2)?,
+        created_at: r.get(3)?,
+    })
+}
+
+pub fn grants_of(conn: &Connection, identity: &str) -> Result<Vec<Grant>> {
+    let mut st = conn.prepare_cached(
+        "SELECT id, identity, actions, path, environment, expires_at FROM grants WHERE identity = ?1 ORDER BY id",
+    )?;
+    let rows = st.query_map([identity], map_grant)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn map_grant(r: &Row) -> rusqlite::Result<Grant> {
+    let actions: String = r.get(2)?;
+    Ok(Grant {
+        id: r.get(0)?,
+        identity: r.get(1)?,
+        actions: actions
+            .split(',')
+            .map(Action::parse)
+            .collect::<Result<_>>()
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into()))?,
+        path: r.get(3)?,
+        environment: r.get(4)?,
+        expires_at: r.get(5)?,
+    })
+}
+
+const SECRET_COLS: &str = "s.path, s.environment, s.description, s.owner, s.state, s.max_age_days, \
+     (SELECT number FROM versions v WHERE v.path = s.path AND v.state = 'current'), s.created_at, s.updated_at";
+
+pub fn secret(conn: &Connection, path: &str) -> Result<Option<Secret>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {SECRET_COLS} FROM secrets s WHERE s.path = ?1"),
+            [path],
+            map_secret,
+        )
+        .optional()?)
+}
+
+pub fn all_secrets(conn: &Connection) -> Result<Vec<Secret>> {
+    let mut st = conn.prepare_cached(&format!("SELECT {SECRET_COLS} FROM secrets s ORDER BY s.path"))?;
+    let rows = st.query_map([], map_secret)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn map_secret(r: &Row) -> rusqlite::Result<Secret> {
+    Ok(Secret {
+        path: parse_col(r, 0, SecretPath::parse)?,
+        environment: r.get(1)?,
+        description: r.get(2)?,
+        owner: r.get(3)?,
+        state: parse_col(r, 4, SecretState::parse)?,
+        max_age_days: r.get(5)?,
+        current_version: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+pub fn versions(conn: &Connection, path: &str) -> Result<Vec<Version>> {
+    let mut st = conn.prepare_cached(
+        "SELECT number, state, created_by, created_at, expires_at FROM versions WHERE path = ?1 ORDER BY number DESC",
+    )?;
+    let rows = st.query_map([path], |r| {
+        Ok(Version {
+            number: r.get(0)?,
+            state: parse_col(r, 1, VersionState::parse)?,
+            created_by: r.get(2)?,
+            created_at: r.get(3)?,
+            expires_at: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn version_sealed(conn: &Connection, path: &str, number: i64) -> Result<Option<(VersionState, Sealed)>> {
+    Ok(conn
+        .query_row(
+            "SELECT state, key_id, dek, value FROM versions WHERE path = ?1 AND number = ?2",
+            params![path, number],
+            |r| {
+                Ok((
+                    parse_col(r, 0, VersionState::parse)?,
+                    Sealed {
+                        key_id: r.get(1)?,
+                        dek: r.get(2)?,
+                        value: r.get(3)?,
+                    },
+                ))
+            },
+        )
+        .optional()?)
+}
+
+#[allow(clippy::too_many_arguments)] // one column each; a struct would only be built to be unpacked here
+pub fn insert_version(
+    conn: &Connection,
+    path: &str,
+    number: i64,
+    state: VersionState,
+    sealed: &Sealed,
+    by: &str,
+    now: Timestamp,
+    expires_at: Option<Timestamp>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO versions (path, number, state, key_id, dek, value, created_by, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            path,
+            number,
+            state.as_str(),
+            sealed.key_id,
+            sealed.dek,
+            sealed.value,
+            by,
+            now,
+            expires_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn set_version_state(conn: &Connection, path: &str, number: i64, state: VersionState) -> Result<()> {
+    conn.execute(
+        "UPDATE versions SET state = ?3 WHERE path = ?1 AND number = ?2",
+        params![path, number, state.as_str()],
+    )?;
+    Ok(())
+}
+
+pub fn consumers(conn: &Connection, path: &str) -> Result<Vec<Consumer>> {
+    let mut st = conn.prepare_cached(
+        "SELECT identity, explicit, last_fetched_version, last_fetched_at, last_acked_version, last_acked_at
+         FROM consumers WHERE path = ?1 ORDER BY identity",
+    )?;
+    let rows = st.query_map([path], |r| {
+        Ok(Consumer {
+            identity: r.get(0)?,
+            explicit: r.get(1)?,
+            last_fetched_version: r.get(2)?,
+            last_fetched_at: r.get(3)?,
+            last_acked_version: r.get(4)?,
+            last_acked_at: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+const ROTATION_COLS: &str =
+    "id, path, from_version, to_version, state, reason, initiated_by, created_at, updated_at, forced";
+
+pub fn open_rotation(conn: &Connection, path: &str) -> Result<Option<Rotation>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {ROTATION_COLS} FROM rotations WHERE path = ?1 AND state IN ('staged', 'adopting', 'adopted')"
+            ),
+            [path],
+            map_rotation,
+        )
+        .optional()?)
+}
+
+pub fn rotation_by_key(conn: &Connection, path: &str, key: &str) -> Result<Option<Rotation>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ROTATION_COLS} FROM rotations WHERE path = ?1 AND idempotency_key = ?2"),
+            [path, key],
+            map_rotation,
+        )
+        .optional()?)
+}
+
+pub fn rotation(conn: &Connection, id: i64) -> Result<Option<Rotation>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {ROTATION_COLS} FROM rotations WHERE id = ?1"),
+            [id],
+            map_rotation,
+        )
+        .optional()?)
+}
+
+pub fn rotations(conn: &Connection, path: Option<&str>, limit: i64) -> Result<Vec<Rotation>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {ROTATION_COLS} FROM rotations WHERE ?1 IS NULL OR path = ?1 ORDER BY id DESC LIMIT ?2"
+    ))?;
+    let rows = st.query_map(params![path, limit], map_rotation)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn map_rotation(r: &Row) -> rusqlite::Result<Rotation> {
+    Ok(Rotation {
+        id: r.get(0)?,
+        path: parse_col(r, 1, SecretPath::parse)?,
+        from_version: r.get(2)?,
+        to_version: r.get(3)?,
+        state: parse_col(r, 4, RotationState::parse)?,
+        reason: r.get(5)?,
+        initiated_by: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        forced: r.get(9)?,
+    })
+}
+
+pub fn set_rotation_state(conn: &Connection, id: i64, state: RotationState, now: Timestamp) -> Result<()> {
+    conn.execute(
+        "UPDATE rotations SET state = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, state.as_str(), now],
+    )?;
+    Ok(())
+}
+
+fn parse_col<T>(r: &Row, i: usize, f: impl Fn(&str) -> Result<T>) -> rusqlite::Result<T> {
+    let s: String = r.get(i)?;
+    f(&s).map_err(|e| rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, e.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_apply_once_and_refuse_newer_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sf.db");
+        let mut c = open(&p).unwrap();
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(schema_version(&c).unwrap(), SCHEMA_VERSION);
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        assert_eq!(migrate(&mut c).unwrap_err().code, "schema_too_new");
+    }
+}

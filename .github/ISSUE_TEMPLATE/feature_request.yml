@@ -1,0 +1,11 @@
+name: Feature request
+description: A capability SecretFlow should have
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes: { label: The problem, description: What breaks or is hard today? }
+    validations: { required: true }
+  - type: textarea
+    id: proposal
+    attributes: { label: Proposal }

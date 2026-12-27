@@ -1,0 +1,70 @@
+# Roadmap and phase tracking
+
+Status is evidence-based: a phase is DONE only when its Definition of Done is checked against the repository.
+Versions are milestones, not promises: a major version is cut only at a real compatibility boundary.
+
+| Phase | Name | Status |
+|---|---|---|
+| 0 | Research and feasibility | **DONE** 2026-12-27 — `docs/research/phase-0-research.md` |
+| 1 | Domain and product design | **DONE** 2026-12-27 — `docs/design.md` |
+| 2 | Architecture | **DONE** 2026-12-27 — `docs/architecture.md`, threat model, ADR-001…008 |
+| 3 | Foundation | **DONE** locally 2026-12-27; hosted CI result pending |
+| 4 | Core MVP | **DONE** 2026-12-27 (see DoD) |
+| 5 | Lifecycle management | **IN PROGRESS** — registry, rotation, acknowledgement, revocation, expiry reporting exist; remaining below |
+| 6 | Advanced capabilities | TODO |
+| 7 | Web dashboard | TODO |
+| 8 | Security and reliability hardening | TODO |
+| 9 | Testing and performance | TODO |
+| 10 | Release 1.0.0 | TODO |
+| 11–13 | Evolution 2.0 / 3.0 / 4.0 | TODO |
+
+## Phase 3 — Foundation: Definition of Done
+
+- [x] Cargo workspace (core + binary), `rust-toolchain.toml`, `rustfmt.toml`, lockfile
+- [x] CI: fmt, clippy `-D warnings`, tests on three OSes, cargo-deny, gitleaks, CodeQL
+- [x] Error model (`error.rs`), structured JSON logs, health endpoint, configuration via flags/env
+- [x] Documentation structure (`docs/`), ADRs
+- [ ] First hosted CI run green (needs the GitHub push)
+
+## Phase 4 — Core MVP: Definition of Done
+
+- [x] Envelope-encrypted, versioned storage; integrity-checked open
+- [x] Identities (user/application/service), bearer tokens with expiry and revocation
+- [x] Central policy engine, deny by default, environment and time restrictions, explainable decisions
+- [x] Secret retrieval through API and CLI; `run` (env injection) and `render` (file delivery)
+- [x] HMAC-chained audit for every operation and every denial
+- [x] End-to-end test through the real binary
+
+## Phase 5 — Lifecycle management: remaining tasks
+
+- [ ] Rotation from a provider plug-in (generate → verify new credential → promote) — the `staged` state exists for it
+- [ ] Automatic expiry policy: `max_age_days` drives a rotation-due list; optional scheduled rotation for generated values
+- [ ] `status`/posture: secrets never rotated, consumers inactive for N days, rotations stuck in `adopting` for N days
+- [ ] Consumer adoption deadline per rotation, with an audited timeout outcome (complete forced vs. cancel) chosen by policy
+- [ ] Crash-between-steps tests for `stage_only` + `promote` + `complete` (each step is its own transaction)
+- [ ] Master-key rotation command (`rewrap` exists in `crypto`)
+
+## Phase 6 — Advanced capabilities (candidates, each needs a justification first)
+
+- Native TLS listener (rustls) — high priority, removes the proxy requirement
+- PostgreSQL dynamic credentials with leases (create role with `VALID UNTIL`, renew, revoke) — feasibility probe first
+- Approval workflow for `revoke`/`complete --force`/grant changes on sensitive paths (two-person rule)
+- Agent: a sidecar that keeps a file/env in sync and acknowledges automatically
+- SDK: a small Rust crate and a TypeScript client over the documented API
+- OIDC workload identity exchange (GitHub Actions, Kubernetes service-account tokens) for 3.x
+
+## Phase 7 — Dashboard
+
+Operational views over the real API only (no mock data): overview/posture, inventory, secret detail with versions and
+consumers, rotation board with adoption, identities and grants with access explanations, audit with chain status.
+Never shows values by default.
+
+## Phases 8–10
+
+Security review against the threat model; fuzzing of request parsing; fault injection; benchmarks (fetch latency and
+throughput, encryption overhead, rotation duration, startup); release packaging; 1.0.0 when all of the above hold.
+
+## Next concrete task
+
+Push to GitHub and get the first hosted CI run green; then native TLS (Phase 6 item promoted for security), then the
+remaining Phase 5 tasks.
