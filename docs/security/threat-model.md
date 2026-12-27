@@ -37,13 +37,13 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | T12 | Network eavesdropping, including record-now-decrypt-later | native TLS (rustls, aws-lc-rs, X25519MLKEM768 preferred, ADR-009); server refuses plain HTTP off loopback; CLI refuses to send a token over plain HTTP off loopback | `e2e::native_tls_and_plain_http_refusal`, `server`/`client` unit tests |
 | T13 | Old credential stays valid after rotation | revocation gated on adoption; fetches of revoked versions audited as failures | `revocation_waits_for_every_consumer_to_adopt`, `forced_completion_*` |
 | T13b | Rotation stalls on a missing consumer; old credential lives on unnoticed | adoption deadline → `overdue_rotation` finding and one audited `rotation.deadline_passed` (ADR-010) | `adoption_deadline_*` test |
-| T20 | One compromised or mistaken identity revokes a production secret or forces a rotation | protected secrets need a second identity's approval; break-glass limited to admins, reason required, audited before it runs (ADR-011) | `protected_secrets_*` test, e2e |
+| T20 | One compromised or mistaken identity revokes a production secret, forces, cancels or strands a rotation | protected secrets need a second identity's approval (revoke, forced completion, cancelling a promoted rotation, removing a consumer, unprotect), bound to the rotation it was asked for; break-glass limited to admins, reason required, audited before it runs (ADR-011) | `protected_secrets_*`, `approvals_cover_*`, e2e |
 | T21 | Script injection in the dashboard steals the operator's token | data rendered with textContent only (guard test), CSP without inline code or foreign origins, no framing, token in per-tab session storage | dashboard guard test, e2e CSP check |
 | T14 | Concurrent rotations corrupt state | partial unique index: one open rotation per secret; one current version | concurrency test |
 | T15 | Replay of a captured request | TLS prevents capture; operations are idempotent or state-checked | — |
 | T16 | Backups expose plaintext | backup = SQLite copy of sealed data; key not included; owner-only file on Unix | `emergency_revocation_and_backup_restore` |
 | T17 | Lost master key | unrecoverable by design; operations doc requires an offline key backup | documented |
-| T19 | Master key possibly copied (staff change, host incident) | `server rotate-master-key`: verifies the audit chain, re-wraps all data keys, re-chains the audit log, atomically | `master_key_rotation_*` tests, e2e |
+| T19 | Master key possibly copied (staff change, host incident) | `server rotate-master-key`: verifies the audit chain, re-wraps all data keys, re-seals token rows, re-chains the audit log, atomically | `master_key_rotation_*` tests, e2e |
 | T18 | Memory disclosure | DEKs and plaintext buffers zeroized after use (best effort; Rust cannot guarantee no copies) | — |
 
 ## Security invariants (tested)
