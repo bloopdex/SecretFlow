@@ -58,6 +58,9 @@ there is no compatibility promise.
 - `HTTP://` (any case) counts as plain HTTP for the SDKs' token-over-HTTP refusal.
 - The dashboard checks secret paths in links, so a crafted `#/secret/a%3Avalue` cannot turn into a value read.
 - `Debug` output of new values, created tokens and CLI profiles is redacted.
+- Token rows carry an HMAC under a master-key-derived key, so a database-file writer cannot plant a token or extend,
+  re-assign or un-revoke one; `server check` reports failing rows. Existing tokens are sealed on upgrade (schema 5).
+  `server issue-token` issues a recovery token offline with the master key.
 - `audit verify --expect-mac` checks the anchor's MAC too, so a tail truncated and regrown past the anchor is caught.
 - Identity names `system` and `anonymous` are reserved (they are audit actors).
 - Approving an approval on a secret you cannot see, and revoking another identity's token without admin, answer

@@ -23,6 +23,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | # | Threat | Mitigation | Enforced by |
 |---|---|---|---|
 | T1 | Token theft from the DB | only SHA-256 digests stored; tokens 256-bit random | `store` tests: no token text in DB |
+| T1b | A DB-file writer plants or extends a token | token rows carry an HMAC under a master-key-derived key (ADR-005); failing rows refused and reported by `server check` | `a_database_writer_cannot_plant_or_alter_tokens` |
 | T2 | Token brute force | 256-bit tokens make guessing infeasible; failed auth is audited (rate limiting **planned**) | — |
 | T3 | Authorization bypass (path tricks: `..`, `//`, case, encoding) | strict path grammar validated before any lookup; patterns match on segments, not substrings | `model` + `policy` property tests |
 | T4 | Existence oracle | unknown and forbidden secrets both return `404` to identities lacking `list` | API test |
@@ -31,7 +32,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | T7 | Ciphertext swapping between secrets/versions | AAD binds path + version + key id | `crypto` test |
 | T8 | DB-file thief reads values | needs master key, which is a separate file | design; operations doc |
 | T9 | Audit tampering by a DB writer | HMAC chain keyed from master key; `audit verify` | `audit` tests (edit, delete, reorder) |
-| T10 | Audit tail truncation | detectable only against an exported anchor (`audit verify --expect-seq`) | documented limitation |
+| T10 | Audit tail truncation | detectable only against an exported anchor (`audit verify --expect-seq --expect-mac`), including truncate-and-regrow | `audit_chain_detects_tampering_and_wrong_keys` |
 | T11 | Secret leakage via logs/errors/metadata | values only in the `:value` response; `Debug` of secret types redacted; error messages fixed strings | test: value absent from logs, audit, errors, metadata |
 | T12 | Network eavesdropping, including record-now-decrypt-later | native TLS (rustls, aws-lc-rs, X25519MLKEM768 preferred, ADR-009); server refuses plain HTTP off loopback; CLI refuses to send a token over plain HTTP off loopback | `e2e::native_tls_and_plain_http_refusal`, `server`/`client` unit tests |
 | T13 | Old credential stays valid after rotation | revocation gated on adoption; fetches of revoked versions audited as failures | rotation tests |

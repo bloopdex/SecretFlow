@@ -14,6 +14,7 @@ Current as of the unreleased 0.1 line. Each item says what would change it.
 | Consumers that never fetch and are not registered are invisible | Revocation cannot wait for them | `consumer add`; documented |
 | No rate limiting on authentication failures | Failed attempts are audited, not throttled (tokens are 256-bit, so guessing is infeasible; the audit log can grow) | Per-source throttling |
 | Audit tail truncation detectable only against an exported anchor | ADR-007 | Signed external anchors |
+| Grants and identities carry no MAC; a token row can be rolled back to an older sealed copy | A DB-file writer with any valid token can widen its grants or undo a revocation | Keep the DB writable only by the server user; MAC the authorization tables (evolution) |
 | Values are UTF-8 strings ≤ 64 KiB | Binary keys must be base64-encoded by the user | Binary values |
 | No dynamic credentials, OIDC workload identity | Static secrets and bearer tokens only | 2.x/3.x, docs/roadmap.md |
 | Creating a secret answers `secret_exists` for an existing path | An identity with `write` but not `list` on a path learns the path is taken | Inherent to create; grant `write` where `list` is acceptable |

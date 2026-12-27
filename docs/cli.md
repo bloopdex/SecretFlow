@@ -24,7 +24,8 @@ revoked · `5` conflict (rotation in progress, adoption incomplete, file exists)
 secretflow server init    [--data-dir D] [--master-key-file K] [--admin NAME]   # prints the admin token once
 secretflow server run     [--data-dir D] [--listen ADDR] [--tls-cert C --tls-key K | --behind-tls-proxy]
 secretflow server backup  [--data-dir D] --out FILE        # sealed copy, no key
-secretflow server check   [--data-dir D]                   # open every version, verify the audit chain
+secretflow server check   [--data-dir D]                   # open every version, verify the audit chain and token MACs
+secretflow server issue-token IDENTITY [--ttl-seconds N] [--data-dir D]   # offline recovery token, server stopped
 secretflow server rotate-master-key [--data-dir D] [--master-key-file OLD] --new-master-key-file NEW   # server stopped
 
 secretflow login [--url URL] [--profile NAME]              # token from SECRETFLOW_TOKEN or stdin

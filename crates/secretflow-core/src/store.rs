@@ -121,6 +121,9 @@ CREATE TABLE approvals (
     r#"
 ALTER TABLE approvals ADD COLUMN rotation_id INTEGER;
 "#,
+    r#"
+ALTER TABLE tokens ADD COLUMN mac BLOB;
+"#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -146,7 +149,8 @@ pub fn schema_version(conn: &Connection) -> Result<i64> {
 }
 
 /// Applies pending migrations in one transaction. Refuses a database written by a newer SecretFlow.
-pub fn migrate(conn: &mut Connection) -> Result<()> {
+/// Returns the schema version the database had before.
+pub fn migrate(conn: &mut Connection) -> Result<i64> {
     let current = schema_version(conn)?;
     if current > SCHEMA_VERSION {
         return Err(Error::conflict(
@@ -162,7 +166,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(current)
 }
 
 pub fn identity(conn: &Connection, name: &str) -> Result<Option<Identity>> {

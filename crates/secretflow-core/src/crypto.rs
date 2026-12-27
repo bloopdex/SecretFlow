@@ -104,6 +104,8 @@ pub struct Keyring {
     keks: Vec<(String, Zeroizing<[u8; KEY_LEN]>)>,
     /// Audit MAC keys, by the same key id: events written under an older master key still verify.
     audit_keys: Vec<Zeroizing<[u8; KEY_LEN]>>,
+    /// Token row MAC keys, active first.
+    token_keys: Vec<Zeroizing<[u8; KEY_LEN]>>,
 }
 
 impl fmt::Debug for Keyring {
@@ -137,6 +139,7 @@ impl Keyring {
                 })
                 .collect(),
             audit_keys: all.iter().map(|m| derive(m, "secretflow/audit/v1")).collect(),
+            token_keys: all.iter().map(|m| derive(m, "secretflow/token/v1")).collect(),
         }
     }
 
@@ -205,6 +208,19 @@ impl Keyring {
         (id, mac.finalize().into_bytes().to_vec())
     }
 
+    /// HMAC-SHA256 of a token row with the active token key: a database writer without the master key cannot add a
+    /// token or change whose it is, when it expires or whether it is revoked.
+    pub fn token_mac(&self, row: &str) -> Vec<u8> {
+        token_hmac(&*self.token_keys[0], row).finalize().into_bytes().to_vec()
+    }
+
+    /// Constant-time check against every loaded key (an older one during master-key rotation).
+    pub fn token_mac_matches(&self, row: &str, mac: &[u8]) -> bool {
+        self.token_keys
+            .iter()
+            .any(|k| token_hmac(&**k, row).verify_slice(mac).is_ok())
+    }
+
     /// Constant-time check. False for an unknown key id.
     pub fn audit_mac_matches(&self, key_id: &str, prev: &[u8], message: &[u8], mac: &[u8]) -> bool {
         self.audit_hmac(key_id, prev, message)
@@ -260,6 +276,12 @@ fn aead_open(key: &[u8; KEY_LEN], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing
         )
         .map(Zeroizing::new)
         .map_err(|_| Error::integrity("sealed data failed authentication (wrong key, binding or corruption)"))
+}
+
+fn token_hmac(key: &[u8], row: &str) -> Hmac<Sha256> {
+    let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+    m.update(row.as_bytes());
+    m
 }
 
 /// A new bearer token and the digest to store (ADR-005).
@@ -349,6 +371,15 @@ mod tests {
         assert!(MasterKey::decode("nope").is_err());
         assert!(MasterKey::decode("secretflow-master-key-v1:AAAA").is_err());
         assert_eq!(format!("{k:?}"), "MasterKey(<redacted>)");
+    }
+
+    #[test]
+    fn token_mac_binds_the_row_to_the_master_key() {
+        let r = ring();
+        let m = r.token_mac("token/v1\n1\nalice");
+        assert!(r.token_mac_matches("token/v1\n1\nalice", &m));
+        assert!(!r.token_mac_matches("token/v1\n1\nmallory", &m));
+        assert!(!Keyring::new(&MasterKey::generate(), &[]).token_mac_matches("token/v1\n1\nalice", &m));
     }
 
     #[test]

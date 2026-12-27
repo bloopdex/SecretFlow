@@ -858,6 +858,62 @@ fn tokens_cannot_outlive_their_issuer_or_probe_other_identities() {
 }
 
 #[test]
+fn a_database_writer_cannot_plant_or_alter_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sf.db");
+    let mk = MasterKey::generate();
+    let (mut svc, root) = Service::init(&db, Keyring::new(&mk, &[]), "root").unwrap();
+    let admin = svc.authenticate(&root.token).unwrap();
+    let short = svc.create_token(&admin, "root", Some(60), "short").unwrap();
+    let revoked = svc.create_token(&admin, "root", None, "revoked").unwrap();
+    svc.revoke_token(&admin, revoked.id).unwrap();
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    let sql = |s: &str| raw.execute_batch(s).unwrap();
+
+    // A planted row (the digest of a token the writer chose), even with another row's MAC copied over.
+    let planted = "sft_planted-by-a-database-writer";
+    let digest = secretflow_core::crypto::token_digest(planted);
+    raw.execute(
+        "INSERT INTO tokens (identity, digest, description, created_at, mac)
+         SELECT 'root', ?1, 'x', 0, mac FROM tokens WHERE id = ?2",
+        rusqlite::params![digest, root.id],
+    )
+    .unwrap();
+    assert_eq!(svc.authenticate(planted).unwrap_err().code, "unauthenticated");
+    // Extending a token, or un-revoking one.
+    sql(&format!("UPDATE tokens SET expires_at = NULL WHERE id = {}", short.id));
+    assert_eq!(svc.authenticate(&short.token).unwrap_err().code, "unauthenticated");
+    sql(&format!("UPDATE tokens SET revoked = 0 WHERE id = {}", revoked.id));
+    assert_eq!(svc.authenticate(&revoked.token).unwrap_err().code, "unauthenticated");
+    assert!(svc.authenticate(&root.token).is_ok());
+    drop(svc);
+
+    // Upgrading from schema 4 seals existing tokens once; replaying the upgrade does not seal a planted row.
+    let downgrade = "ALTER TABLE tokens DROP COLUMN mac; PRAGMA user_version = 4;";
+    sql(&format!("DELETE FROM tokens WHERE digest = '{digest}'; {downgrade}"));
+    let mut svc = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
+    assert!(svc.authenticate(&root.token).is_ok(), "tokens survive the upgrade");
+    drop(svc);
+    // A fresh connection: the first one's cached schema predates the upgrade.
+    rusqlite::Connection::open(&db).unwrap().execute_batch(&format!(
+        "{downgrade} INSERT INTO tokens (identity, digest, description, created_at) VALUES ('root', '{digest}', 'x', 0);"
+    ))
+    .unwrap();
+    let mut svc = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
+    assert_eq!(svc.authenticate(planted).unwrap_err().code, "unauthenticated");
+    // Wiping the MACs locks everyone out (fail closed); the check names the rows; offline recovery gets back in.
+    assert_eq!(svc.authenticate(&root.token).unwrap_err().code, "unauthenticated");
+    let report = svc.check_integrity().unwrap();
+    assert!(
+        !report.ok && report.tokens_failed.len() == 4,
+        "{:?}",
+        report.tokens_failed
+    );
+    let fresh = svc.recovery_token("root", Some(3600)).unwrap();
+    assert!(svc.authenticate(&fresh.token).is_ok());
+}
+
+#[test]
 fn corrupted_storage_fails_closed_and_is_reported() {
     let mut e = Env::new();
     e.create("db/main", VALUE);
@@ -983,6 +1039,7 @@ fn master_key_rotation_rewraps_rechains_and_retires_the_old_key() {
     let old = MasterKey::decode(&e.key).unwrap();
     let new = MasterKey::generate();
     let new_text = new.encode().to_string();
+    let tok = e.svc.create_token(&e.admin, "root", None, "survives").unwrap();
     let anchor = e.svc.audit_verify(&e.admin, None, None).unwrap().head_seq;
     drop(e.svc);
 
@@ -998,6 +1055,10 @@ fn master_key_rotation_rewraps_rechains_and_retires_the_old_key() {
     );
     let mut svc = Service::open(&e.db, Keyring::new(&MasterKey::decode(&new_text).unwrap(), &[])).unwrap();
     assert!(svc.check_integrity().unwrap().ok);
+    assert!(
+        svc.authenticate(&tok.token).is_ok(),
+        "tokens are re-sealed under the new key"
+    );
     assert_eq!(*svc.fetch_value(&e.admin, "db/a", Some(1)).unwrap().value, VALUE);
     let v = svc.audit_verify(&e.admin, Some(anchor), None).unwrap();
     assert!(v.ok && v.head_seq > anchor, "{v:?}");

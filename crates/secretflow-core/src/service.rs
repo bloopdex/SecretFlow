@@ -253,7 +253,7 @@ impl Service {
             "INSERT INTO grants (identity, actions, path, created_by, created_at) VALUES (?1, 'admin', '**', 'system', ?2)",
             params![admin, now],
         )?;
-        let token = insert_token(&tx, admin, "initial admin token", None)?;
+        let token = insert_token(&tx, &svc.keys, admin, "initial admin token", None)?;
         audit::append(
             &tx,
             &svc.keys,
@@ -276,13 +276,35 @@ impl Service {
             ));
         }
         let mut conn = store::open(db)?;
-        store::migrate(&mut conn)?;
+        let before = store::migrate(&mut conn)?;
         if !audit::verify_head(&conn, &keys)? {
             return Err(Error::new(
                 Kind::Integrity,
                 "wrong_master_key",
                 "the master key does not match this database, or its newest audit event was modified",
             ));
+        }
+        // Tokens from before schema 5 had no MAC: seal them once, on the upgrade. The audit event (under the chain)
+        // keeps a database writer from repeating this to seal a planted token.
+        let sealed: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed')",
+            [],
+            |r| r.get(0),
+        )?;
+        if before < 5 && !sealed {
+            let tx = conn.transaction()?;
+            let n = seal_tokens(&tx, &keys, None, false)?;
+            audit::append(
+                &tx,
+                &keys,
+                now(),
+                "system",
+                "system.tokens_sealed",
+                "-",
+                "ok",
+                json!({"tokens": n}),
+            )?;
+            tx.commit()?;
         }
         Ok(Self {
             conn,
@@ -303,29 +325,36 @@ impl Service {
         let found = self
             .conn
             .query_row(
-                "SELECT t.id, t.identity, t.expires_at, t.revoked, i.kind, i.disabled
+                "SELECT t.id, t.identity, t.expires_at, t.revoked, i.kind, i.disabled, t.digest, t.mac
                  FROM tokens t JOIN identities i ON i.name = t.identity WHERE t.digest = ?1",
                 [crypto::token_digest(token)],
                 |r| {
-                    Ok((
+                    let row = (
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<i64>>(2)?,
                         r.get::<_, bool>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, bool>(5)?,
-                    ))
+                    );
+                    let intact = self.keys.token_mac_matches(
+                        &token_row(row.0, &row.1, &r.get::<_, String>(6)?, row.2, row.3),
+                        &r.get::<_, Option<Vec<u8>>>(7)?.unwrap_or_default(),
+                    );
+                    Ok(intact.then_some(row))
                 },
             )
             .optional()?;
         let reason = match &found {
             None => "unknown token",
-            Some((.., true, _, _)) => "token revoked",
-            Some((_, _, Some(exp), ..)) if *exp <= now => "token expired",
-            Some((.., true)) => "identity disabled",
-            Some(_) => "",
+            Some(None) => "token failed its integrity check",
+            Some(Some((.., true, _, _))) => "token revoked",
+            Some(Some((_, _, Some(exp), ..))) if *exp <= now => "token expired",
+            Some(Some((.., true))) => "identity disabled",
+            Some(Some(_)) => "",
         };
-        match found {
+        // A row that fails its MAC names no one: its identity column is not trustworthy.
+        match found.flatten() {
             Some((id, name, _, _, kind, _)) if reason.is_empty() => Ok(Principal {
                 grants: store::grants_of(&self.conn, &name)?,
                 kind: IdentityKind::parse(&kind)?,
@@ -1324,7 +1353,7 @@ impl Service {
             if store::identity(tx, identity)?.is_none() {
                 return Err(Error::not_found("identity"));
             }
-            let t = insert_token(tx, identity, description, expires_at)?;
+            let t = insert_token(tx, keys, identity, description, expires_at)?;
             audit::append(
                 tx,
                 keys,
@@ -1379,6 +1408,8 @@ impl Service {
         let actor = p.name.clone();
         self.write(p, "token.revoke", &owner, |tx, keys, now| {
             tx.execute("UPDATE tokens SET revoked = 1 WHERE id = ?1", [id])?;
+            // Sealing a revoked row unconditionally is safe: revoked tokens are refused either way.
+            seal_tokens(tx, keys, Some(id), false)?;
             audit::append(
                 tx,
                 keys,
@@ -1658,17 +1689,61 @@ impl Service {
             }
         }
         let audit = audit::verify(&self.conn, &self.keys, None, None)?;
+        let mut tokens_failed = Vec::new();
+        let mut st = self
+            .conn
+            .prepare("SELECT id, identity, digest, expires_at, revoked, mac FROM tokens ORDER BY id")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let row = token_row(
+                id,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            );
+            if !self
+                .keys
+                .token_mac_matches(&row, &r.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default())
+            {
+                tokens_failed.push(id);
+            }
+        }
         Ok(IntegrityReport {
-            ok: failed.is_empty() && audit.ok,
+            ok: failed.is_empty() && audit.ok && tokens_failed.is_empty(),
             versions_checked: checked,
             versions_failed: failed,
+            tokens_failed,
             audit,
         })
     }
 
+    /// Offline recovery (server stopped; needs the master key and the database file): a new token for an existing,
+    /// enabled identity, audited as `system`. For a lost admin token, or after token rows failed their integrity check.
+    pub fn recovery_token(&mut self, identity: &str, ttl_seconds: Option<i64>) -> Result<CreatedToken> {
+        let now = self.now();
+        let expires_at = match ttl_seconds {
+            Some(s) if s > 0 => Some(now.checked_add(s).ok_or_else(|| Error::invalid("ttl is too large"))?),
+            Some(_) => return Err(Error::invalid("ttl must be positive")),
+            None => None,
+        };
+        match store::identity(&self.conn, identity)? {
+            Some(i) if !i.disabled => {}
+            Some(_) => return Err(Error::invalid("identity is disabled")),
+            None => return Err(Error::not_found("identity")),
+        }
+        let tx = self.conn.transaction()?;
+        let t = insert_token(&tx, &self.keys, identity, "offline recovery token", expires_at)?;
+        let detail = json!({"token": t.id, "expires_at": t.expires_at, "offline": true});
+        audit::append(&tx, &self.keys, now, "system", "token.create", identity, "ok", detail)?;
+        tx.commit()?;
+        Ok(t)
+    }
+
     /// Master-key rotation (offline, server stopped). The service must be opened with `Keyring::new(new, &[old])`.
     /// In one transaction: verify the whole audit chain under the old keys (refuse if broken), re-wrap every data key
-    /// under the new KEK (values are not re-encrypted), re-chain the audit log under the new audit key, and record the
+    /// under the new KEK (values are not re-encrypted), re-seal token rows, re-chain the audit log under the new audit key, and record the
     /// rotation with the old head MAC. Afterwards only the new key opens the database; backups taken before still need
     /// the old one.
     pub fn rotate_master_key(&mut self) -> Result<RekeyReport> {
@@ -1706,6 +1781,7 @@ impl Service {
                 params![path, number, re.key_id, re.dek],
             )?;
         }
+        let tokens = seal_tokens(&tx, &self.keys, None, true)?;
         let events = audit::rechain(&tx, &self.keys)?;
         audit::append(
             &tx,
@@ -1715,7 +1791,7 @@ impl Service {
             "system.master_key_rotated",
             "-",
             "ok",
-            json!({"new_key_id": active, "versions_rewrapped": rows.len(), "events_rechained": events,
+            json!({"new_key_id": active, "versions_rewrapped": rows.len(), "events_rechained": events, "tokens_resealed": tokens,
                    "previous_head_seq": before.head_seq, "previous_head_mac": before.head_mac}),
         )?;
         tx.commit()?;
@@ -1805,11 +1881,14 @@ pub struct IntegrityReport {
     pub ok: bool,
     pub versions_checked: i64,
     pub versions_failed: Vec<String>,
+    /// Token rows whose MAC does not verify: planted or altered in the database file. They are refused.
+    pub tokens_failed: Vec<i64>,
     pub audit: audit::Verification,
 }
 
 fn insert_token(
     conn: &Connection,
+    keys: &Keyring,
     identity: &str,
     description: &str,
     expires_at: Option<Timestamp>,
@@ -1819,12 +1898,46 @@ fn insert_token(
         "INSERT INTO tokens (identity, digest, description, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![identity, digest, description, now(), expires_at],
     )?;
+    let id = conn.last_insert_rowid();
+    seal_tokens(conn, keys, Some(id), false)?;
     Ok(CreatedToken {
-        id: conn.last_insert_rowid(),
+        id,
         identity: identity.to_owned(),
         expires_at,
         token,
     })
+}
+
+/// What a token row's MAC covers.
+fn token_row(id: i64, identity: &str, digest: &str, expires_at: Option<Timestamp>, revoked: bool) -> String {
+    let exp = expires_at.map_or_else(|| "-".to_owned(), |e| e.to_string());
+    format!(
+        "secretflow/token/v1\n{id}\n{identity}\n{digest}\n{exp}\n{}",
+        u8::from(revoked)
+    )
+}
+
+/// Writes the MAC of one token row (`only`) or all of them with the active key. With `check`, a row whose current
+/// MAC does not verify is left as it is (still refused), so re-sealing never legitimizes a planted row.
+fn seal_tokens(conn: &Connection, keys: &Keyring, only: Option<i64>, check: bool) -> Result<usize> {
+    type Row = (i64, String, String, Option<Timestamp>, bool, Option<Vec<u8>>);
+    let rows: Vec<Row> = conn
+        .prepare("SELECT id, identity, digest, expires_at, revoked, mac FROM tokens WHERE ?1 IS NULL OR id = ?1")?
+        .query_map([only], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut n = 0;
+    for (id, identity, digest, exp, revoked, mac) in rows {
+        let row = token_row(id, &identity, &digest, exp, revoked);
+        if check && !keys.token_mac_matches(&row, mac.as_deref().unwrap_or(&[])) {
+            continue;
+        }
+        let mac = keys.token_mac(&row);
+        conn.execute("UPDATE tokens SET mac = ?2 WHERE id = ?1", params![id, mac])?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// The promote step: staged → current, current → previous.

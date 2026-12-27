@@ -60,7 +60,8 @@ secretflow server check --data-dir /var/lib/secretflow --master-key-file /etc/se
 systemctl start secretflow
 ```
 
-`server check` opens every stored version and verifies the whole audit chain; it exits non-zero on any failure.
+`server check` opens every stored version, verifies the whole audit chain and every token row's MAC; it exits non-zero
+on any failure.
 Restoring an older backup brings back versions that were revoked after it was taken: revoke them again (the audit log of
 the running system, if kept, says which).
 
@@ -125,12 +126,26 @@ systemctl start secretflow
 ```
 
 In one transaction the command verifies the whole audit chain with the old key (and refuses if it is broken), re-wraps
-every data key under the new key (values are not re-encrypted) and re-chains the audit log; the rotation event records
+every data key under the new key, re-seals the token rows and re-chains the audit log; the rotation event records
 the previous chain head. If it fails, nothing changed and the new key file is removed. Afterwards only the new key opens
 the database. Keep the old key offline only as long as you keep backups taken before the rotation.
 
 Rotating the master key does not rotate the secrets themselves: if the key and the database may both have leaked, rotate
-the secrets (`secretflow secret rotate`).
+the secrets (`secretflow secret rotate`). Re-encrypting the stored values under fresh data keys would not help there:
+whoever held the old key and a copy of the database already has those values.
+
+## Lost admin token
+
+With the server stopped, the master key and the database file are enough to issue a new token for an existing,
+enabled identity; the issue is audited as `system`:
+
+```bash
+secretflow server issue-token root --ttl-seconds 3600 --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key
+```
+
+Every token row carries a MAC under a key derived from the master key, so someone who can write the database file but
+does not hold the master key cannot add a token or change one's identity, expiry or revocation; `server check` lists
+rows that fail. Grants and identities carry no MAC yet: keep the database writable only by the server's user.
 
 ## Audit anchors
 

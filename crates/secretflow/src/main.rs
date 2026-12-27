@@ -151,6 +151,15 @@ enum ServerCmd {
         #[command(flatten)]
         loc: DataLoc,
     },
+    /// Offline recovery (server stopped): issue a token for an existing identity using the master key and the
+    /// database directly. Audited. For a lost admin token or after `server check` reports failed tokens.
+    IssueToken {
+        #[command(flatten)]
+        loc: DataLoc,
+        identity: String,
+        #[arg(long)]
+        ttl_seconds: Option<i64>,
+    },
     /// Replace the master key (server stopped): writes a new key file, re-wraps every data key and re-chains the
     /// audit log in one transaction. --master-key-file names the current key.
     RotateMasterKey {
@@ -1529,12 +1538,14 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             let v = serde_json::to_value(&r).expect("JSON");
             out.show(&v, |_| {
                 format!(
-                    "{}: {} versions opened, {} failed; audit chain {} ({} events)",
+                    "{}: {} versions opened, {} failed; audit chain {} ({} events); {} token rows failed their \
+                     integrity check",
                     if r.ok { "OK" } else { "FAILED" },
                     r.versions_checked,
                     r.versions_failed.len(),
                     if r.audit.ok { "intact" } else { "BROKEN" },
-                    r.audit.events
+                    r.audit.events,
+                    r.tokens_failed.len()
                 )
             });
             if r.ok {
@@ -1542,6 +1553,19 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             } else {
                 Err(CliError::new(exit::FAILED, "integrity check failed"))
             }
+        }
+        ServerCmd::IssueToken {
+            loc,
+            identity,
+            ttl_seconds,
+        } => {
+            let t = loc.open()?.recovery_token(identity, *ttl_seconds)?;
+            out.show(&serde_json::to_value(&t).expect("JSON"), |_| String::new());
+            if !out.json {
+                eprintln!("recovery token for '{identity}' (shown once):");
+                println!("{}", t.token.as_str());
+            }
+            Ok(())
         }
         ServerCmd::RotateMasterKey {
             loc,
