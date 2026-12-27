@@ -131,31 +131,64 @@ CREATE TABLE authz_seal (
     seq  INTEGER NOT NULL,
     mac  BLOB NOT NULL
 ) STRICT;
+-- The token that issued this one for its own identity: revoking a token revokes what it issued.
+ALTER TABLE tokens ADD COLUMN parent INTEGER;
 "#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 pub fn open(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
-    restrict(path, 0o600)?;
-    configure(&conn)?;
-    // Unix SQLite gives the -wal and -shm files the database file's mode; Windows needs their ACLs set too.
+    // Owner-only before SQLite writes anything: the database, and on Windows its -wal and -shm, which SQLite creates
+    // lazily and without copying the database's permissions (on Unix it gives them the database's mode).
+    let mut files = vec![path.as_os_str().to_owned()];
     #[cfg(windows)]
     for ext in ["-wal", "-shm"] {
         let mut side = path.as_os_str().to_owned();
         side.push(ext);
-        // SQLite creates them lazily: create them empty first (never truncating), so the ACL is set before they hold
-        // data. An empty -wal or -shm is valid.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&side)
-            .map_err(|e| Error::internal(format!("cannot create {}: {}", Path::new(&side).display(), e.kind())))?;
-        restrict(Path::new(&side), 0o600)?;
+        files.push(side);
     }
+    for f in &files {
+        private(Path::new(f))?;
+    }
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
     Ok(conn)
+}
+
+/// `create_private`, or `restrict` when the file exists. An empty database, -wal or -shm file is valid.
+fn private(path: &Path) -> Result<()> {
+    match create_private(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => restrict(path, 0o600),
+        Err(e) => Err(Error::internal(format!("cannot create {}: {e}", path.display()))),
+    }
+}
+
+/// Creates `path`, which must not exist, so that only the owner can ever open it: mode 0600 on Unix; on Windows an
+/// exclusive handle (no sharing) is held while the ACL and owner are set, so nobody can open it in between and keep
+/// a handle (ADR-013).
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    if let Err(e) = windows_acl::restrict(path) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(std::io::Error::other(e.message));
+    }
+    Ok(file)
 }
 
 /// Owner-only access on Unix: the database holds sealed values, token digests and the authorization tables.
@@ -223,11 +256,20 @@ mod windows_acl {
         let inherit = if path.is_dir() { "(OI)(CI)" } else { "" };
         // Absolute, so that a relative path can never be read as an icacls option.
         let path = std::path::absolute(path).map_err(|e| Error::internal(format!("bad path: {}", e.kind())))?;
-        let out = Command::new(system32("icacls.exe"))
-            .arg(&path)
-            .args(["/inheritance:r", "/grant:r", &format!("*{sid}:{inherit}(F)"), "/q"])
-            .output()
-            .map_err(|e| Error::internal(format!("cannot run icacls.exe: {}", e.kind())))?;
+        // Then take ownership: an owner keeps the right to change the ACL, so a file or directory someone else
+        // created first (say under C:\ProgramData) would otherwise stay theirs to reopen.
+        let icacls = |args: &[&str]| {
+            Command::new(system32("icacls.exe"))
+                .arg(&path)
+                .args(args)
+                .output()
+                .map_err(|e| Error::internal(format!("cannot run icacls.exe: {}", e.kind())))
+        };
+        let grant = format!("*{sid}:{inherit}(F)");
+        let mut out = icacls(&["/inheritance:r", "/grant:r", &grant, "/q"])?;
+        if out.status.success() {
+            out = icacls(&["/setowner", &format!("*{sid}"), "/q"])?;
+        }
         if out.status.success() {
             Ok(())
         } else {
@@ -247,6 +289,8 @@ fn configure(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     // Overwrite deleted content so revoked-and-deleted sealed blobs do not linger in free pages.
     conn.pragma_update(None, "secure_delete", "ON")?;
+    // Schema objects (triggers, views) may not call functions with side effects; the schema itself is verified too.
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
     Ok(())
 }
 
@@ -257,7 +301,15 @@ pub fn schema_version(conn: &Connection) -> Result<i64> {
 /// Applies pending migrations in one transaction. Refuses a database written by a newer SecretFlow.
 /// Returns the schema version the database had before.
 pub fn migrate(conn: &mut Connection) -> Result<i64> {
-    let current = schema_version(conn)?;
+    let tx = conn.transaction()?;
+    let prior = migrate_in(&tx)?;
+    tx.commit()?;
+    Ok(prior)
+}
+
+/// `migrate` inside the caller's transaction, so that work depending on the upgrade commits with it.
+pub fn migrate_in(tx: &Connection) -> Result<i64> {
+    let current = schema_version(tx)?;
     if current > SCHEMA_VERSION {
         return Err(Error::conflict(
             "schema_too_new",
@@ -266,12 +318,10 @@ pub fn migrate(conn: &mut Connection) -> Result<i64> {
             ),
         ));
     }
-    let tx = conn.transaction()?;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
     }
-    tx.commit()?;
     Ok(current)
 }
 

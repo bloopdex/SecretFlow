@@ -200,6 +200,10 @@ impl DataLoc {
             .unwrap_or_else(|| self.data_dir.join("master.key"))
     }
     fn open(&self) -> Result<Service, CliError> {
+        // Windows installs from 1.0 never restricted the data directory: the inherited ACL now flows to the key
+        // and anything else in it (ADR-013). Unix data directories were created 0700 by init.
+        #[cfg(windows)]
+        secretflow_core::store::restrict(&self.data_dir, 0o700)?;
         let key = MasterKey::read(&self.key())?;
         Ok(Service::open(&self.db(), Keyring::new(&key, &[]))?)
     }
@@ -519,7 +523,11 @@ impl Out {
         if self.json {
             println!("{}", serde_json::to_string_pretty(v).expect("JSON"));
         } else {
-            println!("{}", human(v));
+            // Nothing to say: print nothing, so a token printed after it is the whole of stdout.
+            let text = human(v);
+            if !text.is_empty() {
+                println!("{text}");
+            }
         }
     }
 }
@@ -1385,22 +1393,9 @@ pub fn write_private(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), C
         path.file_name().and_then(|n| n.to_str()).unwrap_or("secretflow"),
         std::process::id()
     ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     let io = |e: std::io::Error| CliError::new(exit::FAILED, format!("cannot write {}: {e}", path.display()));
-    let mut f = opts.open(&tmp).map_err(io)?;
-    // Windows: owner-only before anything is written; the rename keeps the ACL.
-    #[cfg(windows)]
-    if let Err(e) = secretflow_core::store::restrict(&tmp, 0o600) {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+    // Owner-only before anything is written (ADR-013); the rename keeps the mode or ACL.
+    let mut f = secretflow_core::store::create_private(&tmp).map_err(io)?;
     let r = f.write_all(bytes).and_then(|_| f.sync_all());
     drop(f);
     if let Err(e) = r.and_then(|_| std::fs::rename(&tmp, path)) {

@@ -67,30 +67,16 @@ impl MasterKey {
     /// Writes a new key file. Refuses to overwrite: overwriting a master key destroys every secret it protects.
     pub fn write_new(&self, path: &Path) -> Result<()> {
         use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(path).map_err(|e| {
+        let mut f = crate::store::create_private(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 Error::conflict(
                     "key_exists",
                     "a master key file already exists at that path; refusing to overwrite",
                 )
             } else {
-                Error::internal(format!("cannot create master key file: {}", e.kind()))
+                Error::internal(format!("cannot create master key file: {e}"))
             }
         })?;
-        // Windows: owner-only before the key is written (Unix already created it 0600).
-        #[cfg(windows)]
-        if let Err(e) = crate::store::restrict(path, 0o600) {
-            drop(f);
-            let _ = std::fs::remove_file(path);
-            return Err(e);
-        }
         f.write_all(self.encode().as_bytes())
             .and_then(|_| f.sync_all())
             .map_err(|e| Error::internal(format!("cannot write master key file: {}", e.kind())))

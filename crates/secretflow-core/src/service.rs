@@ -52,6 +52,10 @@ pub const STUCK_ROTATION_DAYS: i64 = 7;
 pub const INACTIVE_CONSUMER_DAYS: i64 = 30;
 const DAY: i64 = 86_400;
 pub const GENERATED_VALUE_LEN: usize = 32;
+/// Live tokens an identity without system `admin` may hold before it must revoke some to issue more.
+pub const MAX_SELF_ISSUED_TOKENS: i64 = 50;
+/// Open approval requests one identity may have at a time.
+pub const MAX_PENDING_APPROVALS: i64 = 20;
 /// How long an approval request stays open.
 pub const APPROVAL_TTL_DAYS: i64 = 1;
 
@@ -238,6 +242,7 @@ impl Service {
         validate_identity_name(admin)?;
         let mut conn = store::open(db)?;
         store::migrate(&mut conn)?;
+        conn.execute_batch(AUTHZ_DIRTY)?;
         conn.execute_batch(&authz_triggers())?;
         let initialized: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM identities)", [], |r| r.get(0))?;
         if initialized {
@@ -267,7 +272,8 @@ impl Service {
             "system.init",
             admin,
             "ok",
-            json!({"admin": admin, "token": token.id, "tokens_sealed": true}),
+            // `authz_sealed`: this database never existed without a seal, so it can never be taken for a 1.0 upgrade.
+            json!({"admin": admin, "token": token.id, "tokens_sealed": true, "authz_sealed": true}),
         )?;
         commit(tx, &svc.keys, now)?;
         Ok((svc, token))
@@ -289,39 +295,15 @@ impl Service {
                 "the master key does not match this database, or its newest audit event was modified",
             ));
         }
-        store::migrate(&mut conn)?;
-        conn.execute_batch(&authz_triggers())?;
-        let exists = |sql: &str| -> Result<bool> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
-        // Tokens from before schema 5 had no MAC, and nothing before schema 6 had an authorization seal: seal them
-        // once. Keyed on audit events rather than on the migration, so an interrupted upgrade still seals on the next
-        // open. Databases created with token MACs say so in their system.init event.
-        let tokens_sealed = exists(
-            "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed'
-                OR (action = 'system.init' AND json_extract(detail, '$.tokens_sealed') = 1))",
-        )?;
-        let has_seal = exists("SELECT EXISTS (SELECT 1 FROM authz_seal)")?;
-        let ever_sealed = exists("SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'authz.sealed')")?;
-        // A seal that existed and is gone is tampering, not an upgrade: open anyway, so that `authz_problem` reports it,
-        // requests are refused and `server reseal` can recover.
-        if !has_seal && !ever_sealed {
-            // A database writer could have removed the markers to get planted rows sealed: only seal over an intact
-            // chain. (Truncating the tail back past a marker is caught only by an exported anchor.)
-            let chain = audit::verify(&conn, &keys, None, None)?;
-            if !chain.ok {
-                return Err(Error::integrity(format!(
-                    "audit chain is broken at event {:?}; refusing to seal authorization rows over it",
-                    chain.first_failure
-                )));
-            }
-            let tx = conn.transaction()?;
-            if !tokens_sealed {
-                let n = seal_tokens(&tx, &keys, None, false)?;
-                let detail = json!({"tokens": n});
-                audit::append(&tx, &keys, now(), "system", "system.tokens_sealed", "-", "ok", detail)?;
-            }
-            seal_authz(&tx, &keys, now(), json!({"initial": true}))?;
-            tx.commit()?;
+        conn.execute_batch(AUTHZ_DIRTY)?;
+        // The migration and the one-time upgrade seal commit together: an interrupted upgrade leaves the old schema.
+        let tx = conn.transaction()?;
+        let prior = store::migrate_in(&tx)?;
+        if prior < 6 {
+            upgrade_seal(&tx, &keys, prior)?;
         }
+        tx.commit()?;
+        conn.execute_batch(&authz_triggers())?;
         Self::assemble(conn, keys)
     }
 
@@ -348,6 +330,10 @@ impl Service {
     /// backup instead. Token rows that fail their own MAC stay refused.
     pub fn reseal_authz(&mut self, reason: &str) -> Result<()> {
         require_reason(reason)?;
+        if let Some(p) = schema_problem(&self.conn)? {
+            // A planted trigger or view runs code inside the server: removing it is not a review decision.
+            return Err(Error::integrity(format!("{p}; restore a backup instead of re-sealing")));
+        }
         let now = self.now();
         let problem = authz_problem(&self.conn, &self.keys)?;
         let tx = self.conn.transaction()?;
@@ -464,8 +450,13 @@ impl Service {
             Kind::Forbidden | Kind::Unauthenticated => "denied",
             _ => err.code,
         };
+        // Over a verified state only, like every write: a trigger planted in the file must not run on this connection.
         // A failure to audit a failure must not mask the original error; it is reported on stderr by the server.
-        if let Err(e) = audit::append(&self.conn, &self.keys, now, actor, action, target, outcome, detail) {
+        let r = begin(&mut self.conn, &self.keys, &mut self.authz).and_then(|tx| {
+            audit::append(&tx, &self.keys, now, actor, action, target, outcome, detail)?;
+            commit(tx, &self.keys, now)
+        });
+        if let Err(e) = r {
             eprintln!("secretflow: could not audit a failed operation: {e}");
         }
         err.clone()
@@ -1164,6 +1155,18 @@ impl Service {
         };
         let actor = p.name.clone();
         let id = self.write(p, "approval.request", path.as_str(), |tx, keys, now| {
+            // Bounds what one identity can add to the sealed state (each change re-seals all of it).
+            let pending: i64 = tx.query_row(
+                "SELECT count(*) FROM approvals WHERE requested_by = ?1 AND state = 'pending' AND expires_at > ?2",
+                params![actor, now],
+                |r| r.get(0),
+            )?;
+            if pending >= MAX_PENDING_APPROVALS {
+                return Err(Error::conflict(
+                    "too_many_approvals",
+                    format!("you already have {pending} open approval requests; withdraw some first"),
+                ));
+            }
             tx.execute(
                 "INSERT INTO approvals (path, operation, version, reason, requested_by, state, created_at, expires_at,
                                         rotation_id)
@@ -1427,13 +1430,29 @@ impl Service {
                     "a self-issued token cannot outlive the token that creates it; set a shorter --ttl",
                 ));
             }
+            // Bounds what one identity can add to the sealed state (each change re-seals all of it).
+            let live: i64 = self.conn.query_row(
+                "SELECT count(*) FROM tokens WHERE identity = ?1 AND NOT revoked AND (expires_at IS NULL OR expires_at > ?2)",
+                params![identity, now],
+                |r| r.get(0),
+            )?;
+            if live >= MAX_SELF_ISSUED_TOKENS {
+                return Err(Error::conflict(
+                    "too_many_tokens",
+                    format!("this identity already has {live} live tokens; revoke some first"),
+                ));
+            }
         }
         let actor = p.name.clone();
+        let parent = (identity == p.name).then_some(p.token_id);
         self.write(p, "token.create", identity, |tx, keys, now| {
             if store::identity(tx, identity)?.is_none() {
                 return Err(Error::not_found("identity"));
             }
             let t = insert_token(tx, keys, identity, description, expires_at)?;
+            // A token issued for one's own identity is revoked with the token that issued it (a stolen token
+            // cannot leave descendants behind). Tokens an admin issues for others are independent.
+            tx.execute("UPDATE tokens SET parent = ?2 WHERE id = ?1", params![t.id, parent])?;
             audit::append(
                 tx,
                 keys,
@@ -1487,9 +1506,19 @@ impl Service {
         }
         let actor = p.name.clone();
         self.write(p, "token.revoke", &owner, |tx, keys, now| {
-            tx.execute("UPDATE tokens SET revoked = 1 WHERE id = ?1", [id])?;
-            // Sealing a revoked row unconditionally is safe: revoked tokens are refused either way.
-            seal_tokens(tx, keys, Some(id), false)?;
+            let tree: Vec<i64> = tx
+                .prepare(
+                    "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT t.id FROM tokens t JOIN tree ON t.parent = tree.id)
+                     SELECT id FROM tree ORDER BY id",
+                )?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for t in &tree {
+                tx.execute("UPDATE tokens SET revoked = 1 WHERE id = ?1", [t])?;
+                // Sealing a revoked row unconditionally is safe: revoked tokens are refused either way.
+                seal_tokens(tx, keys, Some(*t), false)?;
+            }
+            let issued: Vec<_> = tree.iter().filter(|t| **t != id).collect();
             audit::append(
                 tx,
                 keys,
@@ -1498,7 +1527,7 @@ impl Service {
                 "token.revoke",
                 &owner,
                 "ok",
-                json!({"token": id}),
+                json!({"token": id, "issued_by_it": issued}),
             )?;
             Ok(())
         })
@@ -1903,12 +1932,7 @@ impl Service {
             .to_str()
             .ok_or_else(|| Error::invalid("backup path must be valid UTF-8"))?;
         // VACUUM INTO accepts an empty file: create it owner-only first, so the copy is never readable by others.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .map_err(|e| Error::internal(format!("cannot create the backup file: {}", e.kind())))?;
-        store::restrict(dest, 0o600)?;
+        drop(store::create_private(dest).map_err(|e| Error::internal(format!("cannot create the backup file: {e}")))?);
         if let Err(e) = self.conn.execute("VACUUM INTO ?1", [name]) {
             let _ = std::fs::remove_file(dest);
             return Err(e.into());
@@ -1961,8 +1985,9 @@ impl Service {
 
     pub fn record_system_event(&mut self, action: &str, detail: Value) -> Result<()> {
         let now = self.now();
-        audit::append(&self.conn, &self.keys, now, "system", action, "-", "ok", detail)?;
-        Ok(())
+        let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
+        audit::append(&tx, &self.keys, now, "system", action, "-", "ok", detail)?;
+        commit(tx, &self.keys, now)
     }
 }
 
@@ -2046,27 +2071,30 @@ fn seal_tokens(conn: &Connection, keys: &Keyring, only: Option<i64>, check: bool
 const AUTHZ_ROWS: &[&str] = &[
     "SELECT 'identity', name, kind, disabled FROM identities ORDER BY name",
     "SELECT 'grant', id, identity, actions, path, environment, expires_at FROM grants ORDER BY id",
-    "SELECT 'token', id, identity, digest, expires_at, revoked FROM tokens ORDER BY id",
+    "SELECT 'token', id, identity, digest, expires_at, revoked, parent FROM tokens ORDER BY id",
     "SELECT 'approval', id, path, operation, version, reason, requested_by, state, expires_at, decided_by, rotation_id
      FROM approvals ORDER BY id",
-    "SELECT 'protected', path FROM secrets WHERE approval_required ORDER BY path",
+    // Grants are scoped by environment, and protection gates approvals: both are authorization data.
+    "SELECT 'secret', path, environment, approval_required FROM secrets ORDER BY path",
 ];
+
+const AUTHZ_DIRTY: &str = "CREATE TEMP TABLE authz_dirty (x INTEGER PRIMARY KEY);";
 
 /// Connection-local triggers that flag any change to those rows, so every commit that made one re-seals, whichever
 /// operation it was. Another connection does not have them: what it changes stays unsealed and fails the check.
 fn authz_triggers() -> String {
-    let mut sql = String::from("CREATE TEMP TABLE authz_dirty (x INTEGER PRIMARY KEY);\n");
+    let mut sql = String::new();
     let flag = "BEGIN INSERT OR IGNORE INTO authz_dirty VALUES (1); END;\n";
     for table in ["identities", "grants", "tokens", "approvals"] {
         for event in ["INSERT", "UPDATE", "DELETE"] {
             sql += &format!("CREATE TEMP TRIGGER authz_{table}_{event} AFTER {event} ON main.{table} {flag}");
         }
     }
-    sql +=
-        &format!("CREATE TEMP TRIGGER authz_protect_i AFTER INSERT ON main.secrets WHEN new.approval_required {flag}");
-    sql += &format!("CREATE TEMP TRIGGER authz_protect_u AFTER UPDATE OF approval_required ON main.secrets {flag}");
-    sql +=
-        &format!("CREATE TEMP TRIGGER authz_protect_d AFTER DELETE ON main.secrets WHEN old.approval_required {flag}");
+    sql += &format!("CREATE TEMP TRIGGER authz_secrets_i AFTER INSERT ON main.secrets {flag}");
+    sql += &format!(
+        "CREATE TEMP TRIGGER authz_secrets_u AFTER UPDATE OF environment, approval_required ON main.secrets {flag}"
+    );
+    sql += &format!("CREATE TEMP TRIGGER authz_secrets_d AFTER DELETE ON main.secrets {flag}");
     sql
 }
 
@@ -2119,6 +2147,9 @@ fn seal_authz(tx: &Connection, keys: &Keyring, now: Timestamp, mut detail: Value
 }
 
 fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static str>> {
+    if let Some(p) = schema_problem(conn)? {
+        return Ok(Some(p));
+    }
     let seal: Option<(i64, Vec<u8>)> = conn
         .query_row("SELECT seq, mac FROM authz_seal WHERE id = 1", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -2157,6 +2188,11 @@ fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static st
         return Ok(Some("the authorization state was rolled back to an older seal"));
     }
     Ok(None)
+}
+
+fn schema_problem(conn: &Connection) -> Result<Option<&'static str>> {
+    Ok((schema_rows(conn)? != expected_schema())
+        .then_some("the database schema was changed outside SecretFlow (a trigger, view or altered table)"))
 }
 
 /// Re-verifies the seal only when another connection has committed since the last check: this connection's own
@@ -2198,6 +2234,94 @@ fn commit(tx: rusqlite::Transaction, keys: &Keyring, now: Timestamp) -> Result<(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Upgrade from schema `prior` (< 6, no seal yet): seals token rows (schema < 5) and the authorization state once.
+/// Only for a database that really is that old. A database writer can rewrite `user_version`, the seal table and the
+/// tail of the log, but not the first event: it must be a `system.init` that does not say the database was born
+/// sealed, and the whole chain must verify. What a 1.0 database held at that moment is trusted (ADR-012).
+fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
+    let refuse = |why: &str| Err(Error::integrity(format!("refusing to seal authorization rows: {why}")));
+    if prior == 0 {
+        return Err(Error::invalid(
+            "the database is not initialized; run `secretflow server init`",
+        ));
+    }
+    let first: Option<(String, String)> = tx
+        .query_row("SELECT action, detail FROM audit WHERE seq = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((action, detail)) = first else {
+        return refuse("the audit log is empty");
+    };
+    let detail: Value = serde_json::from_str(&detail).unwrap_or(Value::Null);
+    if action != "system.init" || detail["authz_sealed"] == true {
+        return refuse("this database was created with an authorization seal, which was removed");
+    }
+    let sealed_before: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'authz.sealed')",
+        [],
+        |r| r.get(0),
+    )?;
+    if sealed_before {
+        return refuse("an earlier authorization seal was removed");
+    }
+    let chain = audit::verify(tx, keys, None, None)?;
+    if !chain.ok {
+        return refuse(&format!("the audit chain is broken at event {:?}", chain.first_failure));
+    }
+    // 1.0 sealed token rows at open and recorded it; an interrupted 1.0 upgrade may not have.
+    let tokens_sealed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed'
+            OR (action = 'system.init' AND json_extract(detail, '$.tokens_sealed') = 1))",
+        [],
+        |r| r.get(0),
+    )?;
+    if prior < 5 || !tokens_sealed {
+        let n = seal_tokens(tx, keys, None, false)?;
+        audit::append(
+            tx,
+            keys,
+            now(),
+            "system",
+            "system.tokens_sealed",
+            "-",
+            "ok",
+            json!({"tokens": n}),
+        )?;
+    }
+    seal_authz(tx, keys, now(), json!({"initial": true, "from_schema": prior}))
+}
+
+/// The schema a database at this version must have: computed once by migrating an empty in-memory database.
+fn expected_schema() -> &'static [Vec<Value>] {
+    static SCHEMA: std::sync::OnceLock<Vec<Vec<Value>>> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut mem = Connection::open_in_memory().expect("in-memory SQLite");
+        store::migrate(&mut mem).expect("migrations apply to an empty database");
+        schema_rows(&mem).expect("in-memory schema reads")
+    })
+}
+
+/// Every schema object except SQLite's internal tables and indexes (`sqlite_stat1` after an ANALYZE, autoindexes):
+/// those cannot run code. A trigger or view, or a changed table definition, would run inside the server's own
+/// statements, so any difference is refused.
+fn schema_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
+    let mut st = conn.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+         WHERE NOT (type IN ('table', 'index') AND name LIKE 'sqlite\\_%' ESCAPE '\\')
+         ORDER BY type, name",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(vec![
+            Value::from(r.get::<_, String>(0)?),
+            Value::from(r.get::<_, String>(1)?),
+            Value::from(r.get::<_, String>(2)?),
+            r.get::<_, Option<String>>(3)?.map_or(Value::Null, Value::from),
+        ])
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The promote step: staged → current, current → previous.

@@ -96,8 +96,13 @@ fn full_lifecycle_over_http() {
         .output()
         .unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
-    let root = String::from_utf8(init.stdout).unwrap().trim().to_owned();
-    assert!(root.starts_with("sft_"));
+    let root = String::from_utf8(init.stdout).unwrap();
+    // stdout is the token alone, so `TOKEN=$(secretflow server init ...)` works.
+    assert!(
+        root.starts_with("sft_") && root.trim_end() == root.trim(),
+        "init stdout is not just the token"
+    );
+    let root = root.trim().to_owned();
     for p in ["", "master.key", "secretflow.db"] {
         assert_owner_only(&data.join(p));
     }
@@ -372,6 +377,18 @@ fn full_lifecycle_over_http() {
     std::fs::write(&pol, r#"[{"identity":"api","actions":["read"],"path":"database/**"},{"identity":"x","actions":["read"],"path":"a/**/b"}]"#).unwrap();
     assert_eq!(cli.code(&root, &["policy", "validate", pol.to_str().unwrap()]), 2);
 
+    // SIGTERM (systemctl stop) shuts down gracefully: exit status 0, not killed by the signal.
+    #[cfg(unix)]
+    {
+        let mut server = server;
+        let pid = server.0.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        assert!(
+            server.0.wait().unwrap().success(),
+            "server did not exit cleanly on SIGTERM"
+        );
+    }
+    #[cfg(not(unix))]
     drop(server);
     // Backup and integrity check work offline on the data directory.
     let backup = dir.path().join("backup.db");

@@ -960,7 +960,10 @@ fn a_database_writer_cannot_change_authorization() {
     }
 
     // Rollback: an older copy of the rows with the seal that covered them. The newer seal event gives it away.
-    sql("CREATE TABLE old_tokens AS SELECT * FROM tokens; CREATE TABLE old_seal AS SELECT * FROM authz_seal;");
+    // TEMP tables: a table added to the database itself would be caught by the schema check first.
+    sql(
+        "CREATE TEMP TABLE old_tokens AS SELECT * FROM tokens; CREATE TEMP TABLE old_seal AS SELECT * FROM authz_seal;",
+    );
     let before = e.svc.audit_verify(&e.admin, None, None).unwrap();
     e.svc.revoke_token(&e.admin, reader_token.id).unwrap();
     e.svc.fetch_value(&e.admin, "app/db", None).unwrap(); // later activity: the newer seal is not the last event
@@ -1037,7 +1040,7 @@ fn upgrading_a_1_0_database_seals_it_once() {
     svc.create_identity(&admin, "ci", IdentityKind::Service).unwrap();
     drop(svc);
     // A schema-4 database, as 0.x left it: no token MACs, no seal, and audit events without either marker.
-    let downgrade = "DROP TABLE authz_seal; ALTER TABLE tokens DROP COLUMN mac; PRAGMA user_version = 4;";
+    let downgrade = "DROP TABLE authz_seal; ALTER TABLE tokens DROP COLUMN parent; ALTER TABLE tokens DROP COLUMN mac; PRAGMA user_version = 4;";
     let legacy = |extra: &str| {
         let raw = rusqlite::Connection::open(&db).unwrap();
         raw.execute_batch(&format!(
@@ -1051,7 +1054,9 @@ fn upgrading_a_1_0_database_seals_it_once() {
         .unwrap();
         secretflow_core::audit::rechain(&raw, &keys()).unwrap();
     };
-    legacy("UPDATE audit SET detail = json_remove(detail, '$.tokens_sealed') WHERE action = 'system.init';");
+    legacy(
+        "UPDATE audit SET detail = json_remove(detail, '$.tokens_sealed', '$.authz_sealed') WHERE action = 'system.init';",
+    );
     // The wrong key changes nothing, so a later open with the right key still seals.
     let wrong = Keyring::new(&MasterKey::generate(), &[]);
     assert_eq!(Service::open(&db, wrong).unwrap_err().code, "wrong_master_key");
@@ -1079,14 +1084,36 @@ fn upgrading_a_1_0_database_seals_it_once() {
     );
     drop(svc);
 
-    // Replaying the downgrade (seal gone, MACs wiped, a planted row) is not an upgrade: the markers are still in
-    // the log. Everything is refused; the operator can re-seal, and then only a recovery token gets in.
+    // Replaying the downgrade is not an upgrade (the seal events are still in the log): open refuses, the data is
+    // untouched, and the way back is a backup.
+    let backup = dir.path().join("before-replay.db");
+    Service::open(&db, keys()).unwrap().backup(&backup).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(downgrade)
+        .unwrap();
+    assert_eq!(
+        Service::open(&db, keys()).map(|_| ()).unwrap_err().code,
+        "integrity_error"
+    );
+    for ext in ["db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(db.with_extension(ext));
+    }
+    std::fs::copy(&backup, &db).unwrap();
+    assert!(
+        Service::open(&db, keys()).unwrap().authenticate(&root.token).is_ok(),
+        "restored"
+    );
+
+    // Seal deleted and every token MAC wiped, schema intact, a planted row: everything is refused; the operator can
+    // re-seal, and then only a recovery token gets in.
     let planted = "sft_planted-by-a-database-writer";
     let digest = secretflow_core::crypto::token_digest(planted);
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch(&format!(
-            "{downgrade} INSERT INTO tokens (identity, digest, description, created_at) VALUES ('root', '{digest}', 'x', 0);"
+            "DELETE FROM authz_seal; UPDATE tokens SET mac = NULL;
+             INSERT INTO tokens (identity, digest, description, created_at) VALUES ('root', '{digest}', 'x', 0);"
         ))
         .unwrap();
     let mut svc = Service::open(&db, keys()).unwrap();
@@ -1104,6 +1131,133 @@ fn upgrading_a_1_0_database_seals_it_once() {
     );
     let fresh = svc.recovery_token("root", Some(3600)).unwrap();
     assert!(svc.authenticate(&fresh.token).is_ok());
+}
+
+#[test]
+fn a_sealed_database_cannot_be_passed_off_as_a_1_0_upgrade() {
+    // Review finding C1: without the key, a writer rewinds a 1.1 database to look like 1.0 (no seal table, schema 5)
+    // so that the next open would seal planted rows as the "initial" state.
+    let rewind = "DROP TABLE authz_seal; ALTER TABLE tokens DROP COLUMN parent; PRAGMA user_version = 5;";
+    let plant = "INSERT INTO grants (identity, actions, path, created_by, created_at) VALUES ('root', 'admin', 'x/**', 'x', 0);";
+    for (extra, why) in [
+        ("", "system.init says the database was born sealed"),
+        ("DELETE FROM audit WHERE seq > 1;", "only the first event kept"),
+        ("DELETE FROM audit;", "an empty audit log"),
+    ] {
+        let e = Env::new();
+        rusqlite::Connection::open(&e.db)
+            .unwrap()
+            .execute_batch(&format!("{rewind} {plant} {extra}"))
+            .unwrap();
+        let keys = e.keyring();
+        let db = e.db.clone();
+        drop(e.svc);
+        let err = Service::open(&db, keys).map(|_| ()).unwrap_err();
+        assert_eq!(err.code, "integrity_error", "{why}: {err:?}");
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(
+            secretflow_core::store::schema_version(&raw).unwrap(),
+            5,
+            "{why}: nothing was migrated or sealed"
+        );
+    }
+}
+
+#[test]
+fn a_planted_trigger_or_view_is_refused_before_it_can_run() {
+    // Review finding C2: a trigger in the file would fire inside the server's own (sealing) transactions.
+    for plant in [
+        "CREATE TRIGGER evil AFTER INSERT ON audit BEGIN INSERT INTO grants (identity, actions, path, created_by, created_at) VALUES ('mallory', 'admin', '**', 'x', 0); END;",
+        "CREATE VIEW v AS SELECT 1;",
+        "CREATE INDEX extra ON grants(path);",
+    ] {
+        let mut e = Env::new();
+        let t = e.svc.create_token(&e.admin, "root", None, "t").unwrap();
+        rusqlite::Connection::open(&e.db).unwrap().execute_batch(plant).unwrap();
+        assert_eq!(
+            e.svc.authenticate(&t.token).unwrap_err().code,
+            "authz_tampered",
+            "{plant}"
+        );
+        assert_eq!(
+            e.svc
+                .create_identity(&e.admin, "mallory", IdentityKind::User)
+                .unwrap_err()
+                .code,
+            "authz_tampered"
+        );
+        e.svc.flush_auth_failures(); // audits only over a verified state: the trigger never runs here
+        assert_eq!(
+            e.svc.reseal_authz("looks fine").unwrap_err().code,
+            "integrity_error",
+            "{plant}"
+        );
+        let raw = rusqlite::Connection::open(&e.db).unwrap();
+        let planted: i64 = raw
+            .query_row("SELECT count(*) FROM grants WHERE identity = 'mallory'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(planted, 0, "{plant}");
+    }
+}
+
+#[test]
+fn a_secret_environment_is_part_of_the_seal() {
+    // Review finding C3: grants are scoped by environment, so moving a secret into another one is a privilege change.
+    let mut e = Env::new();
+    e.create("app/db", VALUE); // production
+    let staging = e.identity(
+        "staging",
+        IdentityKind::Service,
+        &[(&[Action::Read, Action::List], "**", Some("staging"))],
+    );
+    let t = e.svc.create_token(&e.admin, "staging", None, "t").unwrap();
+    assert_eq!(
+        e.svc.fetch_value(&staging, "app/db", None).unwrap_err().code,
+        "not_found"
+    );
+    rusqlite::Connection::open(&e.db)
+        .unwrap()
+        .execute_batch("UPDATE secrets SET environment = 'staging' WHERE path = 'app/db'")
+        .unwrap();
+    assert_eq!(e.svc.authenticate(&t.token).unwrap_err().code, "authz_tampered");
+    // Even a principal authenticated before the edit gets no value: the read is a write, which checks the seal.
+    assert_eq!(
+        e.svc.fetch_value(&staging, "app/db", None).unwrap_err().code,
+        "authz_tampered"
+    );
+}
+
+#[test]
+fn revoking_a_token_revokes_the_tokens_it_issued_for_itself() {
+    // Review finding C5: a stolen token must not leave valid descendants behind.
+    let mut e = Env::new();
+    let ci = e.identity("ci", IdentityKind::Service, &[(&[Action::Read], "app/**", None)]);
+    let child = e.svc.create_token(&ci, "ci", None, "minted").unwrap();
+    let child_p = e.svc.authenticate(&child.token).unwrap();
+    let grandchild = e.svc.create_token(&child_p, "ci", None, "minted again").unwrap();
+    let admin_issued = e.svc.create_token(&e.admin, "ci", None, "independent").unwrap();
+    e.svc.revoke_token(&e.admin, ci.token_id).unwrap();
+    for t in [&child, &grandchild] {
+        assert_eq!(e.svc.authenticate(&t.token).unwrap_err().code, "unauthenticated");
+    }
+    assert!(
+        e.svc.authenticate(&admin_issued.token).is_ok(),
+        "tokens an admin issued are independent"
+    );
+    let ev = e.svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    assert!(
+        ev.iter()
+            .any(|a| a.action == "token.revoke" && a.detail["issued_by_it"].as_array().is_some_and(|v| v.len() == 2))
+    );
+    // Self-issue is capped (review finding C6).
+    let ci2 = e.svc.authenticate(&admin_issued.token).unwrap();
+    let mut last = Ok(());
+    for _ in 0..secretflow_core::service::MAX_SELF_ISSUED_TOKENS {
+        last = e.svc.create_token(&ci2, "ci", None, "loop").map(|_| ());
+    }
+    assert_eq!(last.unwrap_err().code, "too_many_tokens");
 }
 
 #[test]

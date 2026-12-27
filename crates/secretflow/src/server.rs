@@ -545,7 +545,25 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
+/// Ctrl-C, or SIGTERM on Unix (what systemd and container runtimes send to stop a service).
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let term = async {
+            match signal(SignalKind::terminate()) {
+                Ok(mut s) => {
+                    s.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term => {}
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!(target: "secretflow::server", "shutting down");
 }
