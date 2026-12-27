@@ -64,6 +64,27 @@ systemctl start secretflow
 Restoring an older backup brings back versions that were revoked after it was taken: revoke them again (the audit log of
 the running system, if kept, says which).
 
+## Agent
+
+`secretflow agent` runs next to an application with that application's token. Every interval it fetches the current
+version of each secret. When one changed, it writes the file (owner-only, atomic rename) and runs the reload command.
+Only when the reload exits 0 does it acknowledge the version, which is the strongest adoption evidence the rotation
+gate uses. A failed reload is retried on the next pass and nothing is acknowledged meanwhile.
+
+```ini
+# /etc/systemd/system/app-secrets.service
+[Service]
+User=app
+Environment=SECRETFLOW_SERVER=https://secrets.internal:8200
+EnvironmentFile=/etc/app/secretflow.env        # SECRETFLOW_TOKEN=..., mode 0600
+ExecStart=/usr/local/bin/secretflow agent --render database/production=/run/app/db.pass --interval 30 \
+    -- systemctl reload app
+Restart=always
+```
+
+The reload command does not receive `SECRETFLOW_TOKEN`. `--once` runs a single pass and exits with its result,
+for cron or a systemd timer.
+
 ## Provider rotation
 
 A provider is any executable that sets a credential on the target system. `secretflow rotation run` calls it twice,

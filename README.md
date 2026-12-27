@@ -41,7 +41,8 @@ error: adoption_incomplete: 1 of 3 consumers have no evidence for version 2: nig
   (`secretflow access inspect`). A secret you may not see returns the same 404 as a secret that does not exist.
 - **Tamper-evident audit.** Every operation and every denial is logged in an HMAC chain. Events never contain values or
   tokens. `audit verify` detects edited, deleted and reordered events ([ADR-007](docs/adr/007-audit-hmac-chain.md)).
-- **Distribution.** HTTP API, CLI, environment injection (`secretflow run`), file delivery (`secretflow render`).
+- **Distribution.** HTTP API, CLI, environment injection (`secretflow run`), file delivery (`secretflow render`), and an agent (`secretflow agent`) that keeps files current and acknowledges
+  each version only after the application's reload command succeeds.
 - **One binary, one SQLite file.** Includes backups (`server backup`) and an integrity check (`server check`).
 
 ## Architecture

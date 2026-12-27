@@ -53,6 +53,7 @@ secretflow audit list [--after SEQ] [--limit N] [--target PATH] | verify [--expe
 
 secretflow run -e NAME=PATH[@VERSION] [-e …] -- COMMAND [ARGS…]
 secretflow render PATH --out FILE [--version N] [--force]
+secretflow agent --render PATH=FILE [--render …] [--interval SECS] [--once] [-- RELOAD [ARGS…]]
 secretflow completions bash|zsh|fish|powershell|elvish
 ```
 

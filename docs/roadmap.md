@@ -51,7 +51,8 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - ~~Native TLS listener~~ — DONE 2026-12-27 (ADR-009)
 - PostgreSQL dynamic credentials with leases (create role with `VALID UNTIL`, renew, revoke) — feasibility probe first
 - Approval workflow for `revoke`/`complete --force`/grant changes on sensitive paths (two-person rule)
-- Agent: a sidecar that keeps a file/env in sync and acknowledges automatically
+- ~~Agent~~ — DONE 2026-12-27: `secretflow agent` (render → reload → acknowledge). First because it strengthens the
+  adoption evidence the core differentiator depends on, client-side only
 - SDK: a small Rust crate and a TypeScript client over the documented API
 - OIDC workload identity exchange (GitHub Actions, Kubernetes service-account tokens) for 3.x
 
@@ -68,5 +69,5 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 6: pick and justify the first advanced capability (candidates below), starting with the dashboard prerequisites
-and dynamic PostgreSQL credentials.
+Phase 6: the approval workflow (two-person rule for forced completion and secret revocation), then the SDKs.
+Dynamic PostgreSQL credentials need a database to test against (CI service container): probe after the approvals.

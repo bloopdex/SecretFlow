@@ -202,6 +202,23 @@ fn full_lifecycle_over_http() {
         5
     );
 
+    // Agent: writes the current version; acknowledges only after the reload command succeeds.
+    let synced = dir.path().join("agent.pass");
+    let target = format!("database/production={}", synced.display());
+    let agent = |reload: &str| cli.run(&api, &["agent", "--once", "--render", &target, "--", BIN, reload], None);
+    let evidence = || {
+        let list = cli.ok(&root, &["consumer", "list", "database/production"]);
+        list.lines()
+            .find(|l| l.starts_with("api "))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(agent("no-such-command").status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&synced).unwrap(), new);
+    assert!(!evidence().contains("acknowledged"), "{}", evidence());
+    assert!(agent("--version").status.success());
+    assert!(evidence().contains("acknowledged"), "{}", evidence());
+
     // Provider rotation: apply fails at verify, the version stays staged, a rerun resumes with the same value.
     cli.ok(
         &root,

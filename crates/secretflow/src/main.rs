@@ -76,6 +76,21 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Keep files in sync with secrets: write each new version, run the reload command, then acknowledge it.
+    Agent {
+        /// PATH=FILE, repeatable. Files are written readable only by the current user.
+        #[arg(long = "render", required = true)]
+        renders: Vec<String>,
+        /// Seconds between checks.
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+        /// Run one check and exit with its result (for cron, systemd timers and tests).
+        #[arg(long)]
+        once: bool,
+        /// Reload command (after `--`), run when a file changed. Acknowledgement waits for it to exit 0.
+        #[arg(last = true)]
+        reload: Vec<String>,
+    },
     /// Write a secret value to a file readable only by the current user.
     Render {
         path: String,
@@ -752,6 +767,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
             }
         },
         Cmd::Run { vars, command } => return run_with_env(&c, &vars, &command),
+        Cmd::Agent {
+            renders,
+            interval,
+            once,
+            reload,
+        } => return agent(&c, &renders, interval, once, &reload),
         Cmd::Render {
             path,
             out: file,
@@ -1110,6 +1131,69 @@ fn table(headers: &[&str], rows: &Value, f: impl Fn(&Value) -> Vec<String>) -> S
         .chain(rows.into_iter().map(line))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn agent(c: &Client, renders: &[String], interval: u64, once: bool, reload: &[String]) -> Result<(), CliError> {
+    let targets = renders
+        .iter()
+        .map(|r| match r.split_once('=') {
+            Some((p, f)) if !p.is_empty() && !f.is_empty() => Ok((p.to_owned(), PathBuf::from(f))),
+            _ => Err(CliError::new(exit::USAGE, format!("expected PATH=FILE, got '{r}'"))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Versions written, reloaded and acknowledged. Anything short of that is redone on the next pass.
+    let mut done = std::collections::HashMap::new();
+    loop {
+        match agent_pass(c, &targets, reload, &mut done) {
+            Ok(()) if once => return Ok(()),
+            Err(e) if once => return Err(e),
+            Ok(()) => {}
+            Err(e) => eprintln!("agent: {} (retrying in {interval}s)", e.message),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval.max(1)));
+    }
+}
+
+fn agent_pass(
+    c: &Client,
+    targets: &[(String, PathBuf)],
+    reload: &[String],
+    done: &mut std::collections::HashMap<String, i64>,
+) -> Result<(), CliError> {
+    let mut changed = Vec::new();
+    for (path, file) in targets {
+        let v = fetch(c, path, None)?;
+        let version = v["version"].as_i64().unwrap_or_default();
+        if done.get(path) == Some(&version) && file.exists() {
+            continue;
+        }
+        let value = zeroize::Zeroizing::new(s(&v["value"]));
+        write_private(file, value.as_bytes(), true)?;
+        eprintln!("agent: wrote {path} v{version} to {}", file.display());
+        changed.push((path, version));
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    if !reload.is_empty() {
+        let status = std::process::Command::new(&reload[0])
+            .args(&reload[1..])
+            .env_remove("SECRETFLOW_TOKEN")
+            .status()
+            .map_err(|e| CliError::new(exit::FAILED, format!("cannot start '{}': {e}", reload[0])))?;
+        if !status.success() {
+            return Err(CliError::new(
+                exit::FAILED,
+                format!("reload command failed ({status}); not acknowledging"),
+            ));
+        }
+    }
+    for (path, version) in changed {
+        c.post(&format!("/v1/secrets/{}:ack", q(path)), &json!({"version": version}))?;
+        eprintln!("agent: acknowledged {path} v{version}");
+        done.insert(path.clone(), version);
+    }
+    Ok(())
 }
 
 fn run_with_env(c: &Client, vars: &[String], command: &[String]) -> Result<(), CliError> {
