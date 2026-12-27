@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 secretflow-core.workspace = true
+secretflow-client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true

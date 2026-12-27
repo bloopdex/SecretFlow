@@ -10,6 +10,9 @@ updates:
         patterns: [aead, chacha20poly1305, digest, hkdf, hmac, sha2]
       cargo-minor:
         update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /sdk/typescript
+    schedule: { interval: weekly }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }

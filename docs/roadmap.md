@@ -54,7 +54,8 @@ Versions are milestones, not promises: a major version is cut only at a real com
   completion and unprotect; audited break-glass. Approvals for grant changes not built (no requester yet)
 - ~~Agent~~ — DONE 2026-12-27: `secretflow agent` (render → reload → acknowledge). First because it strengthens the
   adoption evidence the core differentiator depends on, client-side only
-- SDK: a small Rust crate and a TypeScript client over the documented API
+- ~~SDKs~~ — DONE 2026-12-27: `secretflow-client` (Rust; the CLI is built on it) and `sdk/typescript` (no runtime
+  dependencies, tested against the real binary in CI). Not published to registries until the package name is decided
 - OIDC workload identity exchange (GitHub Actions, Kubernetes service-account tokens) for 3.x
 
 ## Phase 7 — Dashboard
@@ -70,5 +71,6 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 6: the SDKs (Rust crate over the API, TypeScript client).
+Phase 6: dynamic PostgreSQL credentials feasibility probe (lease model, CI service container), then decide whether
+Phase 6 closes with it or it moves to 2.x.
 Dynamic PostgreSQL credentials need a database to test against (CI service container): probe after the approvals.

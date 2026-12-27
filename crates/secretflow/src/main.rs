@@ -516,7 +516,7 @@ fn client(cli: &Cli) -> Result<Client, CliError> {
         .filter(|t| !t.is_empty())
         .or(profile.as_ref().and_then(|p| p.token.clone()));
     let ca = cli.ca_cert.clone().or(profile.and_then(|p| p.ca_cert));
-    Client::new(server, token, ca.as_deref())
+    Ok(Client::new(server, token, ca.as_deref())?)
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
@@ -874,7 +874,7 @@ fn fetch(c: &Client, path: &str, version: Option<i64>) -> Result<Value, CliError
         Some(n) => format!("/v1/secrets/{}:value?version={n}", q(path)),
         None => format!("/v1/secrets/{}:value", q(path)),
     };
-    c.get(&url)
+    Ok(c.get(&url)?)
 }
 
 fn secret_cmd(c: &Client, cmd: SecretCmd, out: &Out) -> Result<(), CliError> {
@@ -1051,8 +1051,8 @@ fn provider_rotation(
     let p = q(path);
     let latest = match c.get(&format!("/v1/secrets/{p}:rotation")) {
         Ok(v) => Some(v),
-        Err(e) if e.code == exit::NOT_FOUND => None, // never rotated, or not visible: the rotate call decides
-        Err(e) => return Err(e),
+        Err(e) if e.status == Some(404) => None, // never rotated, or not visible: the rotate call decides
+        Err(e) => return Err(e.into()),
     };
     let r = match latest {
         Some(r) if r["state"] == "staged" => {
@@ -1088,7 +1088,7 @@ fn provider_rotation(
             ));
         }
     }
-    c.post(&format!("/v1/secrets/{p}:promote"), &json!({}))
+    Ok(c.post(&format!("/v1/secrets/{p}:promote"), &json!({}))?)
 }
 
 fn run_provider(provider: &[String], phase: &str, path: &str, version: i64, value: &str) -> Result<i32, CliError> {
@@ -1259,13 +1259,12 @@ fn agent_pass(
 ) -> Result<(), CliError> {
     let mut changed = Vec::new();
     for (path, file) in targets {
-        let v = fetch(c, path, None)?;
-        let version = v["version"].as_i64().unwrap_or_default();
+        let v = c.value(path, None)?;
+        let version = v.version;
         if done.get(path) == Some(&version) && file.exists() {
             continue;
         }
-        let value = zeroize::Zeroizing::new(s(&v["value"]));
-        write_private(file, value.as_bytes(), true)?;
+        write_private(file, v.value.as_bytes(), true)?;
         eprintln!("agent: wrote {path} v{version} to {}", file.display());
         changed.push((path, version));
     }
@@ -1286,7 +1285,7 @@ fn agent_pass(
         }
     }
     for (path, version) in changed {
-        c.post(&format!("/v1/secrets/{}:ack", q(path)), &json!({"version": version}))?;
+        c.acknowledge(path, version)?;
         eprintln!("agent: acknowledged {path} v{version}");
         done.insert(path.clone(), version);
     }

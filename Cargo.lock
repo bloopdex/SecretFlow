@@ -1376,6 +1376,7 @@ dependencies = [
  "clap_complete",
  "rcgen",
  "rustls",
+ "secretflow-client",
  "secretflow-core",
  "serde",
  "serde_json",
@@ -1384,6 +1385,15 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "ureq",
+ "zeroize",
+]
+
+[[package]]
+name = "secretflow-client"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
  "ureq",
  "zeroize",
 ]
