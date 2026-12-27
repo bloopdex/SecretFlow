@@ -80,12 +80,13 @@ rate limiting).
 
 Benchmarks in docs/benchmarks.md; test catalogue in docs/testing.md; CI on Linux, Windows and macOS.
 
-## Phase 10 — Release 1.0.0
+## Phase 10 — Release 1.0.0: DONE 2026-12-27
 
-Release-candidate build through the release workflow, then tag `v1.0.0`; compatibility promise in
-docs/compatibility.md.
+Release candidate (workflow_dispatch) green on 12bca84; tag `v1.0.0` released with Linux, Windows and macOS archives and
+SHA256SUMS: https://github.com/bloopdex/SecretFlow/releases/tag/v1.0.0. Rulesets: no force-push or deletion on
+`main`; release tags immutable. Compatibility promise: docs/compatibility.md.
 
 ## Next concrete task
 
-Phase 10: bump to 1.0.0, run the release workflow as a release candidate, tag when green.
-Dynamic PostgreSQL credentials (2.x) need a database to test against (CI service container).
+Evolution (Phases 11–13). A major version only for a real breaking need, with an ADR. Candidates: dynamic PostgreSQL
+credentials with leases (needs a CI service container), OIDC workload identity, MACs on grants and identities.
