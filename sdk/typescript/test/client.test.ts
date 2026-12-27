@@ -63,5 +63,8 @@ test("tokens never go over plain HTTP to a remote host", () => {
   assert.ok(!isLoopbackUrl("http://127.0.0.1.evil.com") && !isLoopbackUrl("http://10.0.0.1"));
   assert.throws(() => new SecretFlowClient({ server: "http://10.0.0.1:8200", token: "t" }), SecretFlowError);
   assert.throws(() => new SecretFlowClient({ server: "HTTP://10.0.0.1:8200", token: "t" }), SecretFlowError);
+  assert.equal(new SecretFlowClient({ server: "http://127.0.0.1:1///" }).server, "http://127.0.0.1:1");
+  // Linear in the slashes: the regex this replaced took seconds on input like this.
+  assert.equal(new SecretFlowClient({ server: "http://h" + "/".repeat(100000) + "x" }).server.length, 100009);
   new SecretFlowClient({ server: "https://10.0.0.1:8200", token: "t" });
 });

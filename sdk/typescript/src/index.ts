@@ -50,7 +50,10 @@ export class SecretFlowClient {
         "refusing to send a token over plain HTTP to a non-loopback server; use https://",
       );
     }
-    this.server = server.replace(/\/+$/, "");
+    // A loop, not /\/+$/: that regex is quadratic on a long run of slashes that are not at the end (CodeQL #5).
+    let end = server.length;
+    while (end > 0 && server[end - 1] === "/") end--;
+    this.server = server.slice(0, end);
     this.#token = token;
   }
 
