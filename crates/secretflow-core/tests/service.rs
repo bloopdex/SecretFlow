@@ -600,6 +600,30 @@ fn adoption_deadline_is_reported_and_audited_once_but_never_revokes() {
 }
 
 #[test]
+fn reading_a_staged_version_is_not_adoption() {
+    let mut e = Env::new();
+    e.create("db/main", VALUE);
+    let bot = e.identity(
+        "rotator",
+        IdentityKind::Service,
+        &[(&[Action::Read, Action::Rotate], "db/**", None)],
+    );
+    let staged = RotateRequest {
+        value: NewValue {
+            value: Some("pg-password-0b9e8d7c6a5f".into()),
+            generate_length: None,
+        },
+        stage_only: true,
+        ..Default::default()
+    };
+    let r = e.svc.rotate(&bot, "db/main", staged).unwrap();
+    e.svc.fetch_value(&bot, "db/main", Some(r.rotation.to_version)).unwrap();
+    assert!(e.svc.describe(&e.admin, "db/main").unwrap().consumers.is_empty());
+    e.svc.fetch_value(&bot, "db/main", None).unwrap(); // a current read does register it
+    assert_eq!(e.svc.describe(&e.admin, "db/main").unwrap().consumers.len(), 1);
+}
+
+#[test]
 fn emergency_revocation_and_backup_restore() {
     let mut e = Env::new();
     e.create("db/a", VALUE);

@@ -285,6 +285,21 @@ enum RotationCmd {
         #[arg(long)]
         reason: String,
     },
+    /// Rotate through a provider plug-in: stage a generated value, run `PROVIDER... apply` then `PROVIDER... verify`
+    /// with the new value on stdin, and promote when both succeed. After a failure the version stays staged: rerun to
+    /// resume with the same value, or `rotation cancel`.
+    Run {
+        path: String,
+        #[arg(long, default_value_t = 32)]
+        generate: usize,
+        #[arg(long, default_value = "provider rotation")]
+        reason: String,
+        #[arg(long)]
+        adopt_within_days: Option<i64>,
+        /// The provider command (after `--`); `apply` or `verify` is appended as its last argument.
+        #[arg(required = true, last = true)]
+        provider: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -893,9 +908,91 @@ fn rotation_cmd(c: &Client, cmd: RotationCmd, out: &Out) -> Result<(), CliError>
         RotationCmd::Cancel { path, reason } => {
             c.post(&format!("/v1/secrets/{}:cancel", q(&path)), &json!({"reason": reason}))?
         }
+        RotationCmd::Run {
+            path,
+            generate,
+            reason,
+            adopt_within_days,
+            provider,
+        } => provider_rotation(c, &path, generate, &reason, adopt_within_days, &provider)?,
     };
     out.show(&v, rotation_text);
     Ok(())
+}
+
+/// Stage (or resume a staged rotation), apply and verify through the provider, then promote. Never cancels on its
+/// own: after a failed apply the target system may already hold the new value, so the staged version must survive.
+fn provider_rotation(
+    c: &Client,
+    path: &str,
+    generate: usize,
+    reason: &str,
+    adopt_within_days: Option<i64>,
+    provider: &[String],
+) -> Result<Value, CliError> {
+    let p = q(path);
+    let latest = match c.get(&format!("/v1/secrets/{p}:rotation")) {
+        Ok(v) => Some(v),
+        Err(e) if e.code == exit::NOT_FOUND => None, // never rotated, or not visible: the rotate call decides
+        Err(e) => return Err(e),
+    };
+    let r = match latest {
+        Some(r) if r["state"] == "staged" => {
+            eprintln!("resuming staged rotation {} (v{})", r["id"], r["to_version"]);
+            r
+        }
+        Some(r) if r["state"] == "adopting" || r["state"] == "adopted" => {
+            return Err(CliError::new(
+                exit::CONFLICT,
+                format!(
+                    "rotation {} is already promoted; finish it with `rotation complete`",
+                    r["id"]
+                ),
+            ));
+        }
+        _ => {
+            let body = json!({"generate_length": generate, "reason": reason, "stage_only": true,
+                              "adopt_within_days": adopt_within_days});
+            c.post(&format!("/v1/secrets/{p}:rotate"), &body)?
+        }
+    };
+    let version = r["to_version"].as_i64().unwrap_or_default();
+    let value = zeroize::Zeroizing::new(s(&fetch(c, path, Some(version))?["value"]));
+    for phase in ["apply", "verify"] {
+        let code = run_provider(provider, phase, path, version, &value)?;
+        if code != 0 {
+            return Err(CliError::new(
+                exit::FAILED,
+                format!(
+                    "provider {phase} exited with {code}; v{version} stays staged. Fix and rerun to resume, or \
+                     `secretflow rotation cancel {path} --reason ...` (the target may already hold the new value)"
+                ),
+            ));
+        }
+    }
+    c.post(&format!("/v1/secrets/{p}:promote"), &json!({}))
+}
+
+fn run_provider(provider: &[String], phase: &str, path: &str, version: i64, value: &str) -> Result<i32, CliError> {
+    use std::io::Write;
+    let mut child = std::process::Command::new(&provider[0])
+        .args(&provider[1..])
+        .arg(phase)
+        .env("SECRETFLOW_PATH", path)
+        .env("SECRETFLOW_VERSION", version.to_string())
+        .env_remove("SECRETFLOW_TOKEN")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| CliError::new(exit::FAILED, format!("cannot start '{}': {e}", provider[0])))?;
+    // The value goes on stdin only: argv is visible to other local users, and environments leak to grandchildren.
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // A provider may exit without reading stdin; its exit status is what counts.
+    let _ = stdin.write_all(value.as_bytes());
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|e| CliError::new(exit::FAILED, format!("provider {phase}: {e}")))?;
+    Ok(status.code().unwrap_or(exit::FAILED))
 }
 
 fn rotation_text(r: &Value) -> String {

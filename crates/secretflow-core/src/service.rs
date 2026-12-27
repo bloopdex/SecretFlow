@@ -518,7 +518,8 @@ impl Service {
             Ok(s) => Zeroizing::new(s.to_owned()),
             Err(_) => return Err(fail(self, Error::integrity("stored value is not UTF-8"), Some(number))),
         };
-        let track = p.kind != IdentityKind::User;
+        // Reading a staged version (to apply it) is not adoption: only current/previous reads count as evidence.
+        let track = p.kind != IdentityKind::User && state != VersionState::Staged;
         let name = p.name.clone();
         self.write(p, "secret.read", path.as_str(), |tx, keys, now| {
             if track {

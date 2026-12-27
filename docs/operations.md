@@ -64,6 +64,32 @@ systemctl start secretflow
 Restoring an older backup brings back versions that were revoked after it was taken: revoke them again (the audit log of
 the running system, if kept, says which).
 
+## Provider rotation
+
+A provider is any executable that sets a credential on the target system. `secretflow rotation run` calls it twice,
+with `apply` and then `verify` appended to its arguments, the new value on stdin, and `SECRETFLOW_PATH` and
+`SECRETFLOW_VERSION` in its environment (`SECRETFLOW_TOKEN` is removed). Exit 0 means success.
+
+```bash
+# provider for a PostgreSQL role (sketch): apply sets the password, verify logs in with it
+case "$1" in
+  apply)  pw=$(cat); psql -v ON_ERROR_STOP=1 -c "ALTER ROLE app PASSWORD '$pw'" ;;   # quote properly in real use
+  verify) PGPASSWORD=$(cat) psql -h db -U app -c 'select 1' >/dev/null ;;
+esac
+```
+
+```bash
+secretflow rotation run database/production --adopt-within-days 7 -- /usr/local/lib/secretflow/pg-provider.sh
+```
+
+Providers must be idempotent: after a failure the version stays staged, and rerunning the same command resumes with
+the same value, so `apply` may run twice. SecretFlow never cancels on its own, because a failed `apply` may already
+have changed the target. Cancel only after checking the target (`rotation cancel PATH --reason ...`). After promotion
+the usual adoption gate applies: `rotation complete` once consumers have the new version.
+
+For scheduled rotation, run the same command from cron, a systemd timer or CI, with a token that has `rotate` on the
+path.
+
 ## Master-key rotation
 
 Rotate the master key on a schedule, when someone who had access leaves, or when the key file may have been copied:

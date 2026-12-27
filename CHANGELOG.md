@@ -28,5 +28,9 @@ there is no compatibility promise.
 - Adoption deadlines (`--adopt-within-days`, ADR-010): past the deadline a rotation is an `overdue_rotation` finding
   and the server records one `rotation.deadline_passed` audit event. Nothing is revoked automatically.
   Schema 2 (in-place upgrade).
+- `rotation run PATH -- PROVIDER...`: provider plug-in rotation. Stages a generated value, runs `PROVIDER apply` and
+  `PROVIDER verify` with the value on stdin, then promotes. A failure leaves the version staged; rerunning resumes
+  with the same value. Never cancels on its own.
+- Reading a staged version no longer registers the reader as a consumer (it is not adoption).
 - Tests for rotation steps surviving a restart between them (stage, retry with the idempotency key, promote, complete).
 - CI: fmt, clippy, tests on Linux/Windows/macOS, cargo-deny, gitleaks, CodeQL; tag-driven release workflow.

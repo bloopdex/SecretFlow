@@ -35,10 +35,11 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - [x] HMAC-chained audit for every operation and every denial
 - [x] End-to-end test through the real binary
 
-## Phase 5 — Lifecycle management: remaining tasks
+## Phase 5 — Lifecycle management: DONE 2026-12-27
 
-- [ ] Rotation from a provider plug-in (generate → verify new credential → promote) — the `staged` state exists for it
-- [ ] Automatic expiry policy: `max_age_days` drives a rotation-due list; optional scheduled rotation for generated values
+- [x] Rotation from a provider plug-in: `rotation run PATH -- PROVIDER...` (stage → apply → verify → promote; resumable)
+- [x] Expiry policy: `max_age_days` drives the `expiring` list in `status`. Scheduled rotation = `rotation run` from the
+  operator's scheduler (cron, systemd timer, CI); no server-side scheduler, because only a provider can change the target
 - [x] `status`/posture: stale secrets (90 d), stuck rotations (7 d), inactive consumers (30 d or never fetched)
 - [x] Consumer adoption deadline per rotation, with an audited timeout outcome. Outcome is escalate-only (finding +
   audit event, ADR-010); automatic force/cancel outcomes deliberately not built
@@ -67,4 +68,5 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 5: the provider step for staged versions (last Phase 5 item).
+Phase 6: pick and justify the first advanced capability (candidates below), starting with the dashboard prerequisites
+and dynamic PostgreSQL credentials.

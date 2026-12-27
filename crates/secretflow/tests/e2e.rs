@@ -202,6 +202,54 @@ fn full_lifecycle_over_http() {
         5
     );
 
+    // Provider rotation: apply fails at verify, the version stays staged, a rerun resumes with the same value.
+    cli.ok(
+        &root,
+        &[
+            "secret",
+            "create",
+            "provider/db",
+            "--env",
+            "production",
+            "--generate",
+            "24",
+        ],
+    );
+    let (script, provider): (_, Vec<String>) = if cfg!(windows) {
+        let p = dir.path().join("provider.cmd");
+        let body =
+            "@findstr \"^\" > \"%~f0.%1\"\r\n@if \"%1\"==\"verify\" if exist \"%~f0.fail\" exit /b 1\r\n@exit /b 0\r\n";
+        std::fs::write(&p, body).unwrap();
+        (p.clone(), vec![p.to_str().unwrap().into()])
+    } else {
+        let p = dir.path().join("provider.sh");
+        std::fs::write(&p, "cat > \"$0.$1\"\n[ \"$1\" != verify ] || [ ! -e \"$0.fail\" ]\n").unwrap();
+        (p.clone(), vec!["sh".into(), p.to_str().unwrap().into()])
+    };
+    let captured = |phase: &str| {
+        let f = format!("{}.{phase}", script.display());
+        std::fs::read_to_string(f).unwrap().trim().to_owned()
+    };
+    let mut run = vec!["rotation", "run", "provider/db", "--"];
+    run.extend(provider.iter().map(String::as_str));
+    std::fs::write(format!("{}.fail", script.display()), "").unwrap();
+    let failed = cli.run(&root, &run, None);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("stays staged"));
+    let provided = captured("apply");
+    assert_eq!(provided.len(), 32); // rotation run default
+    assert!(
+        cli.ok(&root, &["rotation", "status", "provider/db"])
+            .contains("state staged")
+    );
+    std::fs::remove_file(format!("{}.fail", script.display())).unwrap();
+    let promoted = cli.ok(&root, &run);
+    assert!(promoted.contains("state adopted"), "{promoted}"); // no registered consumers
+    assert_eq!(captured("apply"), provided, "resumed with the staged value");
+    assert_eq!(captured("verify"), provided);
+    assert_eq!(cli.ok(&root, &["secret", "get", "provider/db"]).trim(), provided);
+    assert_eq!(cli.code(&root, &run), 5, "already promoted");
+
     // Access explanation, audit, verification.
     let inspect = cli.ok(&root, &["access", "inspect", "api", "--path", "database/production"]);
     assert!(
@@ -270,7 +318,7 @@ fn full_lifecycle_over_http() {
 
     let logs = std::fs::read_to_string(&log).unwrap();
     assert!(logs.contains("secretflow::access"), "access log missing");
-    for leaked in [VALUE, new.as_str(), root.as_str(), api.as_str()] {
+    for leaked in [VALUE, new.as_str(), root.as_str(), api.as_str(), provided.as_str()] {
         assert!(!logs.contains(leaked), "server log contains a secret");
     }
 }

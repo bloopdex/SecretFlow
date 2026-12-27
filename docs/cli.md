@@ -40,6 +40,7 @@ secretflow secret ack PATH --version N
 secretflow rotation status PATH | list [--limit N] | promote PATH
 secretflow rotation complete PATH [--force --reason T]     # exit 5 while consumers have not adopted
 secretflow rotation cancel PATH --reason T
+secretflow rotation run PATH [--generate LEN] [--reason T] [--adopt-within-days N] -- PROVIDER [ARGS...]
 
 secretflow consumer list PATH | add PATH IDENTITY | remove PATH IDENTITY --reason T
 secretflow identity create NAME --kind user|application|service | list | disable NAME | enable NAME
