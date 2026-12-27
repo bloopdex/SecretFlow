@@ -37,6 +37,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | T13 | Old credential stays valid after rotation | revocation gated on adoption; fetches of revoked versions audited as failures | rotation tests |
 | T13b | Rotation stalls on a missing consumer; old credential lives on unnoticed | adoption deadline → `overdue_rotation` finding and one audited `rotation.deadline_passed` (ADR-010) | `adoption_deadline_*` test |
 | T20 | One compromised or mistaken identity revokes a production secret or forces a rotation | protected secrets need a second identity's approval; break-glass limited to admins, reason required, audited before it runs (ADR-011) | `protected_secrets_*` test, e2e |
+| T21 | Script injection in the dashboard steals the operator's token | data rendered with textContent only (guard test), CSP without inline code or foreign origins, no framing, token in per-tab session storage | dashboard guard test, e2e CSP check |
 | T14 | Concurrent rotations corrupt state | partial unique index: one open rotation per secret; one current version | concurrency test |
 | T15 | Replay of a captured request | TLS prevents capture; operations are idempotent or state-checked | — |
 | T16 | Backups expose plaintext | backup = SQLite copy of sealed data; key not included | backup test |

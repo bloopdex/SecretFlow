@@ -41,6 +41,9 @@ error: adoption_incomplete: 1 of 3 consumers have no evidence for version 2: nig
   (`secretflow access inspect`). A secret you may not see returns the same 404 as a secret that does not exist.
 - **Tamper-evident audit.** Every operation and every denial is logged in an HMAC chain. Events never contain values or
   tokens. `audit verify` detects edited, deleted and reordered events ([ADR-007](docs/adr/007-audit-hmac-chain.md)).
+- **Dashboard.** `/ui/` on the server: posture findings, inventory, secret detail with versions and per-consumer
+  adoption evidence, rotations, approvals (approve/reject), identities and grants, audit log with chain status. It
+  never requests a value; strict CSP, no third-party assets, token kept only in the tab's session storage.
 - **SDKs.** Rust (`crates/secretflow-client`, also what the CLI uses) and TypeScript (`sdk/typescript`, no runtime
   dependencies). Both refuse to send a token over plain HTTP to a remote host. See docs/sdk.md.
 - **Distribution.** HTTP API, CLI, environment injection (`secretflow run`), file delivery (`secretflow render`), and an agent (`secretflow agent`) that keeps files current and acknowledges

@@ -60,7 +60,7 @@ Versions are milestones, not promises: a major version is cut only at a real com
   dependencies, tested against the real binary in CI). Not published to registries until the package name is decided
 - OIDC workload identity exchange (GitHub Actions, Kubernetes service-account tokens) for 3.x
 
-## Phase 7 — Dashboard
+## Phase 7 — Dashboard: DONE 2026-12-27
 
 Operational views over the real API only (no mock data): overview/posture, inventory, secret detail with versions and
 consumers, rotation board with adoption, identities and grants with access explanations, audit with chain status.
@@ -73,5 +73,6 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 7: the dashboard, served by the binary over the same API, strict CSP, values never displayed.
+Phase 8: security and reliability hardening — threat-model review of every invariant against the code, fuzzing of
+request and path parsing, fault injection around rotation and storage.
 Dynamic PostgreSQL credentials need a database to test against (CI service container): probe after the approvals.

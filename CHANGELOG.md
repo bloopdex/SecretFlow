@@ -32,6 +32,9 @@ there is no compatibility promise.
   `PROVIDER verify` with the value on stdin, then promotes. A failure leaves the version staged; rerunning resumes
   with the same value. Never cancels on its own.
 - Reading a staged version no longer registers the reader as a consumer (it is not adoption).
+- Dashboard at `/ui/`, compiled into the binary: overview with posture findings and audit-chain status, secrets,
+  secret detail (versions, consumers and their adoption evidence, rotation), rotations, approvals with approve/reject,
+  access, audit. Never requests values; CSP `default-src 'none'`, scripts and styles from self only, no framing.
 - SDKs: `secretflow-client` (Rust; the CLI now uses it) and a dependency-free TypeScript client (`sdk/typescript`),
   each with `value`, `acknowledge` and typed errors carrying the server's stable codes.
 - Protected secrets and two-person approval (ADR-011): `secret protect`, `approval request|list|approve|reject`;

@@ -319,6 +319,18 @@ fn full_lifecycle_over_http() {
             .contains("approval.bypassed")
     );
 
+    // The dashboard is served with a CSP that forbids inline code and foreign origins.
+    let mut http = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    http.write_all(b"GET /ui/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut page = String::new();
+    std::io::Read::read_to_string(&mut http, &mut page).unwrap();
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(
+        page.to_lowercase()
+            .contains("content-security-policy: default-src 'none'; script-src 'self'")
+    );
+
     // Access explanation, audit, verification.
     let inspect = cli.ok(&root, &["access", "inspect", "api", "--path", "database/production"]);
     assert!(

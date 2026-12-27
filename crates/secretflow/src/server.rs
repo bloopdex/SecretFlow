@@ -91,8 +91,33 @@ async fn with_principal<T: Send + 'static>(
     .await
 }
 
+// The dashboard (Phase 7): static files compiled into the binary, same origin as the API.
+const UI_INDEX: &str = include_str!("../ui/index.html");
+const UI_JS: &str = include_str!("../ui/app.js");
+const UI_CSS: &str = include_str!("../ui/app.css");
+const UI_ICON: &str = include_str!("../ui/icon.svg");
+/// No inline code, no third-party origins, no framing: injected markup could not run or exfiltrate a token.
+const UI_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; \
+                      base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+fn ui(body: &'static str, content_type: &'static str) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, content_type),
+        (header::CONTENT_SECURITY_POLICY, UI_CSP),
+    ];
+    (headers, body).into_response()
+}
+
 fn router(st: Shared) -> Router {
     Router::new()
+        .route("/ui", get(|| async { axum::response::Redirect::permanent("/ui/") }))
+        .route("/ui/", get(|| async { ui(UI_INDEX, "text/html; charset=utf-8") }))
+        .route(
+            "/ui/app.js",
+            get(|| async { ui(UI_JS, "text/javascript; charset=utf-8") }),
+        )
+        .route("/ui/app.css", get(|| async { ui(UI_CSS, "text/css; charset=utf-8") }))
+        .route("/ui/icon.svg", get(|| async { ui(UI_ICON, "image/svg+xml") }))
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/secrets", get(list_secrets).post(create_secret))
@@ -544,6 +569,15 @@ pub async fn serve(svc: Service, addr: SocketAddr, tls: Option<Arc<ServerConfig>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dashboard_never_requests_values_or_writes_html() {
+        assert!(!UI_JS.contains(":value") && !UI_JS.contains("innerHTML") && !UI_JS.contains("outerHTML"));
+        assert!(
+            !UI_INDEX.contains("<script>") && !UI_INDEX.contains("style="),
+            "inline code is blocked by the CSP"
+        );
+    }
 
     #[test]
     fn post_quantum_key_exchange_is_preferred() {

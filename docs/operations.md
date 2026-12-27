@@ -141,3 +141,10 @@ later, `secretflow audit verify --expect-seq <seq>` detects a truncated tail.
 
 Schema migrations run automatically at startup, in one transaction. A binary refuses a database written by a newer
 version (`schema_too_new`). Take a backup before upgrading.
+
+## Dashboard
+
+Open `https://<server>/ui/` and sign in with a token. The dashboard shows only what that token may list; audit and
+access views need the `audit` and `admin` grants on `**`. It never displays secret values. The token stays in the
+tab's session storage until the tab closes or you sign out. Behind a reverse proxy, forward `/ui/` and `/v1/` to the
+same origin; the Content-Security-Policy only allows that origin.
