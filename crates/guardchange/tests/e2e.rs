@@ -616,3 +616,152 @@ fn native_tls_and_plain_http_refusal() {
     };
     assert_ne!(plain.code(&token, &["status"]), 0);
 }
+
+/// ADR-015: a database replaced by an older, internally consistent copy passes every in-database check; the anchor
+/// file outside it catches the rollback, also when the log was regrown past the anchor.
+#[test]
+fn a_database_rolled_back_behind_its_anchor_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let anchor = dir.path().join("anchor.json");
+    let server = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("server")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data)
+            .env("GUARDCHANGE_ANCHOR_FILE", &anchor)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let o = server(args);
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let refused = |args: &[&str], why: &str| {
+        let o = server(args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(
+            !o.status.success() && text.contains(why),
+            "{args:?} was not refused with {why:?}: {text}"
+        );
+    };
+    let anchored = || -> i64 {
+        let a: serde_json::Value = serde_json::from_slice(&std::fs::read(&anchor).unwrap()).unwrap();
+        assert_eq!(a["format"], "guardchange-audit-anchor/v1");
+        a["seq"].as_i64().unwrap()
+    };
+    let db = data.join("guardchange.db");
+    let head = || -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT MAX(seq) FROM audit", [], |r| r.get(0))
+            .unwrap()
+    };
+    ok(&["init", "--admin", "root"]);
+
+    // Configured but missing: refused, or deleting the file would switch the check off.
+    refused(&["run", "--listen", "127.0.0.1:0"], "does not exist");
+    refused(&["check"], "does not exist");
+    ok(&["anchor"]);
+    assert_owner_only(&anchor);
+    ok(&["anchor"]); // the head is the anchor itself: nothing to check after it
+    let first = anchored();
+    assert_eq!(head(), first);
+    let old = dir.path().join("old.db");
+    ok(&["backup", "--out", old.to_str().unwrap()]);
+    ok(&["issue-token", "root"]);
+    ok(&["anchor"]);
+    assert!(anchored() > first);
+
+    // The running server keeps the anchor current (the first re-anchor runs at startup).
+    let before = anchored();
+    let port = free_port();
+    let running = Server(
+        Command::new(BIN)
+            .args(["server", "run", "--listen", &format!("127.0.0.1:{port}"), "--data-dir"])
+            .arg(&data)
+            .env("GUARDCHANGE_ANCHOR_FILE", &anchor)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // Read errors are retried: on Windows the atomic replace can briefly block a reader.
+    while std::fs::read(&anchor)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|a| a["seq"].as_i64())
+        .is_none_or(|s| s <= before)
+    {
+        assert!(Instant::now() < deadline, "the server did not re-anchor");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(running);
+    let newest = anchored();
+    assert_eq!(head(), newest, "the anchor holds the head");
+
+    // Roll back to the older copy, as someone who can replace the database file but not the anchor would.
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(data.join(format!("guardchange.db{ext}")));
+    }
+    std::fs::copy(&old, &db).unwrap();
+    let plain = Command::new(BIN)
+        .args(["server", "check", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "without the anchor the older copy looks intact");
+    refused(&["check"], "audit anchor NOT extended");
+    refused(&["run", "--listen", "127.0.0.1:0"], "does not extend the audit anchor");
+    refused(&["anchor"], "does not extend the audit anchor");
+    // Rotating would re-chain the older copy and anchor it: refused before any new key exists.
+    let rejected_key = dir.path().join("rejected.key");
+    refused(
+        &[
+            "rotate-master-key",
+            "--new-master-key-file",
+            rejected_key.to_str().unwrap(),
+        ],
+        "does not extend the audit anchor",
+    );
+    assert!(!rejected_key.exists());
+
+    // Regrown past the anchored sequence number: the MAC there differs.
+    while head() <= newest {
+        ok(&["issue-token", "root"]);
+    }
+    refused(&["check"], "MAC differs from the anchor");
+    refused(&["run", "--listen", "127.0.0.1:0"], "does not extend the audit anchor");
+
+    // A deliberate restore is accepted with a reason, and the accepted rollback stays on record.
+    ok(&["anchor", "--reset", "--reason", "restored the pre-incident backup"]);
+    assert!(ok(&["check"]).contains("audit anchor extended"));
+    let count = |action: &str| -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM audit WHERE action = ?1", [action], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!((count("system.anchor_created"), count("system.anchor_reset")), (1, 1));
+
+    // A damaged anchor file is refused like a missing one; only an audited reset replaces it.
+    std::fs::write(&anchor, "{ not an anchor").unwrap();
+    refused(&["run", "--listen", "127.0.0.1:0"], "is not an audit anchor");
+    refused(&["anchor"], "is not an audit anchor");
+    refused(&["anchor", "--reset", "--reason", " "], "--reason must say why");
+    ok(&["anchor", "--reset", "--reason", "anchor volume restored from tape"]);
+    assert_eq!(count("system.anchor_reset"), 2);
+    assert!(ok(&["check"]).contains("audit anchor extended"));
+
+    // Master-key rotation re-chains every MAC: it checks the anchor first and re-anchors after.
+    let new_key = dir.path().join("new.key");
+    ok(&["rotate-master-key", "--new-master-key-file", new_key.to_str().unwrap()]);
+    assert!(ok(&["check", "--master-key-file", new_key.to_str().unwrap()]).contains("audit anchor extended"));
+}

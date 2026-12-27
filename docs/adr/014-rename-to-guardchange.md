@@ -26,7 +26,7 @@ What changes in 1.2.0:
 What does not change, because these are format identifiers and changing them would break installations for a
 cosmetic reason:
 
-- the HKDF info strings (`secretflow/kek/v1`, `secretflow/audit/v1`, `secretflow/token/v1`, `secretflow/authz/v1`);
+- the HKDF salt `secretflow` and the HKDF info strings (`secretflow/kek/v1`, `secretflow/audit/v1`, `secretflow/token/v1`, `secretflow/authz/v1`);
 - the AEAD associated data (`secretflow/v1|…`) and the master-key header `secretflow-master-key-v1:`;
 - the `sft_` token prefix, the HTTP API (`/v1`) and the database schema.
 

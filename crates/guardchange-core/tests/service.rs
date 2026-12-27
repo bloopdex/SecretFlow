@@ -1564,3 +1564,56 @@ fn rotation_steps_survive_a_restart_between_them() {
         RotationState::Completed
     );
 }
+
+/// ADR-015. The full check recomputes the whole chain; the periodic one reads only the events after the anchor.
+#[test]
+fn an_anchor_detects_rollback_truncation_and_rewrites() {
+    use guardchange_core::audit::Anchor;
+    let setup = || {
+        let mut e = Env::new();
+        e.create("a/b", VALUE);
+        let a = Anchor::of(&e.svc.verify_audit_chain().unwrap(), 0);
+        e.svc.record_system_event("test.marker", serde_json::json!({})).unwrap();
+        let conn = rusqlite::Connection::open(&e.db).unwrap();
+        (e, a, conn)
+    };
+    let both = |e: &Env, a: &Anchor| [true, false].map(|full| e.svc.check_anchor(a, full).unwrap());
+
+    let (e, a, conn) = setup();
+    for v in both(&e, &a) {
+        assert!(v.ok && v.head_seq == a.seq + 1, "{v:?}");
+    }
+    // An edit under the anchor: only the full check recomputes those events (the server runs it at startup).
+    conn.execute("UPDATE audit SET actor = 'mallory' WHERE seq = 2", [])
+        .unwrap();
+    let [full, periodic] = both(&e, &a);
+    assert_eq!((full.ok, full.first_failure, periodic.ok), (false, Some(2), true));
+
+    // An edit after the anchor, the anchored event rewritten, the log truncated before it: both checks.
+    for (edit, why) in [
+        ("UPDATE audit SET actor = 'mallory' WHERE seq = ?1 + 1", "MAC mismatch"),
+        ("UPDATE audit SET mac = X'00' WHERE seq = ?1", "MAC"),
+        ("DELETE FROM audit WHERE seq >= ?1", "truncated"),
+    ] {
+        let (e, a, conn) = setup();
+        conn.execute(edit, [a.seq]).unwrap();
+        for v in both(&e, &a) {
+            assert!(!v.ok && v.problem.as_deref().unwrap().contains(why), "{edit}: {v:?}");
+        }
+    }
+
+    // A whole log rewritten consistently (rolled back and regrown, here another installation): every event chains,
+    // only the MAC at the anchored sequence number differs.
+    let (other, _, _) = setup();
+    let (_, a, _) = setup();
+    for v in both(&other, &a) {
+        assert!(
+            !v.ok && v.problem.as_deref().unwrap().contains("MAC differs from the anchor"),
+            "{v:?}"
+        );
+    }
+
+    let (e, mut a, _) = setup();
+    a.format = "something-else".into();
+    assert_eq!(e.svc.check_anchor(&a, true).unwrap_err().code, "invalid_request");
+}

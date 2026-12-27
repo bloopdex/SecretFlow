@@ -76,7 +76,9 @@ systemctl start guardchange
 ```
 
 `server check` opens every stored version, verifies the whole audit chain, every token row's MAC and the authorization
-seal; it exits non-zero on any failure.
+seal; it exits non-zero on any failure. With an audit anchor (*Audit anchors*), a restored backup is older than the
+anchor and the server refuses it until you accept it: `guardchange server anchor --reset --reason "restored the
+2027-01-01 backup after INC-42"` (server stopped), which records the old anchor and the reason in the audit log.
 Restoring an older backup brings back versions that were revoked after it was taken: revoke them again (the audit log of
 the running system, if kept, says which).
 
@@ -193,7 +195,32 @@ anchor detects that (*Audit anchors*).
 
 ## Audit anchors
 
-`guardchange audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
+**Anchor file (ADR-015).** Someone who can replace the database file can put back an older copy: its audit chain and
+authorization seal are valid for its own past, so every check inside the database passes, and revoked tokens, removed
+grants and retired versions return. An anchor file outside the database records the newest audit head and catches
+that:
+
+```bash
+guardchange server anchor --data-dir /var/lib/guardchange --anchor-file /var/lib/guardchange-anchor/anchor.json
+guardchange server run ... --anchor-file /var/lib/guardchange-anchor/anchor.json   # or GUARDCHANGE_ANCHOR_FILE
+```
+
+- The server refuses to start when the file is missing or the database does not extend it. While running it
+  re-anchors every 10 seconds when the log grew, and at a clean shutdown; if the database stops extending the anchor
+  under it, it logs `anchor_mismatch` and exits. A rollback to a state newer than the last re-anchor (at most 10
+  seconds old) is not detected.
+- `server check --anchor-file` reports the comparison. `server rotate-master-key --anchor-file` checks the anchor
+  first and re-anchors after, since rotation changes every MAC.
+- After restoring a backup on purpose, or when the anchor file was lost or damaged: `server anchor --reset --reason
+  ...` (server stopped). It is audited (`system.anchor_reset`, with what the file held); a first anchor is audited
+  as `system.anchor_created`.
+- **Where to keep it decides what it protects.** In the data directory it only catches a restored database file
+  alone. The server replaces the file by rename, so it needs a directory of its own that it can write. Put that
+  directory on a volume or mount outside whatever replaces or snapshots the database (backup tooling, a storage
+  administrator, a volume snapshot), or copy each new anchor to write-once storage. Someone
+  holding the server account itself can rewrite both files; that is outside the threat model.
+
+**Exported heads.** Independently of the file, `guardchange audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
 later, `guardchange audit verify --expect-seq <seq> --expect-mac <mac>` detects a truncated tail, and a log truncated
 and regrown (or rolled back to an old copy) past the anchor. `server rotate-master-key` re-chains the log, so export a
 fresh anchor after it; its `system.master_key_rotated` event records the previous head to link old anchors to the new chain.
