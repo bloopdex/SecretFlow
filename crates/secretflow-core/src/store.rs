@@ -141,15 +141,11 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub fn open(path: &Path) -> Result<Connection> {
     // Owner-only before SQLite writes anything: the database, and on Windows its -wal and -shm, which SQLite creates
     // lazily and without copying the database's permissions (on Unix it gives them the database's mode).
-    let mut files = vec![path.as_os_str().to_owned()];
-    #[cfg(windows)]
-    for ext in ["-wal", "-shm"] {
-        let mut side = path.as_os_str().to_owned();
-        side.push(ext);
-        files.push(side);
-    }
-    for f in &files {
-        private(Path::new(f))?;
+    let suffixes: &[&str] = if cfg!(windows) { &["", "-wal", "-shm"] } else { &[""] };
+    for ext in suffixes {
+        let mut f = path.as_os_str().to_owned();
+        f.push(ext);
+        private(Path::new(&f))?;
     }
     let conn = Connection::open(path)?;
     configure(&conn)?;
@@ -265,19 +261,66 @@ mod windows_acl {
                 .output()
                 .map_err(|e| Error::internal(format!("cannot run icacls.exe: {}", e.kind())))
         };
+        let fail = |why: String| {
+            Error::internal(format!(
+                "cannot restrict the ACL of {} ({why}); keep SecretFlow data on an NTFS volume",
+                path.display()
+            ))
+        };
+        let run = |args: &[&str]| -> Result<String> {
+            let out = icacls(args)?;
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            } else {
+                Err(fail(format!("icacls exit {:?}", out.status.code())))
+            }
+        };
         let grant = format!("*{sid}:{inherit}(F)");
-        let mut out = icacls(&["/inheritance:r", "/grant:r", &grant, "/q"])?;
-        if out.status.success() {
-            out = icacls(&["/setowner", &format!("*{sid}"), "/q"])?;
+        run(&["/inheritance:r", "/grant:r", &grant, "/q"])?;
+        run(&["/setowner", &format!("*{sid}"), "/q"])?;
+        // /inheritance:r drops inherited entries and /grant:r replaces only ours: explicit entries for others (a
+        // creator's default ACL, an earlier grant) survive. Remove them by the names icacls prints, then re-grant.
+        let mut names = entries(&run(&[])?, &path.to_string_lossy());
+        if names.len() != 1 {
+            let mut args = vec!["/remove"];
+            args.extend(names.iter().map(String::as_str));
+            run(&args)?;
+            run(&["/grant:r", &grant, "/q"])?;
+            names = entries(&run(&[])?, &path.to_string_lossy());
         }
-        if out.status.success() {
+        // Verified, not assumed: exactly one entry, ours, full control.
+        if names.len() == 1 {
             Ok(())
         } else {
-            Err(Error::internal(format!(
-                "cannot restrict the ACL of {} (icacls exit {:?}); keep SecretFlow data on an NTFS volume",
-                path.display(),
-                out.status.code()
-            )))
+            Err(fail(format!("{} entries remain", names.len())))
+        }
+    }
+
+    /// The principals of an `icacls PATH` listing, as icacls accepts them back (`*SID` when a SID is unnamed).
+    fn entries(listing: &str, path: &str) -> Vec<String> {
+        listing
+            .lines()
+            .filter_map(|l| {
+                let l = l.strip_prefix(path).unwrap_or(l);
+                let name = l[..l.find(":(")?].trim();
+                Some(if name.starts_with("S-1-") {
+                    format!("*{name}")
+                } else {
+                    name.to_owned()
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn listing_names_are_parsed() {
+            let listing = "C:\\d\\f.db NT AUTHORITY\\SYSTEM:(I)(F)\n             S-1-5-21-1-2-3-1001:(F)\n\nSuccessfully processed 1 files; Failed processing 0 files\n";
+            assert_eq!(
+                super::entries(listing, "C:\\d\\f.db"),
+                ["NT AUTHORITY\\SYSTEM", "*S-1-5-21-1-2-3-1001"]
+            );
         }
     }
 }
@@ -640,6 +683,35 @@ mod tests {
             acl.len() == 1 && acl[0].ends_with(":(I)(F)"),
             "inherited owner-only: {acl:?}"
         );
+    }
+
+    /// CI regression: a directory or file can carry explicit entries for others (a creator's default ACL, an
+    /// earlier grant). `/inheritance:r` and `/grant:r` alone leave those in place.
+    #[cfg(windows)]
+    #[test]
+    fn explicit_entries_for_others_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("data");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        for (p, ace) in [(&sub, "*S-1-5-32-545:(OI)(CI)(R)"), (&file, "*S-1-5-32-545:(R)")] {
+            // Explicit (not inherited) entries for BUILTIN\Users and SYSTEM, by SID so the test is locale-free.
+            let ok = std::process::Command::new("icacls")
+                .arg(p)
+                .args(["/grant", ace, "/grant", "*S-1-5-18:(F)", "/q"])
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            assert!(acl_entries(p).len() > 2);
+            super::restrict(p, 0o700).unwrap();
+            let acl = acl_entries(p);
+            assert!(
+                acl.len() == 1 && !acl[0].contains("(I)") && acl[0].ends_with("(F)"),
+                "{}: {acl:?}",
+                p.display()
+            );
+        }
     }
 
     #[cfg(unix)]

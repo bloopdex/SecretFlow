@@ -12,7 +12,10 @@ writer of the database can do; this closes who can read or write the files in th
 **Decision.** On Windows, `store::restrict` replaces the ACL of a file or directory. It removes inheritance and
 grants full control to the SID of the user running the process, and nobody else. It then makes that SID the owner:
 a file first created by someone else (say a planted, empty `secretflow.db`) would otherwise stay theirs, and an
-owner can always rewrite the ACL. On a directory the entry is
+owner can always rewrite the ACL. Explicit entries for anyone else (a creator's default ACL, an earlier grant)
+are then removed by name and the result is read back: anything but exactly one full-control entry is an error.
+The first implementation missed such explicit entries; Windows CI caught it (runner directories carry explicit
+SYSTEM and Administrators entries), and `explicit_entries_for_others_are_removed` now covers it. On a directory the entry is
 inheritable (`(OI)(CI)`), so files created in the data directory are owner-only from the moment they exist. This is
 the closest equivalent of 0600/0700. It is applied where Unix sets modes, and before any content is written.
 
