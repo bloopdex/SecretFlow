@@ -111,7 +111,8 @@ impl fmt::Debug for Keyring {
 
 fn derive(master: &MasterKey, info: &str) -> Zeroizing<[u8; KEY_LEN]> {
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
-    Hkdf::<Sha256>::new(Some(b"guardchange"), &*master.0)
+    // The salt is a format identifier, like the info strings: never rename it (ADR-014).
+    Hkdf::<Sha256>::new(Some(b"secretflow"), &*master.0)
         .expand(info.as_bytes(), &mut *out)
         .expect("32 bytes is a valid HKDF-SHA256 output length");
     out
@@ -485,6 +486,26 @@ mod tests {
         assert_eq!(
             m.finalize().into_bytes().to_vec(),
             unhex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        );
+    }
+    /// Every derivation and associated-data format that existing installations depend on (ADR-014). A rename or
+    /// refactor that changes any of them makes every stored value and audit event unreadable; this pins them. The
+    /// expected digest was computed by the v1.1.0 code as well as this one.
+    #[test]
+    fn on_disk_formats_are_frozen() {
+        let mk = MasterKey(Zeroizing::new([7u8; KEY_LEN]));
+        let keys = Keyring::new(&mk, &[]);
+        let mut all = Vec::new();
+        all.extend(keys.active_key_id().as_bytes());
+        all.extend(keys.audit_mac(b"prev", b"message").1);
+        all.extend(keys.token_mac("token row"));
+        all.extend(keys.authz_keys.iter().flat_map(|k| k.to_vec()));
+        all.extend(value_aad("a/b", 3));
+        all.extend(dek_aad("a/b", 3, "0011223344556677"));
+        all.extend(MASTER_KEY_PREFIX.as_bytes());
+        assert_eq!(
+            hex(&Sha256::digest(&all)),
+            "87ac0e774dc735962e2894351de249080e9cff55d3f67eac42c21c5b48e0fdb3"
         );
     }
 }

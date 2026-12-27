@@ -16,7 +16,8 @@ cargo test --workspace
 | TypeScript SDK (`sdk/typescript`, CI job `sdk-typescript`) | value, acknowledge, 404/401 error mapping and the plain-HTTP refusal against the real binary |
 | End-to-end | `crates/guardchange/tests/e2e.rs` | the real binary: init (stdout is the token alone), serve, CLI over HTTP through the lifecycle, exit codes, `run`, `render`, `access inspect`, audit verify, policy validate, backup/check; owner-only files on every OS; a tampered seal stops `check` and `run`, `server reseal` recovers; SIGTERM shuts down cleanly (Unix); server logs contain no value or token |
 | Server/client unit | `crates/guardchange/src/{server,client}.rs` | verb parsing, plain HTTP refused off loopback, post-quantum group preferred, no tokens over plain HTTP to remote hosts |
-| Known-answer | `crypto.rs` | XChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256 against published vectors |
+| Known-answer | `crypto.rs` | XChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256 against published vectors; `on_disk_formats_are_frozen` pins every derivation, associated-data and key-file format that existing installations depend on (output identical to 1.1.0; ADR-014) |
+| Upgrade from releases (`scripts/upgrade-from-release.sh`, CI job `upgrade`) | the published 1.0.0 and 1.1.0 Linux binaries (checksums verified) create an installation; this build opens it in place, values, grants and the audit chain intact; the pre-upgrade backup still opens with the old binary |
 | TLS end-to-end | `e2e::native_tls_and_plain_http_refusal` | HTTPS with a private CA, untrusted certificate refused, plain HTTP to the TLS port fails |
 
 CI runs the suite on Linux, Windows and macOS, plus clippy `-D warnings`, cargo-deny, gitleaks and CodeQL.
