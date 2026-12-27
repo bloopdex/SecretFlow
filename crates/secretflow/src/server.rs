@@ -11,7 +11,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 use secretflow_core::Error;
 use secretflow_core::model::IdentityKind;
@@ -359,32 +365,131 @@ async fn audit_verify(State(st): State<Shared>, h: HeaderMap, Query(q): Query<Au
     ok(with_principal(&st, &h, move |s, p| s.audit_verify(p, q.expect_seq)).await?)
 }
 
-/// Plain HTTP exposes tokens and values on the network. It is accepted on loopback, or elsewhere only when the
-/// operator states that a TLS-terminating proxy sits in front.
-pub fn check_listen(addr: &SocketAddr, behind_tls_proxy: bool) -> Result<(), Error> {
-    if addr.ip().is_loopback() || behind_tls_proxy {
+/// Plain HTTP exposes tokens and values on the network. It is accepted on loopback, with native TLS, or elsewhere only
+/// when the operator states that a TLS-terminating proxy sits in front.
+pub fn check_listen(addr: &SocketAddr, tls: bool, behind_tls_proxy: bool) -> Result<(), Error> {
+    if tls || addr.ip().is_loopback() || behind_tls_proxy {
         Ok(())
     } else {
         Err(Error::invalid(
-            "refusing to serve plain HTTP on a non-loopback address; put a TLS-terminating proxy in front and pass --behind-tls-proxy",
+            "refusing to serve plain HTTP on a non-loopback address; pass --tls-cert/--tls-key, or put a TLS-terminating proxy in front and pass --behind-tls-proxy",
         ))
     }
 }
 
-pub async fn serve(svc: Service, addr: SocketAddr) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(target: "secretflow::server", addr = %listener.local_addr()?, "listening");
-    axum::serve(listener, router(svc))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!(target: "secretflow::server", "shutting down");
-        })
-        .await
+/// Loads a PEM certificate chain and private key into a rustls server configuration: TLS 1.2 and 1.3, aws-lc-rs, whose
+/// default key exchange prefers the hybrid post-quantum X25519MLKEM768 (ADR-009).
+pub fn tls_config(cert: &std::path::Path, key: &std::path::Path) -> Result<Arc<ServerConfig>, Error> {
+    let certs = CertificateDer::pem_file_iter(cert)
+        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+        .map_err(|_| Error::invalid("cannot read the TLS certificate chain (PEM)"))?;
+    if certs.is_empty() {
+        return Err(Error::invalid("the TLS certificate file holds no certificate"));
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|_| Error::invalid("cannot read the TLS private key (PEM)"))?;
+    let mut cfg =
+        ServerConfig::builder_with_provider(Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::internal(format!("TLS provider: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| Error::invalid(format!("TLS certificate and key are not usable together: {e}")))?;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// Seconds a client gets to finish the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A TLS listener for `axum::serve`. Handshakes run in their own tasks with a timeout, so a slow or silent client
+/// cannot stall the accept loop; finished streams arrive through a bounded channel.
+pub struct TlsListener {
+    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    local: SocketAddr,
+}
+
+impl TlsListener {
+    pub fn new(tcp: TcpListener, cfg: Arc<ServerConfig>) -> std::io::Result<Self> {
+        let local = tcp.local_addr()?;
+        let (tx, rx) = mpsc::channel(64);
+        let acceptor = TlsAcceptor::from(cfg);
+        tokio::spawn(async move {
+            loop {
+                let (stream, peer) = match tcp.accept().await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        // e.g. too many open files: back off instead of spinning.
+                        tracing::warn!(target: "secretflow::server", error = %e, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let (acceptor, tx) = (acceptor.clone(), tx.clone());
+                tokio::spawn(async move {
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                        Ok(Ok(tls)) => {
+                            let _ = tx.send((tls, peer)).await;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(target: "secretflow::server", %peer, error = %e, "TLS handshake failed")
+                        }
+                        Err(_) => tracing::debug!(target: "secretflow::server", %peer, "TLS handshake timed out"),
+                    }
+                });
+            }
+        });
+        Ok(Self { rx, local })
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(x) => x,
+            // The accept task never ends while the listener lives.
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!(target: "secretflow::server", "shutting down");
+}
+
+pub async fn serve(svc: Service, addr: SocketAddr, tls: Option<Arc<ServerConfig>>) -> std::io::Result<()> {
+    let tcp = TcpListener::bind(addr).await?;
+    tracing::info!(target: "secretflow::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
+    match tls {
+        Some(cfg) => {
+            axum::serve(TlsListener::new(tcp, cfg)?, router(svc))
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+        }
+        None => {
+            axum::serve(tcp, router(svc))
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_quantum_key_exchange_is_preferred() {
+        let p = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(p.kx_groups[0].name(), tokio_rustls::rustls::NamedGroup::X25519MLKEM768);
+    }
 
     #[test]
     fn verbs_split_on_the_last_colon() {
@@ -394,9 +499,10 @@ mod tests {
 
     #[test]
     fn plain_http_only_on_loopback_unless_proxied() {
-        assert!(check_listen(&"127.0.0.1:8200".parse().unwrap(), false).is_ok());
-        assert!(check_listen(&"[::1]:8200".parse().unwrap(), false).is_ok());
-        assert!(check_listen(&"0.0.0.0:8200".parse().unwrap(), false).is_err());
-        assert!(check_listen(&"0.0.0.0:8200".parse().unwrap(), true).is_ok());
+        assert!(check_listen(&"127.0.0.1:8200".parse().unwrap(), false, false).is_ok());
+        assert!(check_listen(&"[::1]:8200".parse().unwrap(), false, false).is_ok());
+        assert!(check_listen(&"0.0.0.0:8200".parse().unwrap(), false, false).is_err());
+        assert!(check_listen(&"0.0.0.0:8200".parse().unwrap(), false, true).is_ok());
+        assert!(check_listen(&"0.0.0.0:8200".parse().unwrap(), true, false).is_ok());
     }
 }

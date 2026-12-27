@@ -4,7 +4,7 @@ Current as of the unreleased 0.1 line. Each item says what would change it.
 
 | Limitation | Consequence | Plan |
 |---|---|---|
-| No native TLS | Non-loopback serving needs a TLS proxy (`--behind-tls-proxy`) | Native rustls listener (next) |
+| No mutual TLS; certificate reload needs a restart | — | mTLS with workload identity (3.x) |
 | Single node, single SQLite writer | No HA; writes serialize | Measure first; PostgreSQL store is a 3.x candidate (ADR-004) |
 | Master key in a file; no KMS/HSM; no unseal | Root of trust is file permissions | KMS/HSM key wrapping (evolution) |
 | No master-key rotation command | The keyring supports several keys and re-wrapping, but no CLI drives it yet | `server rotate-master-key` |

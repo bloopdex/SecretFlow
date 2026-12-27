@@ -241,3 +241,71 @@ fn full_lifecycle_over_http() {
         assert!(!logs.contains(leaked), "server log contains a secret");
     }
 }
+
+#[test]
+fn native_tls_and_plain_http_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let init = Command::new(BIN)
+        .args(["server", "init", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    let token = String::from_utf8(init.stdout).unwrap().trim().to_owned();
+
+    // Plain HTTP on a non-loopback address is refused before anything is bound.
+    let refused = Command::new(BIN)
+        .args(["server", "run", "--listen", "0.0.0.0:0", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+
+    let port = free_port();
+    let _server = Server(
+        Command::new(BIN)
+            .args(["server", "run", "--listen", &format!("127.0.0.1:{port}"), "--tls-cert"])
+            .arg(&cert)
+            .arg("--tls-key")
+            .arg(&key)
+            .arg("--data-dir")
+            .arg(&data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let https = Cli {
+        dir: dir.path(),
+        server: format!("https://localhost:{port}"),
+    };
+    let ca = cert.to_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while https.run(&token, &["--ca-cert", ca, "status"], None).status.code() == Some(6) {
+        assert!(Instant::now() < deadline, "TLS server did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        https
+            .ok(&token, &["--ca-cert", ca, "status"])
+            .contains("identity  admin")
+    );
+    // The self-signed certificate is not trusted without --ca-cert: the connection fails, no token is sent in clear.
+    assert_eq!(https.code(&token, &["status"]), 6);
+    // Plain HTTP to the TLS port gets no API response.
+    let plain = Cli {
+        dir: dir.path(),
+        server: format!("http://127.0.0.1:{port}"),
+    };
+    assert_ne!(plain.code(&token, &["status"]), 0);
+}

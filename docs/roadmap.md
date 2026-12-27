@@ -24,7 +24,7 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - [x] CI: fmt, clippy `-D warnings`, tests on three OSes, cargo-deny, gitleaks, CodeQL
 - [x] Error model (`error.rs`), structured JSON logs, health endpoint, configuration via flags/env
 - [x] Documentation structure (`docs/`), ADRs
-- [ ] First hosted CI run green (needs the GitHub push)
+- [x] First hosted CI run: tests green on Linux, Windows, macOS (run 52089254773); gitleaks false positive recorded in `.gitleaksignore`
 
 ## Phase 4 — Core MVP: Definition of Done
 
@@ -46,7 +46,7 @@ Versions are milestones, not promises: a major version is cut only at a real com
 
 ## Phase 6 — Advanced capabilities (candidates, each needs a justification first)
 
-- Native TLS listener (rustls) — high priority, removes the proxy requirement
+- ~~Native TLS listener~~ — DONE 2026-12-27 (ADR-009)
 - PostgreSQL dynamic credentials with leases (create role with `VALID UNTIL`, renew, revoke) — feasibility probe first
 - Approval workflow for `revoke`/`complete --force`/grant changes on sensitive paths (two-person rule)
 - Agent: a sidecar that keeps a file/env in sync and acknowledges automatically
@@ -66,5 +66,5 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Push to GitHub and get the first hosted CI run green; then native TLS (Phase 6 item promoted for security), then the
-remaining Phase 5 tasks.
+Phase 5 remaining tasks, starting with the posture/expiry report and crash-between-steps tests; then the master-key
+rotation command.

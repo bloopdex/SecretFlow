@@ -1,6 +1,6 @@
 # HTTP API v1
 
-Base URL: `http://127.0.0.1:8200` by default. All bodies are JSON. Every request except `/v1/health` needs
+Base URL: `http://127.0.0.1:8200` by default; `https://` when the server runs with `--tls-cert/--tls-key`. All bodies are JSON. Every request except `/v1/health` needs
 `Authorization: Bearer <token>`. Every response carries `Cache-Control: no-store`. Request bodies are limited to 128 KiB;
 values to 64 KiB.
 

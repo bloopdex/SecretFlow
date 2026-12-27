@@ -19,8 +19,11 @@ on Windows restrict the file's ACL yourself (see limitations).
 secretflow server run --data-dir /var/lib/secretflow --master-key-file /etc/secretflow/master.key --listen 127.0.0.1:8200
 ```
 
-- Plain HTTP is served only on loopback. To expose SecretFlow, put a TLS-terminating reverse proxy (Caddy, nginx) in front
-  and pass `--behind-tls-proxy`. Native TLS is planned.
+- To expose SecretFlow, serve HTTPS directly: `--tls-cert cert.pem --tls-key key.pem` (PEM; TLS 1.2/1.3, post-quantum
+  hybrid key exchange preferred; restart to load a renewed certificate). Plain HTTP is served only on loopback, or behind
+  a TLS-terminating proxy with `--behind-tls-proxy`.
+- Clients of a server with a private CA or self-signed certificate pass `--ca-cert ca.pem` (or `SECRETFLOW_CA_CERT`;
+  `login --ca-cert` stores it in the profile).
 - Logs: JSON lines on stderr (`SECRETFLOW_LOG=info|debug|warn`). Access lines carry method, path, status and latency —
   never bodies, values or tokens.
 - Health: `GET /v1/health` (no authentication).

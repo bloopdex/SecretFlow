@@ -58,6 +58,9 @@ pub struct Config {
 pub struct Profile {
     pub server: String,
     pub token: Option<String>,
+    /// PEM file of the CA (or self-signed certificate) to trust for this server instead of the public roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<PathBuf>,
 }
 
 pub fn config_path() -> PathBuf {
@@ -104,17 +107,45 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(server: String, token: Option<String>) -> Self {
+    /// `ca_cert`: trust only the certificates in this PEM file (private CA or self-signed server certificate).
+    pub fn new(server: String, token: Option<String>, ca_cert: Option<&std::path::Path>) -> Result<Self, CliError> {
+        if token.is_some() && server.starts_with("http://") && !is_loopback_url(&server) {
+            return Err(CliError::new(
+                exit::USAGE,
+                "refusing to send a token over plain HTTP to a non-loopback server; use https://",
+            ));
+        }
+        let mut tls = ureq::tls::TlsConfig::builder();
+        if let Some(path) = ca_cert {
+            let pem = std::fs::read(path)
+                .map_err(|e| CliError::new(exit::USAGE, format!("cannot read {}: {e}", path.display())))?;
+            let certs = ureq::tls::parse_pem(&pem)
+                .filter_map(|item| match item {
+                    Ok(ureq::tls::PemItem::Certificate(c)) => Some(Ok(c)),
+                    Ok(_) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CliError::new(exit::USAGE, format!("{}: {e}", path.display())))?;
+            if certs.is_empty() {
+                return Err(CliError::new(
+                    exit::USAGE,
+                    format!("{} holds no certificate", path.display()),
+                ));
+            }
+            tls = tls.root_certs(ureq::tls::RootCerts::Specific(std::sync::Arc::new(certs)));
+        }
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .tls_config(tls.build())
             .build()
             .into();
-        Self {
+        Ok(Self {
             agent,
             server: server.trim_end_matches('/').to_owned(),
             token: token.map(zeroize::Zeroizing::new),
-        }
+        })
     }
 
     pub fn get(&self, path: &str) -> Result<Value, CliError> {
@@ -168,6 +199,15 @@ impl Client {
     }
 }
 
+fn is_loopback_url(url: &str) -> bool {
+    let host = url.trim_start_matches("http://").split(['/', '?']).next().unwrap_or("");
+    let host = host
+        .rsplit_once(':')
+        .filter(|(h, p)| !h.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(h, _)| h);
+    matches!(host, "localhost" | "[::1]") || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Percent-encodes a query value (paths and identities are already restricted to URL-safe characters).
 pub fn q(s: &str) -> String {
     s.bytes()
@@ -176,4 +216,32 @@ pub fn q(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_tokens_only_to_loopback() {
+        for ok in [
+            "http://127.0.0.1:8200",
+            "http://localhost:8200/",
+            "http://[::1]:8200",
+            "http://127.0.0.5",
+        ] {
+            assert!(is_loopback_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://10.0.0.1:8200",
+            "http://example.com",
+            "http://127.0.0.1.evil.com:8200",
+            "http://localhost.evil.com",
+        ] {
+            assert!(!is_loopback_url(bad), "{bad}");
+        }
+        assert!(Client::new("http://10.0.0.1:8200".into(), Some("t".into()), None).is_err());
+        assert!(Client::new("https://10.0.0.1:8200".into(), Some("t".into()), None).is_ok());
+        assert!(Client::new("http://10.0.0.1:8200".into(), None, None).is_ok());
+    }
 }

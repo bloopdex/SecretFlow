@@ -10,3 +10,4 @@
 | [006](006-central-policy-engine.md) | One deny-by-default, explainable policy function |
 | [007](007-audit-hmac-chain.md) | Tamper-evident audit log as an HMAC chain |
 | [008](008-adoption-gated-rotation.md) | Rotation state machine; revocation gated on consumer adoption |
+| [009](009-native-tls-aws-lc-rs.md) | Native TLS with rustls + aws-lc-rs (post-quantum hybrid key exchange) |

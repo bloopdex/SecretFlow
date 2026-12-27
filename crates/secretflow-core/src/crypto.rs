@@ -374,4 +374,56 @@ mod tests {
     fn oversized_values_are_refused() {
         assert!(ring().seal("a", 1, &vec![0u8; MAX_VALUE_LEN + 1]).is_err());
     }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // Known-answer tests pin the primitives: a dependency upgrade that changes their output fails here.
+    #[test]
+    fn xchacha20poly1305_known_answer_draft_irtf_cfrg_xchacha_a_3_1() {
+        let key = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        let nonce = unhex("404142434445464748494a4b4c4d4e4f5051525354555657");
+        let aad = unhex("50515253c0c1c2c3c4c5c6c7");
+        let msg = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let expected = unhex(concat!(
+            "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb",
+            "96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e",
+            "c0875924c1c7987947deafd8780acf49"
+        ));
+        let cipher = XChaCha20Poly1305::new(key.as_slice().into());
+        let ct = cipher
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg, aad: &aad })
+            .unwrap();
+        assert_eq!(ct, expected);
+        let pt = cipher
+            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad })
+            .unwrap();
+        assert_eq!(pt, msg);
+    }
+
+    #[test]
+    fn hkdf_sha256_known_answer_rfc5869_case_1() {
+        let mut okm = [0u8; 42];
+        Hkdf::<Sha256>::new(Some(&unhex("000102030405060708090a0b0c")), &[0x0b; 22])
+            .expand(&unhex("f0f1f2f3f4f5f6f7f8f9"), &mut okm)
+            .unwrap();
+        assert_eq!(
+            okm.to_vec(),
+            unhex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+        );
+    }
+
+    #[test]
+    fn hmac_sha256_known_answer_rfc4231_case_2() {
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(b"Jefe").unwrap();
+        m.update(b"what do ya want for nothing?");
+        assert_eq!(
+            m.finalize().into_bytes().to_vec(),
+            unhex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        );
+    }
 }

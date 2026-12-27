@@ -17,4 +17,8 @@ there is no compatibility promise.
   identities, tokens, grants, access inspection, audit list/verify, environment injection (`run`), file delivery
   (`render`), offline policy validation, shell completions, profiles, JSON output, documented exit codes.
 - Operations: `server init`, `server run`, `server backup`, `server check` (opens every version, verifies the audit chain).
+- Native TLS: `server run --tls-cert/--tls-key` (rustls + aws-lc-rs, X25519MLKEM768 preferred; ADR-009); CLI
+  `--ca-cert`; the CLI refuses to send tokens over plain HTTP to non-loopback hosts.
+- Known-answer tests for XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha A.3.1), HKDF-SHA256 (RFC 5869) and HMAC-SHA256
+  (RFC 4231), so crypto dependency upgrades are checked against published vectors.
 - CI: fmt, clippy, tests on Linux/Windows/macOS, cargo-deny, gitleaks, CodeQL; tag-driven release workflow.

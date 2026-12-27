@@ -107,7 +107,7 @@ curl -s -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8200/v1/secrets/d
 - The database holds only sealed values and SHA-256 digests of tokens. Values are never written to logs, the audit log,
   errors or metadata responses, and tests check this.
 - Keep the master key apart from the database and its backups. A stolen database without the key yields nothing.
-- Plain HTTP is served only on loopback. Behind a TLS proxy, pass `--behind-tls-proxy`.
+- Native TLS (`--tls-cert/--tls-key`, rustls with post-quantum hybrid key exchange, [ADR-009](docs/adr/009-native-tls-aws-lc-rs.md)). Plain HTTP is served only on loopback, and the CLI will not send a token over plain HTTP to another host.
 - Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
 
 ## Deployment, backup and recovery

@@ -11,7 +11,9 @@ cargo test --workspace
 | State machine | `rotation.rs` | terminal states stay terminal; every step is idempotent; revocation is gated |
 | Service integration | `crates/secretflow-core/tests/service.rs` | security invariants on a real SQLite file: no plaintext/token in the DB, WAL, backup, audit or metadata; scoped authorization without an existence oracle; adoption-gated revocation; forced completion records stragglers; cancel restores; idempotency; 8 concurrent rotations admit exactly one; audit tampering (edit, delete, truncation with anchor) and wrong-key detection; token expiry/revocation/disabled identities; grant expiry; expiry warnings; backup/restore with integrity check |
 | End-to-end | `crates/secretflow/tests/e2e.rs` | the real binary: init, serve, CLI over HTTP through the lifecycle, exit codes, `run`, `render`, `access inspect`, audit verify, policy validate, backup/check; server logs contain no value or token |
-| Server unit | `crates/secretflow/src/server.rs` | verb parsing, plain HTTP refused off loopback |
+| Server/client unit | `crates/secretflow/src/{server,client}.rs` | verb parsing, plain HTTP refused off loopback, post-quantum group preferred, no tokens over plain HTTP to remote hosts |
+| Known-answer | `crypto.rs` | XChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256 against published vectors |
+| TLS end-to-end | `e2e::native_tls_and_plain_http_refusal` | HTTPS with a private CA, untrusted certificate refused, plain HTTP to the TLS port fails |
 
 CI runs the suite on Linux, Windows and macOS, plus clippy `-D warnings`, cargo-deny, gitleaks and CodeQL.
 

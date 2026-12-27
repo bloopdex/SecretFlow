@@ -9,6 +9,7 @@ One binary, `secretflow`. `secretflow <command> --help` documents every flag.
 | `--profile NAME` | `SECRETFLOW_PROFILE` | configuration profile (default: the one `login` marked default) |
 | `--server URL` | `SECRETFLOW_SERVER` | server URL (default `http://127.0.0.1:8200`) |
 | — | `SECRETFLOW_TOKEN` | token; overrides the profile (CI, containers) |
+| `--ca-cert FILE` | `SECRETFLOW_CA_CERT` | trust only this PEM CA/certificate for the server (stored in the profile by `login`) |
 | `--json` | — | print the raw JSON response; errors as JSON on stderr |
 | — | `SECRETFLOW_CONFIG` | profile file (default `$XDG_CONFIG_HOME` / `%APPDATA%` / `~/.config` + `secretflow/config.json`, created `0600`) |
 
@@ -21,7 +22,7 @@ revoked · `5` conflict (rotation in progress, adoption incomplete, file exists)
 
 ```text
 secretflow server init    [--data-dir D] [--master-key-file K] [--admin NAME]   # prints the admin token once
-secretflow server run     [--data-dir D] [--listen 127.0.0.1:8200] [--behind-tls-proxy]
+secretflow server run     [--data-dir D] [--listen ADDR] [--tls-cert C --tls-key K | --behind-tls-proxy]
 secretflow server backup  [--data-dir D] --out FILE        # sealed copy, no key
 secretflow server check   [--data-dir D]                   # open every version, verify the audit chain
 
@@ -61,3 +62,4 @@ secretflow completions bash|zsh|fish|powershell|elvish
 - `run` passes values only to the child's environment and removes `SECRETFLOW_TOKEN` from it.
 - `render` writes through a temporary file and a rename, mode `0600` on Unix, and refuses to overwrite without `--force`.
 - `token create` prints the token alone on stdout; the notice goes to stderr.
+- The CLI refuses to send a token over plain `http://` to anything but a loopback address.

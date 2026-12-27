@@ -27,7 +27,12 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
-ureq = { version = "3", features = ["json"] }
+# One TLS stack: rustls with aws-lc-rs (hybrid post-quantum key exchange X25519MLKEM768 by default; ADR-009). The server
+# uses tokio-rustls, the CLI ureq; main() installs the provider as the process default.
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 proptest = "1"

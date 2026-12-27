@@ -33,7 +33,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | T9 | Audit tampering by a DB writer | HMAC chain keyed from master key; `audit verify` | `audit` tests (edit, delete, reorder) |
 | T10 | Audit tail truncation | detectable only against an exported anchor (`audit verify --expect-seq`) | documented limitation |
 | T11 | Secret leakage via logs/errors/metadata | values only in the `:value` response; `Debug` of secret types redacted; error messages fixed strings | test: value absent from logs, audit, errors, metadata |
-| T12 | Network eavesdropping | TLS (rustls); plain HTTP refused on non-loopback addresses | server config test |
+| T12 | Network eavesdropping, including record-now-decrypt-later | native TLS (rustls, aws-lc-rs, X25519MLKEM768 preferred, ADR-009); server refuses plain HTTP off loopback; CLI refuses to send a token over plain HTTP off loopback | `e2e::native_tls_and_plain_http_refusal`, `server`/`client` unit tests |
 | T13 | Old credential stays valid after rotation | revocation gated on adoption; fetches of revoked versions audited as failures | rotation tests |
 | T14 | Concurrent rotations corrupt state | partial unique index: one open rotation per secret; one current version | concurrency test |
 | T15 | Replay of a captured request | TLS prevents capture; operations are idempotent or state-checked | — |

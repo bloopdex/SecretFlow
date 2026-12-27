@@ -28,6 +28,9 @@ struct Cli {
     /// Server URL (overrides the profile).
     #[arg(long, global = true, env = "SECRETFLOW_SERVER")]
     server: Option<String>,
+    /// Trust only this PEM CA/certificate for the server (private CA or self-signed); overrides the profile.
+    #[arg(long, global = true, env = "SECRETFLOW_CA_CERT")]
+    ca_cert: Option<PathBuf>,
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
@@ -106,6 +109,17 @@ enum ServerCmd {
         /// Allow plain HTTP on a non-loopback address because a TLS-terminating proxy is in front.
         #[arg(long)]
         behind_tls_proxy: bool,
+        /// Serve HTTPS with this PEM certificate chain (requires --tls-key).
+        #[arg(
+            long,
+            env = "SECRETFLOW_TLS_CERT",
+            requires = "tls_key",
+            conflicts_with = "behind_tls_proxy"
+        )]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for --tls-cert.
+        #[arg(long, env = "SECRETFLOW_TLS_KEY", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
     },
     /// Write a consistent copy of the database. Values stay sealed; the master key is NOT included.
     Backup {
@@ -371,6 +385,8 @@ enum AuditCmd {
 }
 
 fn main() {
+    // The one TLS provider for server and client (see the workspace Cargo.toml).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     let json_out = cli.json;
     let code = match run(cli) {
@@ -420,8 +436,9 @@ fn client(cli: &Cli) -> Result<Client, CliError> {
     let token = std::env::var("SECRETFLOW_TOKEN")
         .ok()
         .filter(|t| !t.is_empty())
-        .or(profile.and_then(|p| p.token));
-    Ok(Client::new(server, token))
+        .or(profile.as_ref().and_then(|p| p.token.clone()));
+    let ca = cli.ca_cert.clone().or(profile.and_then(|p| p.ca_cert));
+    Client::new(server, token, ca.as_deref())
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
@@ -1059,7 +1076,7 @@ fn login(cli: &Cli, url: &str, out: &Out) -> Result<(), CliError> {
         }
     };
     let server = cli.server.clone().unwrap_or_else(|| url.to_owned());
-    let v = Client::new(server.clone(), Some(token.clone())).get("/v1/status")?;
+    let v = Client::new(server.clone(), Some(token.clone()), cli.ca_cert.as_deref())?.get("/v1/status")?;
     let name = cli.profile.clone().unwrap_or_else(|| "default".into());
     let mut cfg = Config::load()?;
     cfg.profiles.insert(
@@ -1067,6 +1084,7 @@ fn login(cli: &Cli, url: &str, out: &Out) -> Result<(), CliError> {
         Profile {
             server,
             token: Some(token),
+            ca_cert: cli.ca_cert.clone(),
         },
     );
     if cfg.default.is_none() || cli.profile.is_none() {
@@ -1154,17 +1172,23 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             loc,
             listen,
             behind_tls_proxy,
+            tls_cert,
+            tls_key,
         } => {
             init_logging();
-            server::check_listen(listen, *behind_tls_proxy)?;
+            server::check_listen(listen, tls_cert.is_some(), *behind_tls_proxy)?;
+            let tls = match (tls_cert, tls_key) {
+                (Some(c), Some(k)) => Some(server::tls_config(c, k)?),
+                _ => None,
+            };
             let mut svc = loc.open()?;
             svc.record_system_event(
                 "system.start",
-                json!({"listen": listen.to_string(), "version": env!("CARGO_PKG_VERSION")}),
+                json!({"listen": listen.to_string(), "tls": tls.is_some(), "version": env!("CARGO_PKG_VERSION")}),
             )?;
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| CliError::new(exit::FAILED, format!("cannot start runtime: {e}")))?;
-            rt.block_on(server::serve(svc, *listen))
+            rt.block_on(server::serve(svc, *listen, tls))
                 .map_err(|e| CliError::new(exit::FAILED, format!("server error: {e}")))
         }
         ServerCmd::Backup { loc, out: dest } => {
