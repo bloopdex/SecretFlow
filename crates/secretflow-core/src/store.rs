@@ -10,7 +10,8 @@ use crate::model::*;
 
 /// Each entry upgrades the schema by one version; `PRAGMA user_version` records how many have been applied.
 /// Never edit a released migration: append a new one.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE identities (
     name        TEXT PRIMARY KEY,
     kind        TEXT NOT NULL,
@@ -96,7 +97,12 @@ CREATE TABLE audit (
     key_id  TEXT NOT NULL,
     mac     BLOB NOT NULL
 ) STRICT;
-"#];
+"#,
+    r#"
+ALTER TABLE rotations ADD COLUMN adopt_by INTEGER;
+ALTER TABLE rotations ADD COLUMN deadline_reported_at INTEGER;
+"#,
+];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -307,7 +313,7 @@ pub fn consumers(conn: &Connection, path: &str) -> Result<Vec<Consumer>> {
 }
 
 const ROTATION_COLS: &str =
-    "id, path, from_version, to_version, state, reason, initiated_by, created_at, updated_at, forced";
+    "id, path, from_version, to_version, state, reason, initiated_by, created_at, updated_at, forced, adopt_by";
 
 pub fn open_rotation(conn: &Connection, path: &str) -> Result<Option<Rotation>> {
     Ok(conn
@@ -361,6 +367,7 @@ fn map_rotation(r: &Row) -> rusqlite::Result<Rotation> {
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
         forced: r.get(9)?,
+        adopt_by: r.get(10)?,
     })
 }
 
@@ -391,5 +398,22 @@ mod tests {
         assert_eq!(schema_version(&c).unwrap(), SCHEMA_VERSION);
         c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
         assert_eq!(migrate(&mut c).unwrap_err().code, "schema_too_new");
+    }
+
+    #[test]
+    fn a_first_schema_database_upgrades_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = open(&dir.path().join("sf.db")).unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        c.execute(
+            "INSERT INTO rotations (path, to_version, state, reason, initiated_by, created_at, updated_at)
+             VALUES ('a', 1, 'completed', '', 'x', 0, 0)",
+            [],
+        )
+        .unwrap_err(); // foreign key: proves the v1 schema is live; the upgrade itself needs no rows
+        migrate(&mut c).unwrap();
+        assert_eq!(schema_version(&c).unwrap(), SCHEMA_VERSION);
+        assert!(rotations(&c, None, 1).unwrap().is_empty());
     }
 }

@@ -27,7 +27,7 @@ Secret paths appear in URLs as-is (`database/production`). Operations on a secre
 | `POST /v1/secrets` | `write` | `{path, environment, description?, max_age_days?, value? \| generate_length?}` | secret view |
 | `GET /v1/secrets/<path>` | `list` | — | secret view: metadata, `versions`, `consumers` (with `evidence` for the current version), open `rotation` |
 | `GET /v1/secrets/<path>:value` | `read` | `?version=N` | `{path, version, value}` — the only response that carries a value |
-| `POST /v1/secrets/<path>:rotate` | `rotate` | `{value? \| generate_length?, reason?, idempotency_key?, stage_only?}` | rotation view |
+| `POST /v1/secrets/<path>:rotate` | `rotate` | `{value? \| generate_length?, reason?, idempotency_key?, stage_only?, adopt_within_days?}` | rotation view |
 | `POST /v1/secrets/<path>:promote` | `rotate` | — | rotation view |
 | `GET /v1/secrets/<path>:rotation` | `list` | — | open (or latest) rotation, adoption recomputed |
 | `POST /v1/secrets/<path>:complete` | `revoke` | `{force?, reason?}` (reason required with force) | rotation view |
@@ -68,7 +68,7 @@ environment. Any identity may create, list and revoke its own tokens and inspect
 |---|---|---|
 | `GET /v1/audit` | `audit` | `after`, `limit` (≤ 1000), `target` (exact or path prefix) |
 | `GET /v1/audit/verify` | `audit` | `expect_seq` (exported anchor) → `{ok, events, head_seq, head_mac, first_failure, problem}` |
-| `GET /v1/status` | any | — → identity, version, visible secrets, open rotations, expiring versions, posture findings (`stale_secret` ≥ 90 days, `stuck_rotation` open ≥ 7 days, `inactive_consumer` silent ≥ 30 days or never fetched), all limited to secrets the caller can list |
+| `GET /v1/status` | any | — → identity, version, visible secrets, open rotations, expiring versions, posture findings (`stale_secret` ≥ 90 days, `stuck_rotation` open ≥ 7 days, `overdue_rotation` past its adoption deadline, `inactive_consumer` silent ≥ 30 days or never fetched), all limited to secrets the caller can list |
 | `GET /v1/health` | none | — → `{status, version}` |
 
 ## Example

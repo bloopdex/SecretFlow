@@ -25,5 +25,8 @@ there is no compatibility promise.
   master key in one transaction; refuses on a broken chain; removes the unused new key file on failure.
 - `status` posture findings: secrets not rotated for 90 days, rotations open for 7 days, consumers silent for 30 days
   or never fetched. Scoped to secrets the caller can list; never carries values.
+- Adoption deadlines (`--adopt-within-days`, ADR-010): past the deadline a rotation is an `overdue_rotation` finding
+  and the server records one `rotation.deadline_passed` audit event. Nothing is revoked automatically.
+  Schema 2 (in-place upgrade).
 - Tests for rotation steps surviving a restart between them (stage, retry with the idempotency key, promote, complete).
 - CI: fmt, clippy, tests on Linux/Windows/macOS, cargo-deny, gitleaks, CodeQL; tag-driven release workflow.

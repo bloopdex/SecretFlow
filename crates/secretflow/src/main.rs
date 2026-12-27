@@ -239,6 +239,9 @@ enum SecretCmd {
         /// Keep the new version staged; promote later with `rotation promote`.
         #[arg(long)]
         stage_only: bool,
+        /// Days consumers have to adopt; afterwards the rotation is reported as overdue (never auto-revoked).
+        #[arg(long)]
+        adopt_within_days: Option<i64>,
     },
     /// Revoke one version, or (without --version) the whole secret.
     Revoke {
@@ -834,11 +837,13 @@ fn secret_cmd(c: &Client, cmd: SecretCmd, out: &Out) -> Result<(), CliError> {
             reason,
             idempotency_key,
             stage_only,
+            adopt_within_days,
         } => {
             let mut body = value.to_json()?;
             body["reason"] = json!(reason);
             body["idempotency_key"] = json!(idempotency_key);
             body["stage_only"] = json!(stage_only);
+            body["adopt_within_days"] = json!(adopt_within_days);
             let v = c.post(&format!("/v1/secrets/{}:rotate", q(&path)), &body)?;
             out.show(&v, rotation_text);
         }
@@ -909,6 +914,9 @@ fn rotation_text(r: &Value) -> String {
         r["consumers_adopted"],
         r["consumers_total"]
     );
+    if !r["adopt_by"].is_null() {
+        o += &format!("\nadopt by {}", ts(&r["adopt_by"]));
+    }
     if let Some(p) = r["pending"].as_array().filter(|p| !p.is_empty()) {
         o += &format!("\nwaiting for: {}", p.iter().map(s).collect::<Vec<_>>().join(", "));
     }

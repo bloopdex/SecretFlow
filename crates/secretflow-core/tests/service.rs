@@ -549,6 +549,57 @@ fn posture_reports_stale_secrets_stuck_rotations_and_inactive_consumers() {
 }
 
 #[test]
+fn adoption_deadline_is_reported_and_audited_once_but_never_revokes() {
+    const DAY: i64 = 86_400;
+    let mut e = Env::new();
+    let t0 = model_now();
+    e.svc.fixed_now = Some(t0);
+    e.create("db/main", VALUE);
+    e.identity("worker", IdentityKind::Application, &[(&[Action::Read], "db/**", None)]);
+    e.svc.register_consumer(&e.admin, "db/main", "worker").unwrap();
+    let req = |days| RotateRequest {
+        value: NewValue {
+            value: Some("pg-password-0b9e8d7c6a5f".into()),
+            generate_length: None,
+        },
+        adopt_within_days: Some(days),
+        ..Default::default()
+    };
+    assert_eq!(
+        e.svc.rotate(&e.admin, "db/main", req(0)).unwrap_err().code,
+        "invalid_request"
+    );
+    let r = e.svc.rotate(&e.admin, "db/main", req(3)).unwrap();
+    assert_eq!(r.rotation.adopt_by, Some(t0 + 3 * DAY));
+    assert_eq!(e.svc.sweep_deadlines().unwrap(), 0);
+
+    e.svc.fixed_now = Some(t0 + 4 * DAY);
+    let st = e.svc.status(&e.admin).unwrap();
+    assert!(
+        st.posture
+            .iter()
+            .any(|f| f.kind == "overdue_rotation" && f.detail.contains("worker"))
+    );
+    assert_eq!(e.svc.sweep_deadlines().unwrap(), 1);
+    assert_eq!(e.svc.sweep_deadlines().unwrap(), 0, "reported once");
+    let events = e.svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    let passed: Vec<_> = events
+        .iter()
+        .filter(|a| a.action == "rotation.deadline_passed")
+        .collect();
+    assert_eq!(passed.len(), 1);
+    assert_eq!(passed[0].actor, "system");
+    let d = e.svc.describe(&e.admin, "db/main").unwrap();
+    assert_eq!(
+        d.versions.iter().find(|v| v.number == 1).unwrap().state,
+        VersionState::Previous,
+        "the old version stays usable"
+    );
+    assert_eq!(d.rotation.unwrap().rotation.state, RotationState::Adopting);
+    assert!(e.svc.audit_verify(&e.admin, None).unwrap().ok);
+}
+
+#[test]
 fn emergency_revocation_and_backup_restore() {
     let mut e = Env::new();
     e.create("db/a", VALUE);

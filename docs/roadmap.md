@@ -40,7 +40,8 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - [ ] Rotation from a provider plug-in (generate → verify new credential → promote) — the `staged` state exists for it
 - [ ] Automatic expiry policy: `max_age_days` drives a rotation-due list; optional scheduled rotation for generated values
 - [x] `status`/posture: stale secrets (90 d), stuck rotations (7 d), inactive consumers (30 d or never fetched)
-- [ ] Consumer adoption deadline per rotation, with an audited timeout outcome (complete forced vs. cancel) chosen by policy
+- [x] Consumer adoption deadline per rotation, with an audited timeout outcome. Outcome is escalate-only (finding +
+  audit event, ADR-010); automatic force/cancel outcomes deliberately not built
 - [x] Crash-between-steps tests for `stage_only` + `promote` + `complete` (`rotation_steps_survive_a_restart_between_them`)
 - [x] Master-key rotation command (`server rotate-master-key`, 2026-12-27)
 
@@ -66,5 +67,4 @@ throughput, encryption overhead, rotation duration, startup); release packaging;
 
 ## Next concrete task
 
-Phase 5: adoption deadlines, then the
-provider step for staged versions.
+Phase 5: the provider step for staged versions (last Phase 5 item).

@@ -91,8 +91,7 @@ async fn with_principal<T: Send + 'static>(
     .await
 }
 
-pub fn router(svc: Service) -> Router {
-    let st: Shared = Arc::new(Mutex::new(svc));
+fn router(st: Shared) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
@@ -464,17 +463,32 @@ async fn shutdown_signal() {
     tracing::info!(target: "secretflow::server", "shutting down");
 }
 
+/// Once a minute, audits rotations whose adoption deadline has passed (ADR-010).
+async fn sweep_deadlines(st: Shared) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        tick.tick().await;
+        match call(&st, |svc| svc.sweep_deadlines()).await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(target: "secretflow::server", rotations = n, "adoption deadline passed"),
+            Err(e) => tracing::error!(target: "secretflow::server", code = e.0.code, "deadline sweep failed"),
+        }
+    }
+}
+
 pub async fn serve(svc: Service, addr: SocketAddr, tls: Option<Arc<ServerConfig>>) -> std::io::Result<()> {
     let tcp = TcpListener::bind(addr).await?;
     tracing::info!(target: "secretflow::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
+    let st: Shared = Arc::new(Mutex::new(svc));
+    tokio::spawn(sweep_deadlines(st.clone()));
     match tls {
         Some(cfg) => {
-            axum::serve(TlsListener::new(tcp, cfg)?, router(svc))
+            axum::serve(TlsListener::new(tcp, cfg)?, router(st))
                 .with_graceful_shutdown(shutdown_signal())
                 .await
         }
         None => {
-            axum::serve(tcp, router(svc))
+            axum::serve(tcp, router(st))
                 .with_graceful_shutdown(shutdown_signal())
                 .await
         }

@@ -72,6 +72,8 @@ pub struct RotateRequest {
     /// Leave the new version staged (default: promote at once and open the adoption window).
     #[serde(default)]
     pub stage_only: bool,
+    /// Days consumers have to adopt the new version (1-365).
+    pub adopt_within_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -171,7 +173,8 @@ pub struct Status {
     pub posture: Vec<Finding>,
 }
 
-/// A posture problem: `stale_secret`, `stuck_rotation` or `inactive_consumer`. Never carries values.
+/// A posture problem: `stale_secret`, `stuck_rotation`, `overdue_rotation` or `inactive_consumer`. Never carries
+/// values.
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     pub kind: &'static str,
@@ -671,6 +674,9 @@ impl Service {
             }
         }
         validate_description(&req.reason)?;
+        if req.adopt_within_days.is_some_and(|d| !(1..=365).contains(&d)) {
+            return Err(Error::invalid("adopt_within_days must be 1-365"));
+        }
         let (value, generated) = resolve_value(req.value)?;
         let actor = p.name.clone();
         let id = self.write(p, "rotation.initiate", path.as_str(), |tx, keys, now| {
@@ -684,15 +690,16 @@ impl Service {
             let sealed = keys.seal(path.as_str(), to, value.as_bytes())?;
             let expires = secret.max_age_days.map(|d| now + d * DAY);
             store::insert_version(tx, path.as_str(), to, VersionState::Staged, &sealed, &actor, now, expires)?;
+            let adopt_by = req.adopt_within_days.map(|d| now + d * DAY);
             tx.execute(
-                "INSERT INTO rotations (path, from_version, to_version, state, reason, initiated_by, idempotency_key, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'staged', ?4, ?5, ?6, ?7, ?7)",
-                params![path.as_str(), secret.current_version, to, req.reason, actor, req.idempotency_key, now],
+                "INSERT INTO rotations (path, from_version, to_version, state, reason, initiated_by, idempotency_key, created_at, updated_at, adopt_by)
+                 VALUES (?1, ?2, ?3, 'staged', ?4, ?5, ?6, ?7, ?7, ?8)",
+                params![path.as_str(), secret.current_version, to, req.reason, actor, req.idempotency_key, now, adopt_by],
             )?;
             let id = tx.last_insert_rowid();
             audit::append(
                 tx, keys, now, &actor, "rotation.initiate", path.as_str(), "ok",
-                json!({"rotation": id, "from": secret.current_version, "to": to, "generated": generated, "reason": req.reason}),
+                json!({"rotation": id, "from": secret.current_version, "to": to, "generated": generated, "reason": req.reason, "adopt_by": adopt_by}),
             )?;
             if !req.stage_only {
                 promote(tx, keys, now, &actor, id)?;
@@ -1241,6 +1248,14 @@ impl Service {
                     );
                     find("stuck_rotation", &s.path, detail, Some(r.created_at));
                 }
+                if let Some(d) = r.adopt_by.filter(|d| *d <= now && r.state != RotationState::Adopted) {
+                    let detail = format!(
+                        "adoption deadline for v{} passed, waiting for: {}",
+                        r.to_version,
+                        view.pending.join(", ")
+                    );
+                    find("overdue_rotation", &s.path, detail, Some(d));
+                }
                 open_rotations.push(view);
             }
             for c in store::consumers(&self.conn, s.path.as_str())? {
@@ -1385,6 +1400,51 @@ impl Service {
             .ok_or_else(|| Error::invalid("backup path must be valid UTF-8"))?;
         self.conn.execute("VACUUM INTO ?1", [dest])?;
         Ok(())
+    }
+
+    /// Records `rotation.deadline_passed` once for each open rotation whose adoption deadline has passed with
+    /// consumers still pending. Revokes nothing: that stays an operator decision (`complete --force`).
+    pub fn sweep_deadlines(&mut self) -> Result<usize> {
+        let now = self.now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let paths: Vec<String> = tx
+            .prepare(
+                "SELECT path FROM rotations WHERE state IN ('staged', 'adopting', 'adopted')
+                 AND adopt_by <= ?1 AND deadline_reported_at IS NULL",
+            )?
+            .query_map([now], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut reported = 0;
+        for path in paths {
+            refresh_rotation(&tx, &self.keys, now, &path)?;
+            let Some(r) = store::open_rotation(&tx, &path)? else {
+                continue;
+            };
+            if r.state == RotationState::Adopted {
+                continue;
+            }
+            let view = rotation_view(&tx, r)?;
+            let r = &view.rotation;
+            audit::append(
+                &tx,
+                &self.keys,
+                now,
+                "system",
+                "rotation.deadline_passed",
+                &path,
+                "ok",
+                json!({"rotation": r.id, "to": r.to_version, "adopt_by": r.adopt_by, "pending": view.pending}),
+            )?;
+            tx.execute(
+                "UPDATE rotations SET deadline_reported_at = ?2 WHERE id = ?1",
+                params![r.id, now],
+            )?;
+            reported += 1;
+        }
+        tx.commit()?;
+        Ok(reported)
     }
 
     pub fn record_system_event(&mut self, action: &str, detail: Value) -> Result<()> {

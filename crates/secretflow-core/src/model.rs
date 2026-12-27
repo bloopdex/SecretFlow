@@ -200,6 +200,8 @@ pub struct Rotation {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub forced: bool,
+    /// Adoption deadline. When it passes with consumers pending, the rotation is reported, never auto-revoked.
+    pub adopt_by: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize)]

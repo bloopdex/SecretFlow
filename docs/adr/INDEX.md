@@ -11,3 +11,4 @@
 | [007](007-audit-hmac-chain.md) | Tamper-evident audit log as an HMAC chain |
 | [008](008-adoption-gated-rotation.md) | Rotation state machine; revocation gated on consumer adoption |
 | [009](009-native-tls-aws-lc-rs.md) | Native TLS with rustls + aws-lc-rs (post-quantum hybrid key exchange) |
+| [010](010-adoption-deadlines-escalate.md) | Adoption deadlines escalate (posture finding, audit event), never revoke |

@@ -33,7 +33,7 @@ secretflow status
 secretflow secret create PATH --env ENV [--description T] [--max-age-days N] [--value-stdin | --generate LEN]
 secretflow secret list | show PATH | versions PATH
 secretflow secret get PATH [--version N]                   # value to stdout
-secretflow secret rotate PATH [--value-stdin | --generate LEN] [--reason T] [--idempotency-key K] [--stage-only]
+secretflow secret rotate PATH [--value-stdin | --generate LEN] [--reason T] [--idempotency-key K] [--stage-only] [--adopt-within-days N]
 secretflow secret revoke PATH --reason T [--version N]     # without --version: the whole secret
 secretflow secret ack PATH --version N
 
