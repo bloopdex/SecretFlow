@@ -66,13 +66,26 @@ Operational views over the real API only (no mock data): overview/posture, inven
 consumers, rotation board with adoption, identities and grants with access explanations, audit with chain status.
 Never shows values by default.
 
-## Phases 8–10
+## Phase 8 — Security and reliability hardening: DONE 2026-12-27
 
-Security review against the threat model; fuzzing of request parsing; fault injection; benchmarks (fetch latency and
-throughput, encryption overhead, rotation duration, startup); release packaging; 1.0.0 when all of the above hold.
+An independent review of the code against the threat model found 15 issues; all are fixed or documented:
+approval gaps (consumer removal, promoted-rotation cancel, approvals bound to their rotation and re-checking the
+requester), keyed MACs on token rows with offline recovery (`server issue-token`), audit anchors checked by MAC,
+failed-auth flood summarizing, self-issued token TTL cap, id oracles, `Debug` redaction, uppercase `HTTP://`, dashboard
+path validation, reserved identity names, owner-only files on Unix. Property-based fuzzing of parsers and decryption,
+storage fault injection. Remaining limits are in docs/limitations.md (grants not MACed, no Windows ACLs, no per-source
+rate limiting).
+
+## Phase 9 — Testing and performance: DONE 2026-12-27
+
+Benchmarks in docs/benchmarks.md; test catalogue in docs/testing.md; CI on Linux, Windows and macOS.
+
+## Phase 10 — Release 1.0.0
+
+Release-candidate build through the release workflow, then tag `v1.0.0`; compatibility promise in
+docs/compatibility.md.
 
 ## Next concrete task
 
-Phase 8: security and reliability hardening — threat-model review of every invariant against the code, fuzzing of
-request and path parsing, fault injection around rotation and storage.
-Dynamic PostgreSQL credentials need a database to test against (CI service container): probe after the approvals.
+Phase 10: bump to 1.0.0, run the release workflow as a release candidate, tag when green.
+Dynamic PostgreSQL credentials (2.x) need a database to test against (CI service container).

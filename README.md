@@ -5,9 +5,9 @@ applications, like other secret managers do. What it adds is the **consumer regi
 fetched or acknowledged which version of each secret. A rotation does not revoke the old credential until every
 registered consumer has moved to the new one, unless an operator forces it with a recorded reason.
 
-> **Status: pre-release (0.1, unreleased).** Phases 0–4 (research → core MVP) are complete and tested; lifecycle work
-> continues. No compatibility promise before 1.0.0. See [docs/roadmap.md](docs/roadmap.md) and
-> [docs/limitations.md](docs/limitations.md).
+> **Status: preparing 1.0.0.** Phases 0–9 (research → hardening, fuzzing, fault injection, benchmarks) are complete
+> and tested. From 1.0.0 the API, CLI, storage format and SDKs follow [docs/compatibility.md](docs/compatibility.md).
+> See [docs/roadmap.md](docs/roadmap.md) and [docs/limitations.md](docs/limitations.md).
 
 ## The problem
 
