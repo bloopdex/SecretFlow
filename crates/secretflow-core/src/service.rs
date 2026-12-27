@@ -1549,9 +1549,14 @@ impl Service {
         audit::list(&self.conn, after, limit.clamp(1, 1000), target)
     }
 
-    pub fn audit_verify(&mut self, p: &Principal, expect_seq: Option<i64>) -> Result<audit::Verification> {
+    pub fn audit_verify(
+        &mut self,
+        p: &Principal,
+        expect_seq: Option<i64>,
+        expect_mac: Option<&str>,
+    ) -> Result<audit::Verification> {
         self.require_system(p, Action::Audit, "audit.verify", "-")?;
-        audit::verify(&self.conn, &self.keys, expect_seq)
+        audit::verify(&self.conn, &self.keys, expect_seq, expect_mac)
     }
 
     pub fn status(&mut self, p: &Principal) -> Result<Status> {
@@ -1652,7 +1657,7 @@ impl Service {
                 failed.push(format!("{path}@{number}"));
             }
         }
-        let audit = audit::verify(&self.conn, &self.keys, None)?;
+        let audit = audit::verify(&self.conn, &self.keys, None, None)?;
         Ok(IntegrityReport {
             ok: failed.is_empty() && audit.ok,
             versions_checked: checked,
@@ -1671,7 +1676,7 @@ impl Service {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let before = audit::verify(&tx, &self.keys, None)?;
+        let before = audit::verify(&tx, &self.keys, None, None)?;
         if !before.ok {
             return Err(Error::integrity(format!(
                 "audit chain is broken at event {:?}; refusing to re-key (it would hide the tampering)",

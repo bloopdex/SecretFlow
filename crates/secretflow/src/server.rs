@@ -434,6 +434,7 @@ struct AuditQuery {
     limit: Option<i64>,
     target: Option<String>,
     expect_seq: Option<i64>,
+    expect_mac: Option<String>,
 }
 
 async fn audit_list(State(st): State<Shared>, h: HeaderMap, Query(q): Query<AuditQuery>) -> ApiResult {
@@ -444,7 +445,10 @@ async fn audit_list(State(st): State<Shared>, h: HeaderMap, Query(q): Query<Audi
 }
 
 async fn audit_verify(State(st): State<Shared>, h: HeaderMap, Query(q): Query<AuditQuery>) -> ApiResult {
-    ok(with_principal(&st, &h, move |s, p| s.audit_verify(p, q.expect_seq)).await?)
+    ok(with_principal(&st, &h, move |s, p| {
+        s.audit_verify(p, q.expect_seq, q.expect_mac.as_deref())
+    })
+    .await?)
 }
 
 /// Plain HTTP exposes tokens and values on the network. It is accepted on loopback, with native TLS, or elsewhere only

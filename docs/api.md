@@ -84,7 +84,7 @@ re-checks that the requester is still enabled and still holds the action: otherw
 | Method and path | Action | Query |
 |---|---|---|
 | `GET /v1/audit` | `audit` | `after`, `limit` (≤ 1000), `target` (exact or path prefix) |
-| `GET /v1/audit/verify` | `audit` | `expect_seq` (exported anchor) → `{ok, events, head_seq, head_mac, first_failure, problem}` |
+| `GET /v1/audit/verify` | `audit` | `expect_seq`, `expect_mac` (exported anchor) → `{ok, events, head_seq, head_mac, first_failure, problem}` |
 | `GET /v1/status` | any | — → identity, version, visible secrets, open rotations, expiring versions, posture findings (`stale_secret` ≥ 90 days, `stuck_rotation` open ≥ 7 days, `overdue_rotation` past its adoption deadline, `inactive_consumer` silent ≥ 30 days or never fetched), all limited to secrets the caller can list |
 | `GET /v1/health` | none | — → `{status, version}` |
 

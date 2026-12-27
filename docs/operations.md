@@ -135,7 +135,9 @@ the secrets (`secretflow secret rotate`).
 ## Audit anchors
 
 `secretflow audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
-later, `secretflow audit verify --expect-seq <seq>` detects a truncated tail.
+later, `secretflow audit verify --expect-seq <seq> --expect-mac <mac>` detects a truncated tail, and a log truncated
+and regrown (or rolled back to an old copy) past the anchor. `server rotate-master-key` re-chains the log, so export a
+fresh anchor after it; its `master_key.rotate` event records the previous head to link old anchors to the new chain.
 
 ## Upgrades
 

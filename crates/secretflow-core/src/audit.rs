@@ -53,8 +53,14 @@ pub struct Verification {
 }
 
 /// Recomputes the whole chain. Detects edited, inserted, deleted-in-the-middle and reordered events.
-/// `expect_seq`: a previously exported head; a shorter log means the tail was truncated.
-pub fn verify(conn: &Connection, keys: &Keyring, expect_seq: Option<i64>) -> Result<Verification> {
+/// `expect_seq`/`expect_mac`: a previously exported head. A shorter log means the tail was truncated; a different
+/// MAC at that sequence number means the log was rewritten from there (truncated and regrown, or rolled back).
+pub fn verify(
+    conn: &Connection,
+    keys: &Keyring,
+    expect_seq: Option<i64>,
+    expect_mac: Option<&str>,
+) -> Result<Verification> {
     let mut st =
         conn.prepare("SELECT seq, at, actor, action, target, outcome, detail, key_id, mac FROM audit ORDER BY seq")?;
     let mut rows = st.query([])?;
@@ -92,6 +98,17 @@ pub fn verify(conn: &Connection, keys: &Keyring, expect_seq: Option<i64>) -> Res
             break;
         }
         prev = mac;
+        if expect_seq == Some(seq)
+            && let Some(m) = expect_mac
+            && !hex(&prev).eq_ignore_ascii_case(m.trim())
+        {
+            failure = fail(
+                seq,
+                "MAC differs from the anchor: the log was rewritten from here (or the master key was rotated after the \
+                 anchor was exported)",
+            );
+            break;
+        }
         expected += 1;
     }
     let head_seq = expected - 1;

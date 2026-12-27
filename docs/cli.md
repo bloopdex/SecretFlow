@@ -54,7 +54,7 @@ secretflow grant add IDENTITY --actions read,list --path 'database/*' [--env pro
 secretflow grant list [IDENTITY] | remove ID
 secretflow access inspect IDENTITY [--path PATH]
 secretflow policy validate FILE                            # offline; JSON array of grants
-secretflow audit list [--after SEQ] [--limit N] [--target PATH] | verify [--expect-seq N]
+secretflow audit list [--after SEQ] [--limit N] [--target PATH] | verify [--expect-seq N [--expect-mac M]]
 
 secretflow run -e NAME=PATH[@VERSION] [-e …] -- COMMAND [ARGS…]
 secretflow render PATH --out FILE [--version N] [--force]

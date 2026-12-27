@@ -398,31 +398,48 @@ fn audit_chain_detects_tampering_and_wrong_keys() {
     let mut e = Env::new();
     e.create("a/b", VALUE);
     e.rotate_to("a/b", "second-value");
-    let v = e.svc.audit_verify(&e.admin, None).unwrap();
+    let v = e.svc.audit_verify(&e.admin, None, None).unwrap();
     assert!(v.ok, "{v:?}");
     let head = v.head_seq;
 
     let conn = rusqlite::Connection::open(&e.db).unwrap();
     conn.execute("UPDATE audit SET actor = 'mallory' WHERE seq = 2", [])
         .unwrap();
-    let v = e.svc.audit_verify(&e.admin, None).unwrap();
+    let v = e.svc.audit_verify(&e.admin, None, None).unwrap();
     assert_eq!((v.ok, v.first_failure), (false, Some(2)));
     conn.execute("UPDATE audit SET actor = 'root' WHERE seq = 2", [])
         .unwrap();
-    assert!(e.svc.audit_verify(&e.admin, None).unwrap().ok);
+    assert!(e.svc.audit_verify(&e.admin, None, None).unwrap().ok);
 
     conn.execute("DELETE FROM audit WHERE seq = 3", []).unwrap();
-    assert_eq!(e.svc.audit_verify(&e.admin, None).unwrap().first_failure, Some(3));
+    assert_eq!(e.svc.audit_verify(&e.admin, None, None).unwrap().first_failure, Some(3));
 
     // Truncating the tail is only visible against an exported anchor.
     let e2 = Env::new();
     let c2 = rusqlite::Connection::open(&e2.db).unwrap();
     let mut svc2 = Service::open(&e2.db, e2.keyring()).unwrap();
     svc2.create_identity(&e2.admin, "x", IdentityKind::User).unwrap();
-    let anchor = svc2.audit_verify(&e2.admin, None).unwrap().head_seq;
+    let anchor = svc2.audit_verify(&e2.admin, None, None).unwrap().head_seq;
     c2.execute("DELETE FROM audit WHERE seq = ?1", [anchor]).unwrap();
-    assert!(svc2.audit_verify(&e2.admin, None).unwrap().ok);
-    assert!(!svc2.audit_verify(&e2.admin, Some(anchor)).unwrap().ok);
+    assert!(svc2.audit_verify(&e2.admin, None, None).unwrap().ok);
+    assert!(!svc2.audit_verify(&e2.admin, Some(anchor), None).unwrap().ok);
+
+    // Truncated and regrown to the same length: only the anchor's MAC tells.
+    let e3 = Env::new();
+    let c3 = rusqlite::Connection::open(&e3.db).unwrap();
+    let mut svc3 = Service::open(&e3.db, e3.keyring()).unwrap();
+    svc3.create_identity(&e3.admin, "x", IdentityKind::User).unwrap();
+    let h3 = svc3.audit_verify(&e3.admin, None, None).unwrap();
+    let (seq, mac) = (h3.head_seq, h3.head_mac.to_uppercase());
+    assert!(svc3.audit_verify(&e3.admin, Some(seq), Some(&mac)).unwrap().ok);
+    c3.execute("DELETE FROM audit WHERE seq = ?1", [seq]).unwrap();
+    svc3.create_identity(&e3.admin, "y", IdentityKind::User).unwrap();
+    assert!(
+        svc3.audit_verify(&e3.admin, Some(seq), None).unwrap().ok,
+        "length alone is fooled"
+    );
+    let v = svc3.audit_verify(&e3.admin, Some(seq), Some(&mac)).unwrap();
+    assert_eq!((v.ok, v.first_failure), (false, Some(seq)));
     let _ = head;
 
     let wrong = Keyring::new(&MasterKey::generate(), &[]);
@@ -596,7 +613,7 @@ fn adoption_deadline_is_reported_and_audited_once_but_never_revokes() {
         "the old version stays usable"
     );
     assert_eq!(d.rotation.unwrap().rotation.state, RotationState::Adopting);
-    assert!(e.svc.audit_verify(&e.admin, None).unwrap().ok);
+    assert!(e.svc.audit_verify(&e.admin, None, None).unwrap().ok);
 }
 
 #[test]
@@ -733,7 +750,7 @@ fn protected_secrets_need_a_second_identity_or_audited_break_glass() {
     ] {
         assert!(actions.iter().any(|a| a == want), "missing {want}");
     }
-    assert!(e.svc.audit_verify(&e.admin, None).unwrap().ok);
+    assert!(e.svc.audit_verify(&e.admin, None, None).unwrap().ok);
 }
 
 #[test]
@@ -966,7 +983,7 @@ fn master_key_rotation_rewraps_rechains_and_retires_the_old_key() {
     let old = MasterKey::decode(&e.key).unwrap();
     let new = MasterKey::generate();
     let new_text = new.encode().to_string();
-    let anchor = e.svc.audit_verify(&e.admin, None).unwrap().head_seq;
+    let anchor = e.svc.audit_verify(&e.admin, None, None).unwrap().head_seq;
     drop(e.svc);
 
     let mut svc = Service::open(&e.db, Keyring::new(&new, &[MasterKey::decode(&e.key).unwrap()])).unwrap();
@@ -982,7 +999,7 @@ fn master_key_rotation_rewraps_rechains_and_retires_the_old_key() {
     let mut svc = Service::open(&e.db, Keyring::new(&MasterKey::decode(&new_text).unwrap(), &[])).unwrap();
     assert!(svc.check_integrity().unwrap().ok);
     assert_eq!(*svc.fetch_value(&e.admin, "db/a", Some(1)).unwrap().value, VALUE);
-    let v = svc.audit_verify(&e.admin, Some(anchor)).unwrap();
+    let v = svc.audit_verify(&e.admin, Some(anchor), None).unwrap();
     assert!(v.ok && v.head_seq > anchor, "{v:?}");
     let ev = svc.audit_list(&e.admin, 0, 1000, None).unwrap();
     assert!(ev.iter().any(|a| a.action == "system.master_key_rotated"));

@@ -462,10 +462,13 @@ enum AuditCmd {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Verify the HMAC chain. Pass a previously exported head as --expect-seq to detect truncation.
+    /// Verify the HMAC chain. Pass a previously exported anchor (--expect-seq, --expect-mac) to detect truncation and
+    /// rewriting.
     Verify {
         #[arg(long)]
         expect_seq: Option<i64>,
+        #[arg(long, requires = "expect_seq")]
+        expect_mac: Option<String>,
     },
 }
 
@@ -831,11 +834,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     })
                 });
             }
-            AuditCmd::Verify { expect_seq } => {
-                let url = match expect_seq {
+            AuditCmd::Verify { expect_seq, expect_mac } => {
+                let mut url = match expect_seq {
                     Some(n) => format!("/v1/audit/verify?expect_seq={n}"),
                     None => "/v1/audit/verify".into(),
                 };
+                if let Some(m) = expect_mac {
+                    url += &format!("&expect_mac={}", q(&m));
+                }
                 let v = c.get(&url)?;
                 let okay = v["ok"].as_bool() == Some(true);
                 out.show(&v, |v| {
