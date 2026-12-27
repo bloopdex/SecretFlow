@@ -191,7 +191,8 @@ impl Keyring {
 
     fn audit_hmac(&self, key_id: &str, prev: &[u8], message: &[u8]) -> Option<Hmac<Sha256>> {
         let i = self.keks.iter().position(|(k, _)| k == key_id)?;
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&*self.audit_keys[i]).expect("HMAC accepts any key length");
+        let mut m =
+            <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&*self.audit_keys[i]).expect("HMAC accepts any key length");
         m.update(prev);
         m.update(message);
         Some(m)
@@ -236,7 +237,10 @@ fn dek_aad(path: &str, version: i64, key_id: &str) -> Vec<u8> {
 fn aead_seal(key: &[u8; KEY_LEN], aad: &[u8], msg: &[u8]) -> Vec<u8> {
     let nonce = random_bytes::<NONCE_LEN>();
     let ct = XChaCha20Poly1305::new(key.into())
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg, aad })
+        .encrypt(
+            &XNonce::try_from(&nonce[..]).expect("nonce length checked"),
+            Payload { msg, aad },
+        )
         .expect("XChaCha20-Poly1305 encryption of an in-memory buffer does not fail");
     let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
     out.extend_from_slice(&nonce);
@@ -250,7 +254,10 @@ fn aead_open(key: &[u8; KEY_LEN], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing
     }
     let (nonce, ct) = sealed.split_at(NONCE_LEN);
     XChaCha20Poly1305::new(key.into())
-        .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad })
+        .decrypt(
+            &XNonce::try_from(nonce).expect("nonce length checked"),
+            Payload { msg: ct, aad },
+        )
         .map(Zeroizing::new)
         .map_err(|_| Error::integrity("sealed data failed authentication (wrong key, binding or corruption)"))
 }
@@ -394,13 +401,19 @@ mod tests {
             "96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e",
             "c0875924c1c7987947deafd8780acf49"
         ));
-        let cipher = XChaCha20Poly1305::new(key.as_slice().into());
+        let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
         let ct = cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg, aad: &aad })
+            .encrypt(
+                &XNonce::try_from(&nonce[..]).expect("nonce length checked"),
+                Payload { msg, aad: &aad },
+            )
             .unwrap();
         assert_eq!(ct, expected);
         let pt = cipher
-            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad })
+            .decrypt(
+                &XNonce::try_from(&nonce[..]).expect("nonce length checked"),
+                Payload { msg: &ct, aad: &aad },
+            )
             .unwrap();
         assert_eq!(pt, msg);
     }
@@ -419,7 +432,7 @@ mod tests {
 
     #[test]
     fn hmac_sha256_known_answer_rfc4231_case_2() {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(b"Jefe").unwrap();
+        let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(b"Jefe").unwrap();
         m.update(b"what do ya want for nothing?");
         assert_eq!(
             m.finalize().into_bytes().to_vec(),
