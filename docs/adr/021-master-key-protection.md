@@ -23,7 +23,7 @@ Two common answers:
   directory. That directory is:
   - private to the unit;
   - read-only;
-  - kept in memory, never swapped;
+  - kept in memory, and not swapped where the kernel permits;
   - removed when the unit stops.
 
   The server already reads any key file path, so nothing in GuardChange changes. The file format, the key derivation
@@ -32,15 +32,22 @@ Two common answers:
   - start, readiness and a secret read with the plain key file removed;
   - a backup and its verification under the credential;
   - the exposure score is still at most 2.0;
-  - a master-key rotation through the documented procedure, then the old credential refused with
-    `wrong_master_key`.
-- **Rotation procedure** (docs/deployment.md):
-  - with the server stopped, decrypt the credential into a fresh root-made directory on `/run` (memory);
-  - run `server rotate-master-key` there as the service user;
-  - encrypt the new key as the credential, keeping the old credential for backups taken before the rotation;
-  - delete the directory.
+  - a master-key rotation through the shipped script, the escrowed key checked against the credential, then the
+    old credential refused with `wrong_master_key`;
+  - an offline `server check` through `systemd-run` with the credential.
+- **Rotation is a script, not a copy-paste procedure**: `deploy/systemd/guardchange-rotate-credential`, which CI runs.
+  A hand-run sequence that carries on after a failed encryption can delete the only copy of the new key after the
+  database already depends on it. The script:
+  - stops on any failure (`set -euo pipefail`), and keeps the plain keys if the database may already be under the new
+    key;
+  - stops the server and the backup timer, and takes a backup first;
+  - passes the audit anchor from `guardchange.env`;
+  - checks that the new credential decrypts to the new key before anything is replaced;
+  - escrows the new key to a directory the operator names (removable media);
+  - keeps every previous credential under a dated name.
 
-  The plain key exists only in memory, only for the rotation.
+  The plain keys exist only in a root-made directory under `/run` (tmpfs: swappable unless swap is encrypted), only
+  for the rotation.
 - **No built-in KMS client, for now.** Wrapping the key with AWS KMS, GCP KMS, Azure Key Vault or a Vault/OpenBao
   transit engine would need:
   - one SDK or HTTP client per provider, with its own authentication (instance roles, workload identity);
@@ -49,8 +56,8 @@ Two common answers:
 
   The plan allowed a KMS client only if it could be tested for real, and that would require cloud credentials that
   are not available. A client tested only against emulators would ship untested failure modes, so none is built.
-  An operator who needs a KMS can still use one without GuardChange code. `LoadCredential=` also accepts an
-  `AF_UNIX` socket path: a local agent can unwrap the key with the KMS and hand it to systemd at start
+  An operator who needs a KMS can still use one without GuardChange code. `LoadCredential=` (the plain variant)
+  also accepts an `AF_UNIX` socket path: a local agent can unwrap the key with the KMS and hand it to systemd at start
   (systemd.exec(5)). In a container, the orchestrator's secret store mounts the key file, as before (ADR-019).
 
 **Alternatives.**
@@ -66,7 +73,7 @@ Two common answers:
   was encrypted with `tpm2` or `host+tpm2`. Root on the running host can still decrypt it: systemd credentials
   protect data at rest, not a compromised host. The threat model says so (T27).
 - Admin commands that open the database offline (`rotate-master-key`, `verify-backup` by hand, `anchor`) need the
-  key. They either use the decrypt procedure above, or run under `systemd-run -p LoadCredentialEncrypted=...`.
+  key. They run in a transient unit with the same credential (`systemd-run`, documented and tested).
 - Requires systemd 250 or later, the release that added `systemd-creds` and `LoadCredentialEncrypted=`. Debian 12
   and RHEL 9 (252) and Ubuntu 24.04 (255, tested in CI) qualify. Ubuntu 22.04 (249) does not, so it keeps the
   plain key file.

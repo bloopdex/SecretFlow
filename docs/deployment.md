@@ -56,9 +56,11 @@ other storage with your usual tooling; the copies hold sealed values only, and n
 ### The master key as an encrypted credential (ADR-021)
 
 On systemd 250 or later, the key need not sit on disk in plain text. systemd decrypts it at each start into the unit's
-private, memory-backed credentials directory. Use `tpm2` (or `host+tpm2`) where the machine has a TPM2: then a copy
-of the disk without the machine does not reveal the key. `host` alone protects only against copies of `/etc` that
-leave out `/var/lib/systemd/credential.secret`. The CI job `systemd` tests this setup with the host key.
+private credentials directory, which is in memory and, where the kernel permits, never swapped. Use `tpm2` (or
+`host+tpm2`) where the machine has a TPM2: then a copy of the disk without the machine does not reveal the key. By
+default the TPM binds to no boot measurements, so whoever can boot the machine itself can still unseal it. `host`
+alone protects only against copies of `/etc` that leave out `/var/lib/systemd/credential.secret`. The CI job
+`systemd` tests this setup with the host key.
 
 ```bash
 sudo systemctl stop guardchange
@@ -75,24 +77,39 @@ sudo systemctl daemon-reload && sudo systemctl start guardchange
 
 Do not set `GUARDCHANGE_MASTER_KEY_FILE` in `guardchange.env`: the env file overrides the drop-in.
 
-**Rotating the master key** with the credential, keeping the plain keys in memory only:
+**Rotating the master key** with the credential: `deploy/systemd/guardchange-rotate-credential`, the script the CI job
+runs. Give it a directory on removable media for the offline copy of the new key:
 
 ```bash
-sudo systemctl stop guardchange
-rk=$(sudo mktemp -d /run/guardchange-rekey.XXXXXX) && sudo chown guardchange: "$rk"
-cred=/etc/credstore.encrypted/guardchange.master.key
-sudo systemd-creds decrypt --name=master.key "$cred" "$rk/old.key" && sudo chown guardchange: "$rk/old.key"
-sudo -u guardchange GUARDCHANGE_DATA_DIR=/var/lib/guardchange guardchange server rotate-master-key \
-  --master-key-file "$rk/old.key" --new-master-key-file "$rk/new.key"
-sudo systemd-creds encrypt --with-key=tpm2 --name=master.key "$rk/new.key" "$cred.new"
-sudo mv "$cred" "$cred.old" && sudo mv "$cred.new" "$cred"   # the old one opens only backups taken before now
-sudo rm -rf "$rk" && sudo systemctl start guardchange
+sudo install -m 0755 deploy/systemd/guardchange-rotate-credential /usr/local/sbin/
+sudo guardchange-rotate-credential /media/usb-key   # WITH_KEY=host+tpm2 or host to change the sealing
 ```
 
-Other offline commands that need the key (`server verify-backup` by hand, `server anchor`) follow the same pattern,
-or run inside `systemd-run --wait --pipe -p User=guardchange -p LoadCredentialEncrypted=master.key:$cred …`.
-An external KMS can feed the same drop-in: `LoadCredential=` also accepts the path of an `AF_UNIX` socket, where a
-local agent that unwraps the key with the KMS answers (systemd.exec(5)). GuardChange has no KMS client of its own
+It stops the server and the backup timer, then:
+- takes a `pre-rekey-<time>.db` backup;
+- rotates, passing the anchor file from `guardchange.env` if one is set;
+- encrypts the new key and checks that the credential decrypts back to it;
+- copies the new key to the escrow directory;
+- keeps the previous credential as `guardchange.master.key.<time>.old`, which opens only backups taken before then;
+- restarts.
+
+The plain keys exist only in a root-made directory under `/run`. That is tmpfs, so it can reach swap unless swap is
+encrypted. Any failure stops the script. If the database may already be under the new key, it keeps that directory and
+says how to find the working key; delete nothing until `server check` has told you.
+
+Other offline commands that need the key (`server check`, `server verify-backup` by hand, `server anchor`,
+`server issue-token`, `server check-config`) run in a transient unit with the same credential (tested in CI):
+
+```bash
+sudo systemd-run --wait --pipe --quiet -p User=guardchange \
+  -p LoadCredentialEncrypted=master.key:/etc/credstore.encrypted/guardchange.master.key \
+  -p Environment=GUARDCHANGE_DATA_DIR=/var/lib/guardchange \
+  /bin/sh -c 'exec /usr/local/bin/guardchange server check --master-key-file "$CREDENTIALS_DIRECTORY/master.key"'
+```
+
+An external KMS can deliver the key instead. `LoadCredential=` (not the `Encrypted` variant) also accepts the path of
+an `AF_UNIX` socket: a local agent that unwraps the key with the KMS answers there (systemd.exec(5)). Put that line
+and the same `GUARDCHANGE_MASTER_KEY_FILE=%d/master.key` in your own drop-in. GuardChange has no KMS client of its own
 (ADR-021).
 
 ## Container image

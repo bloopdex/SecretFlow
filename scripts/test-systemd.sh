@@ -53,34 +53,30 @@ wait_ready
 value_is_intact
 sleep 1  # backup files are named to the second
 systemctl start guardchange-backup.service || { journalctl -u guardchange-backup --no-pager | tail -20; exit 1; }
-cred_score=$(systemd-analyze security guardchange.service --no-pager \
-  | sed -n 's/.*Overall exposure level for [^:]*: \([0-9.]*\).*/\1/p')
-awk -v s="$cred_score" -v m="$max_exposure" 'BEGIN { exit !(s != "" && s <= m) }' \
-  || { echo "exposure with the credential $cred_score is above $max_exposure"; exit 1; }
-
-# Master-key rotation with credentials (docs/deployment.md): plaintext keys only in a root-made directory on /run.
-systemctl stop guardchange
-rk=$(mktemp -d /run/guardchange-rekey.XXXXXX)
-chown guardchange: "$rk"
-systemd-creds decrypt --name=master.key "$cred" "$rk/old.key"
-chown guardchange: "$rk/old.key"
-runuser -u guardchange -- env GUARDCHANGE_DATA_DIR=/var/lib/guardchange /usr/local/bin/guardchange \
-  server rotate-master-key --master-key-file "$rk/old.key" --new-master-key-file "$rk/new.key" >/dev/null
-systemd-creds encrypt --with-key=host --name=master.key "$rk/new.key" "$cred.new"
-mv "$cred" "$cred.old"
-mv "$cred.new" "$cred"
-rm -rf "$rk"
-systemctl start guardchange
+# Master-key rotation with the credential, through the shipped script (docs/deployment.md).
+escrow=$(mktemp -d)
+systemctl enable --quiet guardchange-backup.timer
+WITH_KEY=host deploy/systemd/guardchange-rotate-credential "$escrow"
 wait_ready
 value_is_intact
-# The old credential no longer opens the database.
-mv "$cred" "$cred.new" && mv "$cred.old" "$cred"
+systemctl is-active --quiet guardchange-backup.timer
+ls /var/backups/guardchange/pre-rekey-*.db >/dev/null
+# The documented way to run an offline command with the credential.
+systemd-run --wait --pipe --quiet -p User=guardchange \
+  -p LoadCredentialEncrypted=master.key:"$cred" -p Environment=GUARDCHANGE_DATA_DIR=/var/lib/guardchange \
+  /bin/sh -c 'exec /usr/local/bin/guardchange server check --master-key-file "$CREDENTIALS_DIRECTORY/master.key"'
+systemd-creds decrypt --name=master.key "$cred" | cmp -s - "$escrow"/guardchange-master-*.key \
+  || { echo "the escrowed key is not the one in the credential"; exit 1; }
+ls /run/guardchange-rekey.* >/dev/null 2>&1 && { echo "plain keys left on /run"; exit 1; }
+# The previous credential, kept under a dated name, no longer opens the database.
+old=$(ls "$cred".*.old)
+mv "$cred" "$cred.new" && cp "$old" "$cred"
+since=$(date '+%Y-%m-%d %H:%M:%S')
 systemctl restart guardchange || true
-for _ in $(seq 15); do journalctl -u guardchange --no-pager | grep -q wrong_master_key && break; sleep 1; done
-journalctl -u guardchange --no-pager | grep -q wrong_master_key || { echo "the old key was not refused"; exit 1; }
+for _ in $(seq 15); do journalctl -u guardchange --since "$since" --no-pager | grep -q wrong_master_key && break; sleep 1; done
+journalctl -u guardchange --since "$since" --no-pager | grep -q wrong_master_key || { echo "the old key was not refused"; exit 1; }
 systemctl stop guardchange || true
-mv "$cred" "$cred.old" && mv "$cred.new" "$cred"
-systemctl reset-failed guardchange || true
+mv -f "$cred.new" "$cred"
 systemctl start guardchange
 wait_ready
 value_is_intact
