@@ -13,10 +13,11 @@ Environment=GUARDCHANGE_MASTER_KEY_FILE=/etc/guardchange/master.key
 Environment=RETENTION_DAYS=14
 EnvironmentFile=-/etc/guardchange/guardchange.env
 # A failed verification fails the unit (and any OnFailure= alert) and keeps every older copy.
+# A copy that fails verification is renamed *.unverified, so tools that sync guardchange-*.db never take it.
 ExecStart=/bin/sh -ec 'f=/var/backups/guardchange/guardchange-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).db; \
   /usr/local/bin/guardchange server backup --out "$f"; \
-  /usr/local/bin/guardchange server verify-backup --backup "$f"; \
-  find /var/backups/guardchange -name "guardchange-*.db" -type f -mtime +"$RETENTION_DAYS" -delete'
+  /usr/local/bin/guardchange server verify-backup --backup "$f" || { mv "$f" "$f.unverified"; exit 1; }; \
+  find /var/backups/guardchange -maxdepth 1 -name "guardchange-*.db" -type f -mtime +"$RETENTION_DAYS" -delete'
 UMask=0077
 StateDirectory=guardchange
 StateDirectoryMode=0700

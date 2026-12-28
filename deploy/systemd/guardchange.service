@@ -17,6 +17,8 @@ Environment=GUARDCHANGE_LISTEN=127.0.0.1:8200
 # Serving beyond loopback: GUARDCHANGE_TLS_CERT and GUARDCHANGE_TLS_KEY, or GUARDCHANGE_BEHIND_TLS_PROXY=true.
 # An audit anchor (ADR-015) belongs where whoever can replace the database cannot, for example another mount:
 # Environment=GUARDCHANGE_ANCHOR_FILE=/srv/guardchange-anchor/anchor.json
+# The server rewrites the anchor while it runs (and refuses to start if it cannot), so its directory must be writable:
+# ReadWritePaths=/srv/guardchange-anchor
 EnvironmentFile=-/etc/guardchange/guardchange.env
 ExecStart=/usr/local/bin/guardchange server run
 # SIGTERM drains in-flight requests; every operation is one SQLite transaction, so a kill is safe too.

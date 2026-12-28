@@ -717,6 +717,19 @@ fn a_database_rolled_back_behind_its_anchor_is_refused() {
     refused(&["check"], "does not exist");
     ok(&["anchor"]);
     assert_owner_only(&anchor);
+    // An anchor the server cannot rewrite (read-only directory, a unit without ReadWritePaths) stops it at startup,
+    // instead of leaving rollback detection stale behind a log line (ADR-019).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        // Root writes anyway, and `run` would then serve forever: only meaningful when the directory refuses us.
+        if std::fs::write(dir.path().join("probe"), b"").is_err() {
+            refused(&["run", "--listen", "127.0.0.1:0"], "anchor");
+        }
+        mode(0o700);
+    }
     ok(&["anchor"]); // the head is the anchor itself: nothing to check after it
     let first = anchored();
     assert_eq!(head(), first);
@@ -965,6 +978,32 @@ fn check_config_reports_problems_without_changing_anything() {
     let o = server(&["check-config", "--listen", "0.0.0.0:8200"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stdout).contains("fail  listen"));
+    // The proxy declaration is parsed strictly: a typo is a usage error, never plain HTTP; false does not conflict
+    // with TLS options.
+    let proxy = |value: Option<&str>, args: &[&str]| {
+        let mut c = Command::new(BIN);
+        c.args(["server", "check-config", "--listen", "0.0.0.0:0", "--data-dir"])
+            .arg(&data)
+            .arg("--master-key-file")
+            .arg(&key)
+            .args(args)
+            .env_remove("GUARDCHANGE_BEHIND_TLS_PROXY");
+        if let Some(v) = value {
+            c.env("GUARDCHANGE_BEHIND_TLS_PROXY", v);
+        }
+        c.output().unwrap().status.code()
+    };
+    assert_eq!(proxy(Some("true"), &[]), Some(0));
+    assert_eq!(proxy(None, &["--behind-tls-proxy"]), Some(0));
+    assert_eq!(proxy(Some("false"), &[]), Some(1));
+    assert_eq!(proxy(None, &["--behind-tls-proxy=false"]), Some(1));
+    assert_eq!(proxy(Some("ture"), &[]), Some(2));
+    let missing = ["--tls-cert", "missing.pem", "--tls-key", "missing.key"];
+    assert_eq!(
+        proxy(Some("false"), &missing),
+        Some(1),
+        "fails on the files, not a usage conflict"
+    );
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = busy.local_addr().unwrap().to_string();
     let (code, by) = check(&["--listen", &port]);
