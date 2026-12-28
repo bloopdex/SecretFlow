@@ -5,6 +5,19 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.10.1 - 2026-12-28
+
+A packaging release: GuardChange is now on crates.io and npm (D9). No code change from 1.10.0 beyond the version
+number; no schema change.
+
+- crates.io: `guardchange` (server and CLI: `cargo install guardchange --locked`), `guardchange-client` (the Rust
+  client) and `guardchange-core`. `guardchange-core` is the internal library the other two use: it has no stable
+  API, and `guardchange` pins its exact version.
+- npm: `guardchange-client`, the TypeScript SDK. The registry file is the attested release asset
+  `guardchange-client-1.10.1.tgz`, byte for byte, so its `SHA256SUMS` line and attestation verify it.
+- The release workflow publishes to both registries after the GitHub release, from an environment only release
+  tags can use; a manual run does a registry dry run.
+
 ## 1.10.0 - 2026-12-28
 
 The maturity release (evolution milestone M9, ADR-025): build provenance for every release file and the image, an

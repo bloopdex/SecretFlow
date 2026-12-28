@@ -72,7 +72,9 @@ Documented, not changed:
 - Builds are not reproducible: a release candidate's archives and the tagged release's archives have different
   hashes, and each carries its own attestation.
 - Attestations depend on GitHub and Sigstore being available when you verify; `SHA256SUMS` does not.
-- The SDK tarball is not on a registry: `npm update` does not find new versions.
+- (1.10.0 only) The SDK tarball was not on a registry; from 1.10.1 it is (D9).
 
-**Revisit** publishing when the maintainer registers the names on crates.io and npm. Revisit reproducible builds if a
+**Amended in 1.10.1 (EVOLUTION_DECISIONS.md, D9):** the owner decided to publish. The crates are on crates.io and the
+attested SDK file is on npm; `private: true` was removed. **Revisit** the registries if a name or ownership question
+arises. Revisit reproducible builds if a
 user needs to rebuild and compare.

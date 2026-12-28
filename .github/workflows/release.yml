@@ -6,8 +6,11 @@ name: release
 # The release publishes archives for Linux, Windows and macOS and the TypeScript SDK package with SHA-256
 # checksums, and the container image on GHCR (ghcr.io/bloopdex/guardchange), each tested before it is published.
 # Each file and the image get a signed build provenance attestation (ADR-025): `gh attestation verify`.
+# After the GitHub release, the crates go to crates.io and the attested SDK file to npm (D9); the registry tokens are
+# secrets of the `registries` environment, which only runs for `v*` tags can use.
 #
-# A manual run (workflow_dispatch) is a release candidate: same checks and builds, uploaded as workflow artifacts only.
+# A manual run (workflow_dispatch) is a release candidate: same checks and builds, uploaded as workflow artifacts only,
+# and a registry dry run without tokens.
 on:
   push:
     tags: ["v*.*.*"]
@@ -209,3 +212,41 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag
           --title "GuardChange ${{ needs.check.outputs.version }}" --notes-file dist/notes.md
           dist/guardchange-* dist/SHA256SUMS
+
+  # Registry publishing holds no GitHub write or signing permission, and installs or builds nothing from npm: it
+  # uploads the SDK file the checksums job attested, and cargo builds the crates from the tagged source.
+  registries:
+    if: github.event_name == 'push'
+    needs: [check, github-release]
+    runs-on: ubuntu-24.04
+    environment: registries
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: release, path: dist }
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish to crates.io and npm
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: scripts/publish-registries.sh "$VERSION" "dist/guardchange-client-$VERSION.tgz"
+
+  registries-dry-run:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [check, checksums]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: release, path: dist }
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Registry dry run
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: scripts/publish-registries.sh "$VERSION" "dist/guardchange-client-$VERSION.tgz" --dry-run

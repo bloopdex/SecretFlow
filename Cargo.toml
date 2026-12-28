@@ -3,16 +3,20 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.10.0"
+version = "1.10.1"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/bloopdex/guardchange"
 authors = ["Mohammed Rami Benhamida"]
+readme = "README.md"
+keywords = ["secrets", "rotation", "secret-management", "audit", "security"]
+categories = ["command-line-utilities", "cryptography", "authentication"]
 
 [workspace.dependencies]
-guardchange-core = { path = "crates/guardchange-core" }
-guardchange-client = { path = "crates/guardchange-client" }
+# Exact versions: the three crates are released together, and guardchange-core has no semver promise of its own (D9).
+guardchange-core = { path = "crates/guardchange-core", version = "=1.10.1" }
+guardchange-client = { path = "crates/guardchange-client", version = "=1.10.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }

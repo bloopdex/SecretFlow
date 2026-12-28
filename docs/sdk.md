@@ -1,12 +1,13 @@
 # SDKs
 
 Both clients wrap the HTTP API (docs/api.md), refuse to send a token over plain HTTP to a non-loopback host, and
-expose the server's stable error codes. Neither is on a package registry (ADR-025): install them from a release.
+expose the server's stable error codes. Both are on package registries from 1.10.1 (D9): crates.io and npm.
 
 ## Rust: `crates/guardchange-client`
 
 ```toml
-guardchange-client = { git = "https://github.com/bloopdex/guardchange", tag = "v1.10.0" }
+guardchange-client = "1.10"
+# or from the repository: { git = "https://github.com/bloopdex/guardchange", tag = "v1.10.1" }
 ```
 
 ```rust
@@ -22,13 +23,15 @@ endpoint.
 
 ## TypeScript: `sdk/typescript`
 
-No runtime dependencies; Node ≥ 22.18, Deno and Bun. Each release (from 1.10.0) attaches the compiled package:
+No runtime dependencies; Node ≥ 22.18, Deno and Bun.
 
 ```bash
-npm install https://github.com/bloopdex/guardchange/releases/download/v1.10.0/guardchange-client-1.10.0.tgz
+npm install guardchange-client
 ```
 
-Check it against the release's `SHA256SUMS` and its attestation first (SECURITY.md, *Verifying a release*).
+The file on npm is the release asset `guardchange-client-X.Y.Z.tgz`, byte for byte: its `SHA256SUMS` line and
+attestation verify it (SECURITY.md, *Verifying a release*). Each release (from 1.10.0) also attaches it, installable
+with `npm install <release URL>`.
 
 ```ts
 import { GuardChangeClient, GuardChangeError } from "guardchange-client";

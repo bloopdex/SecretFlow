@@ -1,14 +1,15 @@
 [package]
 name = "guardchange-core"
-description = "GuardChange domain model, cryptography, policy engine, rotation engine and store"
+description = "Internal library of GuardChange (domain model, cryptography, policy, rotation, store). No stable API: use guardchange-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-# Not on crates.io (ADR-025, D8): publishing is an owner decision; see MAINTENANCE.md (Package distribution).
-publish = false
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
