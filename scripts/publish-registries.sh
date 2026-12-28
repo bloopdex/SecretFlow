@@ -7,6 +7,8 @@
 set -euo pipefail
 version=$1 tgz=$2 mode=${3:-}
 test -f "$tgz"
+# npm reads a bare "dir/file.tgz" as a GitHub user/repo shorthand: give it an explicit path.
+case $tgz in /* | ./*) ;; *) tgz=./$tgz ;; esac
 
 if [ "$mode" = --dry-run ]; then
   cargo publish --workspace --locked --dry-run
