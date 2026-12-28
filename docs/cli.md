@@ -22,7 +22,7 @@ revoked · `5` conflict (rotation in progress, adoption incomplete, file exists)
 
 ```text
 guardchange server init    [--data-dir D] [--master-key-file K] [--admin NAME]   # prints the admin token once
-guardchange server run     [--data-dir D] [--listen ADDR] [--tls-cert C --tls-key K | --behind-tls-proxy]
+guardchange server run     [--data-dir D] [--listen ADDR] [--tls-cert C --tls-key K | --behind-tls-proxy] [--anchor-file A] [--oidc-trust-file T]
 guardchange server backup  [--data-dir D] --out FILE        # sealed copy, no key
 guardchange server check-config [same options as run]      # read-only preflight: exit 1 if run would refuse or a setting is unsafe (ADR-018)
 guardchange server check   [--data-dir D]                   # open every version, verify the audit chain, token MACs and authorization seal
@@ -52,6 +52,7 @@ guardchange rotation run PATH [--generate LEN] [--reason T] [--adopt-within-days
 guardchange consumer list PATH | add PATH IDENTITY | remove PATH IDENTITY --reason T
 guardchange identity create NAME --kind user|application|service | list | disable NAME | enable NAME
 guardchange token create IDENTITY [--ttl-seconds N] [--description T] | list IDENTITY | revoke ID
+guardchange token exchange --jwt-file FILE|- [--identity NAME]   
                                        # without admin, only for yourself and never outliving your own token
 guardchange grant add IDENTITY --actions read,list --path 'database/*' [--env production] [--expires-in-seconds N]
 guardchange grant list [IDENTITY] | remove ID
@@ -63,6 +64,18 @@ guardchange run -e NAME=PATH[@VERSION] [-e …] -- COMMAND [ARGS…]
 guardchange render PATH --out FILE [--version N] [--force]
 guardchange agent --render PATH=FILE [--render …] [--interval SECS] [--once] [-- RELOAD [ARGS…]]
 guardchange completions bash|zsh|fish|powershell|elvish
+```
+
+### Workload identity (ADR-020)
+
+`guardchange token exchange --jwt-file FILE [--identity NAME]` exchanges a workload JWT (`-` reads it from stdin)
+for a short-lived token, printed alone on stdout, like `token create`. It needs no GuardChange token. In GitHub
+Actions, with `permissions: id-token: write`:
+
+```bash
+curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=guardchange" | jq -r .value > "$RUNNER_TEMP/jwt"
+export GUARDCHANGE_TOKEN=$(guardchange token exchange --jwt-file "$RUNNER_TEMP/jwt")
 ```
 
 ## Handling of values and tokens

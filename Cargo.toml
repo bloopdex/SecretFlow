@@ -30,6 +30,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 # One TLS stack: rustls with aws-lc-rs (hybrid post-quantum key exchange X25519MLKEM768 by default; ADR-009). The server
 # uses tokio-rustls, the CLI ureq; main() installs the provider as the process default.
+# JWT verification for OIDC token exchange (ADR-020), on the aws-lc-rs provider TLS already uses.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }

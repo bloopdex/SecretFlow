@@ -49,6 +49,10 @@ jobs:
   ci:
     needs: check
     uses: ./.github/workflows/ci.yml
+    # Only the oidc job uses id-token, to request a GitHub Actions token for the exchange test (ADR-020).
+    permissions:
+      contents: read
+      id-token: write
 
   build:
     needs: [check, ci]

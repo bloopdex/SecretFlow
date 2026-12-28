@@ -1,0 +1,2 @@
+guardchange token create IDENTITY [--ttl-seconds N] [--description T] | list IDENTITY | revoke ID
+guardchange token exchange --jwt-file FILE|- [--identity NAME]   

@@ -5,6 +5,7 @@ mod anchor;
 mod client;
 mod compat;
 mod metrics;
+mod oidc;
 mod server;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -224,6 +225,10 @@ struct ServeArgs {
     /// Keep it where whoever can replace the database cannot. Create it first with `server anchor`.
     #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
     anchor_file: Option<PathBuf>,
+    /// OIDC trust file (ADR-020): issuers whose workload tokens `POST /v1/auth/oidc` exchanges for short-lived
+    /// tokens. Read at startup; keep it writable by root only.
+    #[arg(long, env = "GUARDCHANGE_OIDC_TRUST_FILE")]
+    oidc_trust_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -477,6 +482,16 @@ enum TokenCmd {
     },
     Revoke {
         id: i64,
+    },
+    /// Exchange a workload OIDC token (a JWT from CI or an orchestrator) for a short-lived token (ADR-020).
+    /// Prints the token. Needs no GuardChange token.
+    Exchange {
+        /// File holding the JWT; `-` reads it from stdin.
+        #[arg(long)]
+        jwt_file: PathBuf,
+        /// Choose among the trust rules the JWT matches.
+        #[arg(long)]
+        identity: Option<String>,
     },
 }
 
@@ -808,6 +823,27 @@ fn run(cli: Cli) -> Result<(), CliError> {
                         ]
                     })
                 });
+            }
+            TokenCmd::Exchange { jwt_file, identity } => {
+                let mut jwt = zeroize::Zeroizing::new(String::new());
+                let read = if jwt_file.as_os_str() == "-" {
+                    std::io::stdin().read_to_string(&mut jwt).map(|_| ())
+                } else {
+                    std::fs::File::open(&jwt_file).and_then(|mut f| f.read_to_string(&mut jwt).map(|_| ()))
+                };
+                read.map_err(|e| CliError::new(exit::USAGE, format!("cannot read {}: {e}", jwt_file.display())))?;
+                let v = c.post("/v1/auth/oidc", &json!({"token": jwt.trim(), "identity": identity}))?;
+                if out.json {
+                    out.show(&v, |_| String::new())
+                } else {
+                    eprintln!(
+                        "token {} for {} expires at {} (shown once)",
+                        v["id"],
+                        s(&v["identity"]),
+                        ts(&v["expires_at"])
+                    );
+                    println!("{}", s(&v["token"]));
+                }
             }
             TokenCmd::Revoke { id } => {
                 c.post(&format!("/v1/tokens/{id}:revoke"), &json!({}))?;
@@ -1575,8 +1611,17 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             tls_cert,
             tls_key,
             anchor_file,
+            oidc_trust_file,
         }) => {
             init_logging();
+            let oidc = match oidc_trust_file {
+                Some(p) => {
+                    Some(std::sync::Arc::new(oidc::Trust::load(p).map_err(|e| {
+                        CliError::new(exit::USAGE, format!("OIDC trust file: {e}"))
+                    })?))
+                }
+                None => None,
+            };
             server::check_listen(listen, tls_cert.is_some(), *behind_tls_proxy)?;
             let tls = match (tls_cert, tls_key) {
                 (Some(c), Some(k)) => Some(server::tls_config(c, k)?),
@@ -1612,7 +1657,7 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             };
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| CliError::new(exit::FAILED, format!("cannot start runtime: {e}")))?;
-            rt.block_on(server::serve(svc, *listen, tls, anchor))
+            rt.block_on(server::serve(svc, *listen, tls, anchor, oidc))
                 .map_err(|e| CliError::new(exit::FAILED, format!("server error: {e}")))
         }
         ServerCmd::Backup { loc, out: dest } => {
@@ -1948,6 +1993,17 @@ fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
             }
         }
     };
+
+    if let Some(p) = &a.oidc_trust_file {
+        match oidc::Trust::load(p) {
+            Ok(_) => add(
+                "oidc",
+                "ok",
+                format!("{} (issuer keys are fetched on first use)", p.display()),
+            ),
+            Err(e) => add("oidc", "fail", e),
+        }
+    }
 
     let db = a.loc.db();
     match key.map(|k| Service::preflight(&db, &Keyring::new(&k, &[]), anchor.as_ref())) {

@@ -1109,3 +1109,189 @@ fn check_config_reports_problems_without_changing_anything() {
     let (code, by) = check(&[]);
     assert!(code == 0 && st(&by, "master_key") == ["warn"], "{by:?}");
 }
+
+/// ADR-020 over HTTP with the real binary: `check-config` validates the trust file, a workload JWT is exchanged once
+/// for a short-lived token of the mapped identity (which reads with that identity's grants), a replay and a forgery
+/// are refused without saying why, the exchange is audited, and the JWT never reaches the log. Without a trust file
+/// the endpoint does not exist.
+#[test]
+fn oidc_tokens_are_exchanged_once_for_the_mapped_identity() {
+    use base64::Engine;
+    let b64 = |s: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let init = Command::new(BIN)
+        .args(["server", "init", "--admin", "root", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    let root = String::from_utf8(init.stdout).unwrap().trim().to_owned();
+
+    let issuer = "https://issuer.e2e.test";
+    let sub = "repo:o/r:ref:refs/heads/main";
+    let key = |kid: &str| {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let raw = kp.public_key_raw().to_vec();
+        let jwk =
+            serde_json::json!({"kty": "EC", "crv": "P-256", "kid": kid, "x": b64(&raw[1..33]), "y": b64(&raw[33..65])});
+        (jsonwebtoken::EncodingKey::from_ec_der(&kp.serialize_der()), jwk)
+    };
+    let (signer, jwk) = key("k1");
+    let (forger, _) = key("k1");
+    let trust = dir.path().join("trust.json");
+    let rules =
+        serde_json::json!([{"name": "deploy-main", "identity": "deploy", "claims": {"sub": sub}, "ttl_seconds": 120}]);
+    let write_trust = |rules: &serde_json::Value| {
+        let t = serde_json::json!({"issuers": [{"issuer": issuer, "audience": "guardchange", "algorithms": ["ES256"],
+                                                "jwks": {"keys": [jwk]}, "rules": rules}]});
+        std::fs::write(&trust, t.to_string()).unwrap();
+    };
+    let check = || {
+        let o = Command::new(BIN)
+            .args([
+                "server",
+                "check-config",
+                "--json",
+                "--listen",
+                "127.0.0.1:0",
+                "--data-dir",
+            ])
+            .arg(&data)
+            .arg("--oidc-trust-file")
+            .arg(&trust)
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let c = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "oidc")
+            .cloned()
+            .unwrap();
+        (
+            c["status"].as_str().unwrap().to_owned(),
+            c["detail"].as_str().unwrap().to_owned(),
+        )
+    };
+    write_trust(&serde_json::json!([{"name": "wide", "identity": "deploy", "claims": {"repository": "o/r"}}]));
+    let (status, detail) = check();
+    assert_eq!(status, "fail");
+    assert!(detail.contains("sub"), "{detail}");
+    write_trust(&rules);
+    assert_eq!(check().0, "ok");
+
+    let start = |trust_file: bool| {
+        let port = free_port();
+        let mut c = Command::new(BIN);
+        c.args(["server", "run", "--listen", &format!("127.0.0.1:{port}"), "--data-dir"])
+            .arg(&data);
+        if trust_file {
+            c.arg("--oidc-trust-file").arg(&trust);
+        }
+        let log = dir.path().join(format!("server-{port}.log"));
+        let s = Server(
+            c.stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let cli = Cli {
+            dir: dir.path(),
+            server: format!("http://127.0.0.1:{port}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while cli.run("", &["status"], None).status.code() == Some(6) {
+            assert!(Instant::now() < deadline, "server did not start");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        (s, cli, log)
+    };
+    let jwt = |k: &jsonwebtoken::EncodingKey, jti: &str| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        h.kid = Some("k1".into());
+        let claims = serde_json::json!({"iss": issuer, "aud": "guardchange", "sub": sub, "exp": now + 300,
+                                        "iat": now, "jti": jti});
+        let t = jsonwebtoken::encode(&h, &claims, k).unwrap();
+        let f = dir.path().join(format!("{jti}.jwt"));
+        std::fs::write(&f, format!("{t}\n")).unwrap();
+        (t, f.to_str().unwrap().to_owned())
+    };
+
+    let (server, cli, log) = start(true);
+    let o = cli.run(
+        &root,
+        &["secret", "create", "app/db", "--env", "production", "--value-stdin"],
+        Some(&format!("{VALUE}\n")),
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    cli.ok(&root, &["identity", "create", "deploy", "--kind", "service"]);
+    cli.ok(
+        &root,
+        &["grant", "add", "deploy", "--actions", "read", "--path", "app/db"],
+    );
+
+    let (raw, file) = jwt(&signer, "run-1");
+    let exchanged = cli.run("", &["token", "exchange", "--jwt-file", &file], None);
+    assert!(
+        exchanged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exchanged.stderr)
+    );
+    let token = String::from_utf8(exchanged.stdout).unwrap().trim().to_owned();
+    assert!(token.starts_with("sft_"));
+    assert!(String::from_utf8_lossy(&exchanged.stderr).contains("deploy"));
+    assert_eq!(cli.ok(&token, &["secret", "get", "app/db"]), VALUE);
+    // The token has the identity's grants and no more.
+    assert_ne!(cli.code(&token, &["identity", "list"]), 0);
+
+    let replay = cli.run("", &["token", "exchange", "--jwt-file", &file], None);
+    assert_eq!(replay.status.code(), Some(3), "a replay is refused");
+    let (_, forged) = jwt(&forger, "run-2");
+    let refused = cli.run("", &["token", "exchange", "--jwt-file", &forged], None);
+    assert_eq!(refused.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !said.contains("signature"),
+        "the reason is not told to the client: {said}"
+    );
+    // From stdin, and the identity filter: no rule maps to root.
+    let (_, other) = jwt(&signer, "run-3");
+    let jwt3 = std::fs::read_to_string(&other).unwrap();
+    assert_eq!(
+        cli.run(
+            "",
+            &["token", "exchange", "--jwt-file", "-", "--identity", "root"],
+            Some(&jwt3)
+        )
+        .status
+        .code(),
+        Some(3)
+    );
+
+    let audit = cli.ok(&root, &["audit", "list", "--limit", "1000", "--json"]);
+    assert!(
+        audit.contains("token.exchange") && audit.contains("deploy-main"),
+        "{audit}"
+    );
+    assert!(audit.contains("bad signature"), "the reason is audited");
+    drop(server);
+    let logged = std::fs::read_to_string(&log).unwrap() + &audit;
+    assert!(
+        !logged.contains(&raw) && !logged.contains(&token),
+        "a JWT or token reached the log or audit"
+    );
+
+    let (_server, cli, _) = start(false);
+    let (_, file) = jwt(&signer, "run-4");
+    assert_eq!(
+        cli.run("", &["token", "exchange", "--jwt-file", &file], None)
+            .status
+            .code(),
+        Some(4)
+    );
+}

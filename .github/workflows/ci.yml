@@ -52,7 +52,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # name:version of each published release; the name changed in 1.2.0 (ADR-014).
-          for r in secretflow:1.0.0 secretflow:1.1.0 guardchange:1.2.0 guardchange:1.3.0; do
+          for r in secretflow:1.0.0 secretflow:1.1.0 guardchange:1.2.0 guardchange:1.3.0 guardchange:1.4.0; do
             n="${r%%:*}"; v="${r#*:}"; a="$n-$v-x86_64-unknown-linux-gnu"
             d="$RUNNER_TEMP/v$v"; mkdir -p "$d"
             gh release download "v$v" -R "${{ github.repository }}" -D "$d" -p "$a.tar.gz" -p SHA256SUMS
@@ -67,6 +67,19 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo build --release --locked -p guardchange
       - run: sudo scripts/test-systemd.sh target/release/guardchange
+
+  # ADR-020 against the real GitHub Actions issuer: a job token exchanged once, replay and wrong audience refused.
+  oidc:
+    runs-on: ubuntu-24.04
+    # Pull requests from forks get no OIDC token.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p guardchange
+      - run: scripts/test-oidc-github.sh target/debug/guardchange
 
   # The container image: non-root, separate data and key volumes, readiness, backup, clean stop.
   container:

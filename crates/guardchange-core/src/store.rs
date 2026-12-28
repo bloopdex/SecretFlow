@@ -136,6 +136,16 @@ ALTER TABLE tokens ADD COLUMN parent INTEGER;
 "#,
     // ADR-016: the seal also covers the lifecycle state. No schema change; the upgrade re-seals in `Service::open`.
     "",
+    // ADR-020: one row per exchanged OIDC token, keyed by its issuer-scoped jti digest, kept until both the JWT and
+    // the token it bought have expired. Not sealed. IF NOT EXISTS: a database whose `user_version` alone was rewritten
+    // still opens; SQLite stores the statement without the clause, so the schema check (ADR-012) is unchanged.
+    r#"
+CREATE TABLE IF NOT EXISTS oidc_exchanges (
+    jti_digest TEXT PRIMARY KEY,
+    token_id   INTEGER NOT NULL,
+    keep_until INTEGER NOT NULL
+) STRICT;
+"#,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

@@ -54,6 +54,23 @@ const DAY: i64 = 86_400;
 pub const GENERATED_VALUE_LEN: usize = 32;
 /// Live tokens an identity without system `admin` may hold before it must revoke some to issue more.
 pub const MAX_SELF_ISSUED_TOKENS: i64 = 50;
+/// Live tokens an identity may hold from OIDC exchanges (ADR-020).
+pub const MAX_EXCHANGED_TOKENS: i64 = 500;
+/// Bounds of an exchanged token's lifetime, in seconds (ADR-020).
+pub const MIN_EXCHANGE_TTL: i64 = 60;
+pub const MAX_EXCHANGE_TTL: i64 = 43_200;
+
+/// A verified OIDC token, mapped to an identity by a trust rule (ADR-020). Holds no credential.
+#[derive(Debug)]
+pub struct OidcExchange {
+    pub identity: String,
+    pub ttl_seconds: i64,
+    pub issuer: String,
+    pub subject: String,
+    pub jti: String,
+    pub jwt_expires_at: Timestamp,
+    pub rule: String,
+}
 /// Open approval requests one identity may have at a time.
 pub const MAX_PENDING_APPROVALS: i64 = 20;
 /// How long an approval request stays open.
@@ -461,23 +478,111 @@ impl Service {
                 token_id: id,
             }),
             other => {
-                self.flush_auth_failures();
-                self.auth_failures.1 += 1;
-                if self.auth_failures.1 > AUTH_FAILURES_AUDITED_PER_MINUTE {
-                    self.auth_failures.2 += 1;
-                } else {
-                    let actor = other.map(|o| o.1).unwrap_or_else(|| "anonymous".into());
-                    self.record_failure(
-                        &actor,
-                        "auth.authenticate",
-                        "-",
-                        &Error::unauthenticated(),
-                        json!({"reason": reason}),
-                    );
-                }
-                Err(Error::unauthenticated())
+                let actor = other.map(|o| o.1).unwrap_or_else(|| "anonymous".into());
+                Err(self.auth_failed(&actor, "auth.authenticate", &Error::unauthenticated(), reason))
             }
         }
+    }
+
+    /// Audits a failed authentication or exchange within the per-minute budget; past it, only counts it.
+    fn auth_failed(&mut self, actor: &str, action: &str, err: &Error, reason: &str) -> Error {
+        self.flush_auth_failures();
+        self.auth_failures.1 += 1;
+        if self.auth_failures.1 > AUTH_FAILURES_AUDITED_PER_MINUTE {
+            self.auth_failures.2 += 1;
+            return err.clone();
+        }
+        self.record_failure(actor, action, "-", err, json!({"reason": reason}))
+    }
+
+    /// Records an OIDC token that failed verification (ADR-020). The client is told only that it is unauthenticated.
+    pub fn refuse_exchange(&mut self, reason: &'static str) -> Error {
+        self.auth_failed("anonymous", "token.exchange", &Error::unauthenticated(), reason)
+    }
+
+    /// Issues a short-lived token for an identity a verified OIDC token maps to (ADR-020). The caller has verified the
+    /// JWT; this records its `jti` so it cannot be exchanged twice, and prunes what has expired.
+    pub fn exchange_oidc(&mut self, x: &OidcExchange) -> Result<CreatedToken> {
+        if !(MIN_EXCHANGE_TTL..=MAX_EXCHANGE_TTL).contains(&x.ttl_seconds) {
+            return Err(Error::invalid("exchange ttl out of range"));
+        }
+        let now = self.now();
+        let expires_at = now + x.ttl_seconds;
+        let digest = crypto::token_digest(&format!("{}\n{}", x.issuer, x.jti));
+        let detail = json!({"issuer": x.issuer, "subject": x.subject, "rule": x.rule});
+        let r = begin(&mut self.conn, &self.keys, &mut self.authz).and_then(|tx| {
+            match store::identity(&tx, &x.identity)? {
+                None => return Err(Error::not_found("identity")),
+                Some(i) if i.disabled => return Err(Error::forbidden("identity disabled")),
+                Some(_) => {}
+            }
+            let seen: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM oidc_exchanges WHERE jti_digest = ?1)",
+                [&digest],
+                |r| r.get(0),
+            )?;
+            if seen {
+                return Err(Error::new(
+                    Kind::Unauthenticated,
+                    "oidc_replayed",
+                    "this token was already exchanged",
+                ));
+            }
+            let live: i64 = tx.query_row(
+                "SELECT count(*) FROM oidc_exchanges o JOIN tokens t ON t.id = o.token_id
+                 WHERE t.identity = ?1 AND NOT t.revoked AND t.expires_at > ?2",
+                params![x.identity, now],
+                |r| r.get(0),
+            )?;
+            if live >= MAX_EXCHANGED_TOKENS {
+                return Err(Error::conflict(
+                    "too_many_tokens",
+                    format!("{} already has {live} live exchanged tokens", x.identity),
+                ));
+            }
+            let t = insert_token(
+                &tx,
+                &self.keys,
+                &x.identity,
+                &format!("oidc: {}", x.rule),
+                Some(expires_at),
+            )?;
+            tx.execute(
+                "INSERT INTO oidc_exchanges (jti_digest, token_id, keep_until) VALUES (?1, ?2, ?3)",
+                params![digest, t.id, x.jwt_expires_at.max(expires_at)],
+            )?;
+            // After the insert: the new token holds the highest id, so no deleted id is ever handed out again.
+            tx.execute(
+                "DELETE FROM tokens WHERE id IN (SELECT token_id FROM oidc_exchanges WHERE keep_until <= ?1)
+                 AND expires_at <= ?1",
+                [now],
+            )?;
+            tx.execute("DELETE FROM oidc_exchanges WHERE keep_until <= ?1", [now])?;
+            let mut detail = detail.clone();
+            detail["token"] = t.id.into();
+            detail["expires_at"] = expires_at.into();
+            audit::append(
+                &tx,
+                &self.keys,
+                now,
+                &x.identity,
+                "token.exchange",
+                &x.identity,
+                "ok",
+                detail,
+            )?;
+            commit(tx, &self.keys, now)?;
+            Ok(t)
+        });
+        r.map_err(|e| {
+            // Replaying one captured JWT costs nothing, so its refusals share the failed-authentication budget.
+            if e.code == "oidc_replayed" {
+                return self.auth_failed(&x.identity, "token.exchange", &e, "replayed");
+            }
+            let mut detail = detail;
+            detail["error"] = e.code.into();
+            self.record_failure(&x.identity, "token.exchange", &x.identity, &e, detail)
+        })
     }
 
     /// Once the minute of the counted failures is over, audits how many were not recorded one by one. The server calls
@@ -2678,6 +2783,81 @@ mod tests {
         assert_eq!(seals(&svc.conn), before, "timestamps are not sealed");
     }
 
+    /// ADR-020: a JWT buys one token; its `jti` is scoped by issuer; a disabled identity gets nothing; what has expired
+    /// is pruned without a token id being handed out twice, and the seal still verifies afterwards.
+    #[test]
+    fn oidc_exchange_issues_once_and_prunes_what_expired() {
+        let (_dir, db, mk, mut svc, admin) = installation();
+        let now = svc.now();
+        let x = |iss: &str, jti: &str| OidcExchange {
+            identity: "app".into(),
+            ttl_seconds: 60,
+            issuer: iss.into(),
+            subject: "repo:o/r:ref:refs/heads/main".into(),
+            jti: jti.into(),
+            jwt_expires_at: now + 300,
+            rule: "ci".into(),
+        };
+        let t1 = svc.exchange_oidc(&x("https://a", "j1")).unwrap();
+        assert_eq!(t1.expires_at, Some(now + 60));
+        assert_eq!(svc.authenticate(&t1.token).unwrap().name, "app");
+        assert_eq!(
+            svc.exchange_oidc(&x("https://a", "j1")).unwrap_err().code,
+            "oidc_replayed"
+        );
+        let t2 = svc.exchange_oidc(&x("https://b", "j1")).unwrap();
+        svc.set_identity_disabled(&admin, "app", true).unwrap();
+        assert_eq!(svc.exchange_oidc(&x("https://a", "j2")).unwrap_err().code, "forbidden");
+        svc.set_identity_disabled(&admin, "app", false).unwrap();
+        let mut bad = x("https://a", "j2");
+        bad.ttl_seconds = MAX_EXCHANGE_TTL + 1;
+        assert!(svc.exchange_oidc(&bad).is_err());
+
+        // Past both the JWTs and the tokens: the next exchange prunes them, and its id is new.
+        svc.fixed_now = Some(now + 301);
+        let t3 = svc.exchange_oidc(&x("https://a", "j3")).unwrap();
+        assert!(t3.id > t2.id);
+        let ids: Vec<i64> = {
+            let mut st = svc
+                .conn
+                .prepare("SELECT id FROM tokens WHERE description LIKE 'oidc:%'")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(ids, vec![t3.id]);
+        let kept: i64 = svc
+            .conn
+            .query_row("SELECT count(*) FROM oidc_exchanges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+        // An expired JWT's record is gone, but the JWT itself is refused by its `exp` before it gets here.
+        assert!(svc.exchange_oidc(&x("https://a", "j1")).is_ok());
+
+        let events: Vec<String> = {
+            let mut st = svc
+                .conn
+                .prepare("SELECT detail FROM audit WHERE action = 'token.exchange'")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert!(events.len() >= 5, "{events:?}");
+        assert!(events.iter().all(|e| !e.contains("sft_")));
+        drop(svc);
+        assert_eq!(
+            Service::open(&db, Keyring::new(&mk, &[]))
+                .unwrap()
+                .authz_problem()
+                .unwrap(),
+            None
+        );
+    }
+
     /// The same events chained again with the key, without the birth marker: a database created by 1.2.
     fn born_before_lifecycle_seal(svc: &mut Service) {
         let tx = svc.conn.transaction().unwrap();
@@ -2712,6 +2892,8 @@ mod tests {
         audit::append(&tx, &svc.keys, 0, "system", "authz.sealed", "-", "ok", detail).unwrap();
         tx.execute("UPDATE authz_seal SET seq = ?1, mac = ?2", params![seq, mac])
             .unwrap();
+        // Tables added after schema 6 did not exist yet.
+        tx.execute_batch("DROP TABLE oidc_exchanges").unwrap();
         tx.pragma_update(None, "user_version", 6).unwrap();
         tx.commit().unwrap();
     }

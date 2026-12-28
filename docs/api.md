@@ -1,6 +1,6 @@
 # HTTP API v1
 
-Base URL: `http://127.0.0.1:8200` by default; `https://` when the server runs with `--tls-cert/--tls-key`. All bodies are JSON. Every request except `/v1/health` needs
+Base URL: `http://127.0.0.1:8200` by default; `https://` when the server runs with `--tls-cert/--tls-key`. All bodies are JSON. Every request except `/v1/health`, `/v1/ready` and `/v1/auth/oidc` needs
 `Authorization: Bearer <token>`. Every response carries `Cache-Control: no-store`. Request bodies are limited to 128 KiB;
 values to 64 KiB.
 
@@ -12,7 +12,7 @@ Errors: `{"error": {"code": "<code>", "message": "<text>"}}`.
 | 401 | `unauthenticated` |
 | 403 | `forbidden` (you may see the secret but not do this) |
 | 404 | `not_found` (also returned when you may not see the secret at all) |
-| 409 | `secret_exists`, `rotation_in_progress`, `adoption_incomplete`, `not_promoted`, `rotation_state`, `version_current`, `version_state`, `identity_exists`, `self_lockout`, `busy`, `too_many_tokens` (50 live self-issued tokens), `too_many_approvals` (20 pending requests) |
+| 409 | `secret_exists`, `rotation_in_progress`, `adoption_incomplete`, `not_promoted`, `rotation_state`, `version_current`, `version_state`, `identity_exists`, `self_lockout`, `busy`, `too_many_tokens` (50 live self-issued tokens, or 500 live exchanged tokens per identity), `too_many_approvals` (20 pending requests) |
 | 410 | `secret_revoked`, `version_revoked` |
 | 500 | `integrity_error`, `authz_tampered` (the authorization seal does not verify: docs/operations.md), `wrong_master_key`, `internal_error` |
 
@@ -62,6 +62,18 @@ environment. Any identity may create, list and revoke its own tokens and inspect
 | `POST /v1/grants` | `admin` | `{identity, actions: [...], path, environment?, expires_at?}` |
 | `DELETE /v1/grants/<id>` | `admin` | — |
 | `GET /v1/access/<identity>` | `admin` or self | `?path=` → grants and a decision with reason for every action |
+
+## Workload identity (ADR-020)
+
+`POST /v1/auth/oidc` takes `{token, identity?}`: a JWT from a CI system or orchestrator (GitHub Actions, GitLab CI,
+Kubernetes service accounts, any OpenID Connect issuer). No bearer token is needed. It answers 404 unless the server
+runs with `--oidc-trust-file`. When the JWT verifies against a trusted issuer and matches a rule, the answer is
+`{id, identity, token, expires_at}`: a token of the rule's identity, shown once, valid for the rule's `ttl_seconds`.
+`identity` chooses among rules that match.
+
+Any verification failure is `401 unauthenticated` with no reason; the reason is in the audit log
+(`token.exchange`, outcome `denied`). A JWT already exchanged is `401 oidc_replayed`. A disabled identity is
+`403 forbidden`.
 
 ## Approvals (ADR-011)
 

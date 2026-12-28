@@ -35,6 +35,7 @@ files, as any reader does. It lists each check as `ok`, `warn` or `fail` (`--jso
   warns), the
   database (missing, newer than the binary, wrong key; a pending schema upgrade is a warning);
 - the authorization seal; the audit anchor (missing or not extended; none configured is a warning);
+- the OIDC trust file, when given (unreadable or invalid fails);
 - legacy `SECRETFLOW_*` variables (a warning).
 
 It does not check TLS certificate expiry (ADR-018).
@@ -219,6 +220,38 @@ To recover:
 
 A writer who also truncates the whole audit tail can roll the database back undetected by the seal. An exported audit
 anchor detects that (*Audit anchors*).
+
+## Workload identity (OIDC)
+
+CI jobs and workloads can exchange the identity token their platform gives them for a short-lived GuardChange token,
+so no long-lived token is stored as a CI secret (ADR-020). List the issuers you trust in a JSON file, readable by the
+server and writable by root only (whoever can change it can map any token to any identity):
+
+```json
+{"issuers": [{
+  "issuer": "https://token.actions.githubusercontent.com",
+  "audience": "guardchange",
+  "algorithms": ["RS256"],
+  "rules": [{"name": "deploy-main", "identity": "deploy",
+             "claims": {"sub": "repo:my-org/my-repo:ref:refs/heads/main", "repository_owner_id": "123456"},
+             "ttl_seconds": 900}]
+}]}
+```
+
+```bash
+guardchange server run ... --oidc-trust-file /etc/guardchange/oidc.json   # or GUARDCHANGE_OIDC_TRUST_FILE
+```
+
+- Keys are discovered from `{issuer}/.well-known/openid-configuration` on first use, or set `jwks_uri`, or pin a
+  JWK set with `jwks` for an issuer the server cannot reach.
+- A rule's `claims` must all match exactly; a list accepts any of its values. Every rule must constrain `sub`. For
+  GitHub, also bind `repository_owner_id` or `repository_id`: names can be re-registered after a rename, ids
+  cannot. Rules are tried in order; the first match wins.
+- The identity must exist (`identity create`) and carries its own grants; the exchanged token has nothing more.
+- The file is read at startup: restart after changing it. `server check-config` validates it.
+- Every exchange is audited as `token.exchange` (issuer, subject, rule, token id; never the JWT). Refusals are
+  audited with their reason; the client only sees `401`.
+- Exchanged tokens are pruned from the database once expired; `token revoke` works on them like any token.
 
 ## Audit anchors
 
