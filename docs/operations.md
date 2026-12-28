@@ -28,9 +28,11 @@ Before starting, restarting or upgrading, run `guardchange server check-config` 
 `GUARDCHANGE_*` variables). It reads, never writes: SQLite may create the database's empty `-wal`/`-shm` companion
 files, as any reader does. It lists each check as `ok`, `warn` or `fail` (`--json` for tooling) and exits 1 when
 `run` would refuse to start or a setting is unsafe:
-- the listen address (plain HTTP off loopback, an address that cannot be bound);
+- the listen address (plain HTTP off loopback, an address that cannot be bound; one in use only warns, since it may
+  be the running server);
 - the TLS certificate and key;
-- the data directory, the master key (readable by others is a failure; inside the data directory is a warning), the
+- the data directory, the master key (missing or invalid fails; readable by others or under the data directory
+  warns), the
   database (missing, newer than the binary, wrong key; a pending schema upgrade is a warning);
 - the authorization seal; the audit anchor (missing or not extended; none configured is a warning);
 - legacy `SECRETFLOW_*` variables (a warning).

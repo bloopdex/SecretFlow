@@ -943,8 +943,14 @@ fn check_config_reports_problems_without_changing_anything() {
     };
     let st = |by: &std::collections::BTreeMap<String, Vec<String>>, c: &str| by.get(c).cloned().unwrap_or_default();
 
+    // Unchanged: the database file, and no WAL content (the process that wrote it has exited, so none is left over).
+    let wal = data.join("guardchange.db-wal");
     let before = std::fs::read(&db).unwrap();
     let (code, by) = check(&[]);
+    assert!(
+        std::fs::metadata(&wal).map_or(0, |m| m.len()) == 0,
+        "check-config wrote to the WAL"
+    );
     assert_eq!(code, 0, "{by:?}");
     for c in ["listen", "data_dir", "master_key", "database", "seal"] {
         assert_eq!(st(&by, c), ["ok"], "{c}: {by:?}");
@@ -974,6 +980,13 @@ fn check_config_reports_problems_without_changing_anything() {
     assert!(
         code == 1 && st(&by, "anchor") == ["fail"],
         "a missing anchor fails: {by:?}"
+    );
+    let nested = data.join("sub").join("anchor.json");
+    std::fs::create_dir(nested.parent().unwrap()).unwrap();
+    let (_, by) = check(&["--anchor-file", nested.to_str().unwrap()]);
+    assert!(
+        st(&by, "anchor").contains(&"warn".into()),
+        "an anchor under the data directory warns: {by:?}"
     );
     assert!(
         server(&["anchor", "--anchor-file", anchor.to_str().unwrap()])
@@ -1038,7 +1051,7 @@ fn check_config_reports_problems_without_changing_anything() {
     std::fs::write(&key, &key_text).unwrap();
     assert_eq!(check(&[]).0, 0);
 
-    // A master key others can read fails.
+    // A master key others can read is a warning: `run` accepts it.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1055,5 +1068,5 @@ fn check_config_reports_problems_without_changing_anything() {
             .success()
     );
     let (code, by) = check(&[]);
-    assert!(code == 1 && st(&by, "master_key") == ["fail"], "{by:?}");
+    assert!(code == 0 && st(&by, "master_key") == ["warn"], "{by:?}");
 }

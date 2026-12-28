@@ -2737,11 +2737,21 @@ mod tests {
             .unwrap();
         sealed_as_schema_6(&mut svc);
         drop(svc);
-        let before = std::fs::read(&db).unwrap();
+        // `raw` stays open, so writes would sit in the WAL: compare it too, and the state it holds.
+        let wal = || std::fs::read(db.with_extension("db-wal")).unwrap_or_default();
+        let state = || -> (i64, i64, i64) {
+            raw.query_row(
+                "SELECT (SELECT COUNT(*) FROM audit), (SELECT seq FROM authz_seal), (SELECT COUNT(*) FROM sqlite_master)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let before = (std::fs::read(&db).unwrap(), wal(), state());
         let p = Service::preflight(&db, &keys, None).unwrap();
         assert!(p.schema == 6 && !p.seal_checked && p.seal_problem.is_none());
         assert!(
-            std::fs::read(&db).unwrap() == before,
+            (std::fs::read(&db).unwrap(), wal(), state()) == before,
             "the preflight wrote to the database"
         );
         assert_eq!(store::schema_version(&raw).unwrap(), 6);

@@ -20,18 +20,22 @@ never:
 stored version, which is a restore check, not a configuration check.
 
 **Decision.** `guardchange server check-config` takes exactly the arguments of `server run` (the same flattened
-struct, the same variables) and runs every check that `run` would run, plus these warnings, without serving and
-without writing.
+struct, the same variables) and runs the checks `run` would run, plus these warnings, without serving and without
+writing. One exception: the seal of a database that is waiting for a schema upgrade is checked by the upgrade, not
+here.
+
+A failure means `run` would refuse to start or could not serve. A warning means an unsafe or fragile setting
+that `run` accepts.
 
 | Check | Fails when | Warns when |
 |---|---|---|
 | `listen` | plain HTTP on a non-loopback address without `--behind-tls-proxy`; the address cannot be bound | the address is in use (a running server?); plain HTTP on a non-loopback address behind a declared proxy |
 | `tls` | the certificate chain or key does not load into the rustls configuration `run` uses | the key file is not owner-only |
 | `data_dir` | missing or not a directory | not owner-only |
-| `master_key` | missing, unreadable or not a key file; readable by others | inside the data directory |
+| `master_key` | missing, unreadable or not a key file | readable by others (a warning, because `run` accepts it and container secret mounts are often 0444); anywhere under the data directory |
 | `database` | missing; schema newer than the binary; the key does not verify the newest audit event | a schema upgrade is pending (back up first); file not owner-only |
 | `seal` | the authorization and lifecycle seal does not verify | not checked because an upgrade is pending |
-| `anchor` | the configured file is missing or not extended by the database | no anchor configured; the anchor file is inside the data directory |
+| `anchor` | the configured file is missing or not extended by the database | no anchor configured; the anchor file is under the data directory |
 | `environment` | — | a legacy `SECRETFLOW_*` variable is in effect |
 
 - The database is opened read-only by `Service::preflight` in the core crate:
@@ -43,7 +47,7 @@ without writing.
     full-control ACL entry, read through `icacls`.
 - Exit status:
   - 0 with warnings or none;
-  - 1 when any check fails;
+  - 1 when any check fails (scripts that must also reject warnings read `--json`);
   - 2 for usage errors (clap), as elsewhere.
   - `--json` gives `{ok, checks: [{check, status, detail}]}`.
 - Details name files, schema numbers and reasons, never key material, tokens or values. Error texts come from the
@@ -54,6 +58,8 @@ without writing.
   without fixing any of the problems above. Deferred until there is a setting that flags cannot express.
 - *`server run --dry-run`.* Same checks, but warnings do not belong on the `run` path, and a dry run that binds
   the port would collide with the running server it is meant to validate.
+- *Failing on a master key readable by others.* Rejected after review: `run` accepts it, so a gate on the exit code
+  would block valid container deployments.
 - *Making `server check` do this.* That would mix a read-only preflight with a full, migrating restore check.
 
 **Consequences.**

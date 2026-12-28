@@ -202,7 +202,7 @@ struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:8200", env = "GUARDCHANGE_LISTEN")]
     listen: SocketAddr,
     /// Allow plain HTTP on a non-loopback address because a TLS-terminating proxy is in front.
-    #[arg(long)]
+    #[arg(long, env = "GUARDCHANGE_BEHIND_TLS_PROXY")]
     behind_tls_proxy: bool,
     /// Serve HTTPS with this PEM certificate chain (requires --tls-key).
     #[arg(
@@ -1785,7 +1785,6 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
     }
 }
 
-/// Prints a `server check` style report; fails when anything, including the anchor comparison, failed.
 /// `server check-config` (ADR-018): every refusal of `run`, and unsafe settings, without serving or writing.
 fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
     let mut checks: Vec<Value> = Vec::new();
@@ -1798,15 +1797,20 @@ fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
         Ok(Some(p)) => Some((bad, format!("{}: {p}", path.display()))),
         Err(e) => Some(("warn", e.message)),
     };
+    // Anywhere under the data directory, so a file-level copy of it carries the file; a file not created yet is
+    // placed by its parent.
     let inside = |p: &Path| {
-        let (Ok(dir), Some(Ok(parent))) = (
-            std::fs::canonicalize(&a.loc.data_dir),
-            p.parent()
-                .map(|d| std::fs::canonicalize(if d.as_os_str().is_empty() { Path::new(".") } else { d })),
-        ) else {
-            return false;
-        };
-        parent == dir
+        let resolved = std::fs::canonicalize(p).or_else(|_| {
+            let parent = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::canonicalize(parent).map(|d| d.join(p.file_name().unwrap_or_default()))
+        });
+        match (std::fs::canonicalize(&a.loc.data_dir), resolved) {
+            (Ok(dir), Ok(p)) => p.starts_with(dir),
+            _ => false,
+        }
     };
 
     let tls = a.tls_cert.is_some();
@@ -1869,7 +1873,8 @@ fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
             None
         }
         Ok(k) => {
-            match owner_only(&key_path, "fail") {
+            // A warning, not a failure: `run` accepts it, and container secret mounts are often 0444.
+            match owner_only(&key_path, "warn") {
                 Some((s, d)) => add("master_key", s, d),
                 None => add("master_key", "ok", key_path.display().to_string()),
             }
@@ -2028,6 +2033,7 @@ fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
     }
 }
 
+/// Prints a `server check` style report; fails when anything, including the anchor comparison, failed.
 fn report_integrity(
     out: &Out,
     r: &guardchange_core::service::IntegrityReport,

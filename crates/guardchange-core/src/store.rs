@@ -334,8 +334,11 @@ mod windows_acl {
         let listing = String::from_utf8_lossy(&out.stdout);
         let acl: Vec<&str> = listing.lines().filter(|l| l.contains(":(")).collect();
         Ok(match acl.as_slice() {
-            [one] if one.trim_end().ends_with("(F)") => None,
-            _ => Some(format!("{} ACL entries; expected one owner-only entry", acl.len())),
+            [one] if one.trim_end().ends_with("(F)") && !one.contains("(DENY)") => None,
+            _ => Some(format!(
+                "{} ACL entries; expected exactly one, full control for the owner",
+                acl.len()
+            )),
         })
     }
 
