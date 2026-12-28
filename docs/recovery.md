@@ -25,6 +25,17 @@ Values cannot be recovered without it, by design (ADR-003): there is no back doo
 Evidence: `audit_chain_detects_tampering_and_wrong_keys`, `master_key_rotation_rewraps_rechains_and_retires_the_old_key`
 (the old key no longer opens anything).
 
+## A master-key rotation or a backup was interrupted
+
+- *Rotation* (killed, power loss): run `guardchange server check --data-dir $D --master-key-file <file>` with the
+  old key, then with the new one. Exactly one opens the database. If it is the old one, the rotation did not happen:
+  delete the new key file and rotate again. If it is the new one, it did: continue with step 2 of the rotation.
+- *Backup*: a backup is renamed to its final name only when complete. A leftover `<name>.partial` is an incomplete
+  copy; delete it and take the backup again. The live database is not affected.
+
+Evidence: `faults::a_master_key_rotation_killed_at_any_moment_leaves_exactly_one_working_key`,
+`faults::a_backup_killed_at_any_moment_leaves_no_partial_copy_under_its_name`, `faults::two_master_key_rotations_at_once_leave_one_winner`.
+
 ## The master key may have been copied
 
 1. *(offline)* `guardchange server rotate-master-key --data-dir $D --master-key-file $K --new-master-key-file <new>

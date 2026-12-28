@@ -68,6 +68,15 @@ jobs:
       - run: cargo build --release --locked -p guardchange
       - run: sudo scripts/test-systemd.sh target/release/guardchange
 
+  # Fault injection that needs root: the data directory on a small tmpfs, filled until writes fail (M5). The kill and
+  # concurrency cases run on every OS in `test` (crates/guardchange/tests/faults.rs).
+  full-disk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p guardchange
+      - run: sudo scripts/test-full-disk.sh target/debug/guardchange
+
   # ADR-020 against the real GitHub Actions issuer: a job token exchanged once, replay and wrong audience refused.
   oidc:
     runs-on: ubuntu-24.04
