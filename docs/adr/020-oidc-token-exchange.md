@@ -35,18 +35,26 @@ authorization path apply unchanged.
   replay record is kept), `iat` not in the future.
 - **Key cache.** Fetched keys are kept for an hour. A `kid` not in the cache triggers a refetch at most once a
   minute per issuer, so key rotation at the issuer works and a flood of unknown `kid`s cannot turn the server into a
-  request amplifier. A failed refetch keeps the previous keys. Fetches have a 10 s timeout, no redirects and a 1 MiB
-  limit, and run outside the service lock.
+  request amplifier. A failed refetch keeps the previous keys, for at most 24 h after they were fetched. Fetches have
+  a 10 s timeout, no redirects and a 1 MiB limit, and run outside the service lock and the cache lock: while one is
+  in flight, other requests answer from the cache or are refused at once.
 - **Replay.** The JWT's `jti` (scoped by issuer, stored as a SHA-256 digest) is recorded in a new table
   `oidc_exchanges` (schema 8) in the same transaction that issues the token; a second exchange of the same JWT is
-  refused with `oidc_replayed`. A record is kept until both the JWT and the token it bought have expired.
+  refused with `oidc_replayed`. A record is kept until both the JWT (its `exp` plus the 60 s leeway the verifier allows) and the token it
+  bought have expired.
 - **Growth.** The same transaction deletes the token rows and records whose time has passed, after inserting the new
   token, so a deleted token id is never reused (`tokens.id` has no AUTOINCREMENT, and the newest row is never the
   one deleted). Only exchanged tokens are pruned; tokens created by `token create` keep their current semantics. At
-  most 500 exchanged tokens per identity may be live at once.
+  most 500 exchanged tokens per identity may be live at once; they do not count against the 50 self-issued tokens.
+- **No admin tokens.** A rule cannot map to an identity holding a system `admin` grant: an admin token can issue
+  tokens that never expire, for any identity, so the exchange would no longer be short-lived. The check runs at each
+  exchange, so a grant added later is covered.
 - **Audit.** A successful exchange is a `token.exchange` event by the mapped identity: token id, expiry, issuer,
   subject and rule; never the JWT. A refusal is audited with a fixed reason through the same per-minute limit as a
-  failed token authentication (actor `anonymous`), and the client gets `401 unauthenticated` without the reason.
+  failed token authentication (actor `anonymous`, or the mapped identity when the refusal comes after the mapping:
+  replay, disabled or missing identity, admin identity, token cap). The client gets `401 unauthenticated` without
+  the reason; only a replay is named (`oidc_replayed`).
+- **Client.** `guardchange token exchange` refuses to send a JWT over plain HTTP to a non-loopback server.
 
 **Consequences.**
 - Schema 8. A 1.4 binary refuses a database upgraded by 1.5 (as for every schema change); the upgrade is automatic

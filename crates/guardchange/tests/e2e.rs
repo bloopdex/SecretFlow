@@ -1286,6 +1286,19 @@ fn oidc_tokens_are_exchanged_once_for_the_mapped_identity() {
         "a JWT or token reached the log or audit"
     );
 
+    // Never over plain HTTP off loopback: the JWT is a credential.
+    let remote = Cli {
+        dir: dir.path(),
+        server: "http://192.0.2.1:8200".into(),
+    };
+    assert_eq!(
+        remote
+            .run("", &["token", "exchange", "--jwt-file", &file], None)
+            .status
+            .code(),
+        Some(2)
+    );
+
     let (_server, cli, _) = start(false);
     let (_, file) = jwt(&signer, "run-4");
     assert_eq!(

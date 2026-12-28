@@ -12,13 +12,16 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, errors::ErrorKind};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use guardchange_core::service::{MAX_EXCHANGE_TTL, MIN_EXCHANGE_TTL, OidcExchange};
+use guardchange_core::service::{MAX_EXCHANGE_TTL, MIN_EXCHANGE_TTL, OIDC_LEEWAY, OidcExchange};
 
 const MAX_JWT_LEN: usize = 16 * 1024;
 /// How far ahead `exp` may be: a replay record is kept that long.
 const MAX_JWT_LIFETIME: i64 = 86_400;
-const LEEWAY: u64 = 60;
+const LEEWAY: i64 = OIDC_LEEWAY;
 const KEYS_FRESH: Duration = Duration::from_secs(3600);
+/// Cached keys are not used past this age even when the issuer cannot be reached: a key the issuer withdrew stops
+/// working within a day.
+const KEYS_MAX_AGE: Duration = Duration::from_secs(86_400);
 /// At most one fetch per issuer in this interval, so unknown `kid`s cannot make the server a request amplifier.
 const REFETCH_AFTER: Duration = Duration::from_secs(60);
 const FETCH_LIMIT: u64 = 1024 * 1024;
@@ -256,7 +259,7 @@ impl Trust {
         v.set_audience(&[&issuer.audience]);
         v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         v.validate_nbf = true;
-        v.leeway = LEEWAY;
+        v.leeway = LEEWAY as u64;
         let claims: Map<String, Value> = jsonwebtoken::decode(jwt, &key, &v)
             .map_err(|e| match e.kind() {
                 ErrorKind::InvalidSignature => "bad signature",
@@ -276,7 +279,7 @@ impl Trust {
         if claims
             .get("iat")
             .and_then(Value::as_i64)
-            .is_some_and(|iat| iat > now + LEEWAY as i64)
+            .is_some_and(|iat| iat > now + LEEWAY)
         {
             return Err("issued in the future");
         }
@@ -319,32 +322,36 @@ impl Trust {
         if let Source::Pinned(set) = &issuer.source {
             return find(set).ok_or("unknown key id");
         }
-        // shortcut: the lock is held across a fetch (10 s at most, once a minute), which queues other exchanges for
-        // this issuer meanwhile; fine at CI rates, revisit if exchanges become hot.
+        let lookup = |cache: &Cache| {
+            cache
+                .keys
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < KEYS_MAX_AGE)
+                .and_then(|(set, at)| find(set).map(|k| (k, at.elapsed() < KEYS_FRESH)))
+        };
+        // The lock is never held across a fetch: while one is in flight (its `last_fetch` is recent), other requests
+        // answer from the cache or are refused at once instead of queueing on the blocking pool.
+        {
+            let mut cache = issuer.cache.lock().map_err(|_| "key cache poisoned")?;
+            let cached = lookup(&cache);
+            if let Some((k, true)) = cached {
+                return Ok(k);
+            }
+            if cache.last_fetch.is_some_and(|t| t.elapsed() < REFETCH_AFTER) {
+                return cached.map(|(k, _)| k).ok_or("unknown key id");
+            }
+            cache.last_fetch = Some(Instant::now());
+        }
+        let fetched = self.fetch(issuer);
         let mut cache = issuer.cache.lock().map_err(|_| "key cache poisoned")?;
-        let cached = cache
-            .keys
-            .as_ref()
-            .and_then(|(set, at)| find(set).map(|k| (k, at.elapsed() < KEYS_FRESH)));
-        if let Some((k, true)) = cached {
-            return Ok(k);
-        }
-        if cache.last_fetch.is_some_and(|t| t.elapsed() < REFETCH_AFTER) {
-            return cached.map(|(k, _)| k).ok_or("unknown key id");
-        }
-        cache.last_fetch = Some(Instant::now());
-        match self.fetch(issuer) {
+        match fetched {
             Ok(set) => cache.keys = Some((set, Instant::now())),
-            // A failed refetch keeps the previous keys.
+            // A failed refetch keeps the previous keys, up to their maximum age.
             Err(e) => {
                 tracing::warn!(target: "guardchange::oidc", issuer = %issuer.issuer, error = %e, "cannot fetch issuer keys")
             }
         }
-        cache
-            .keys
-            .as_ref()
-            .and_then(|(set, _)| find(set))
-            .ok_or("unknown key id")
+        lookup(&cache).map(|(k, _)| k).ok_or("unknown key id")
     }
 
     fn fetch(&self, issuer: &Issuer) -> Result<JwkSet, String> {

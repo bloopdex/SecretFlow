@@ -59,6 +59,9 @@ pub const MAX_EXCHANGED_TOKENS: i64 = 500;
 /// Bounds of an exchanged token's lifetime, in seconds (ADR-020).
 pub const MIN_EXCHANGE_TTL: i64 = 60;
 pub const MAX_EXCHANGE_TTL: i64 = 43_200;
+/// Clock skew allowed on a JWT's `exp` and `nbf`: it is accepted until `exp + OIDC_LEEWAY`, so its replay record is
+/// kept that long too.
+pub const OIDC_LEEWAY: i64 = 60;
 
 /// A verified OIDC token, mapped to an identity by a trust rule (ADR-020). Holds no credential.
 #[derive(Debug)]
@@ -516,6 +519,16 @@ impl Service {
                 Some(i) if i.disabled => return Err(Error::forbidden("identity disabled")),
                 Some(_) => {}
             }
+            // An admin token may issue tokens that never expire, for anyone: an exchange must stay short-lived.
+            let system = Resource {
+                path: None,
+                environment: None,
+            };
+            if policy::authorize(&store::grants_of(&tx, &x.identity)?, Action::Admin, system, now).allowed {
+                return Err(Error::forbidden(
+                    "an exchange cannot issue a token of an admin identity",
+                ));
+            }
             let seen: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM oidc_exchanges WHERE jti_digest = ?1)",
                 [&digest],
@@ -549,12 +562,12 @@ impl Service {
             )?;
             tx.execute(
                 "INSERT INTO oidc_exchanges (jti_digest, token_id, keep_until) VALUES (?1, ?2, ?3)",
-                params![digest, t.id, x.jwt_expires_at.max(expires_at)],
+                params![digest, t.id, (x.jwt_expires_at + OIDC_LEEWAY).max(expires_at)],
             )?;
             // After the insert: the new token holds the highest id, so no deleted id is ever handed out again.
             tx.execute(
                 "DELETE FROM tokens WHERE id IN (SELECT token_id FROM oidc_exchanges WHERE keep_until <= ?1)
-                 AND expires_at <= ?1",
+                 AND expires_at <= ?1 AND description LIKE 'oidc: %'",
                 [now],
             )?;
             tx.execute("DELETE FROM oidc_exchanges WHERE keep_until <= ?1", [now])?;
@@ -574,14 +587,16 @@ impl Service {
             commit(tx, &self.keys, now)?;
             Ok(t)
         });
+        // Resubmitting one valid JWT costs nothing, so every refusal shares the failed-authentication budget, and the
+        // client learns only that it is unauthenticated (a replay says so); the reason is audited.
         r.map_err(|e| {
-            // Replaying one captured JWT costs nothing, so its refusals share the failed-authentication budget.
-            if e.code == "oidc_replayed" {
-                return self.auth_failed(&x.identity, "token.exchange", &e, "replayed");
-            }
-            let mut detail = detail;
-            detail["error"] = e.code.into();
-            self.record_failure(&x.identity, "token.exchange", &x.identity, &e, detail)
+            let shown = if e.code == "oidc_replayed" {
+                e.clone()
+            } else {
+                Error::unauthenticated()
+            };
+            self.auth_failed(&x.identity, "token.exchange", &shown, e.code);
+            shown
         })
     }
 
@@ -1593,7 +1608,8 @@ impl Service {
             }
             // Bounds what one identity can add to the sealed state (each change re-seals all of it).
             let live: i64 = self.conn.query_row(
-                "SELECT count(*) FROM tokens WHERE identity = ?1 AND NOT revoked AND (expires_at IS NULL OR expires_at > ?2)",
+                "SELECT count(*) FROM tokens WHERE identity = ?1 AND NOT revoked AND (expires_at IS NULL OR expires_at > ?2)
+                 AND id NOT IN (SELECT token_id FROM oidc_exchanges)",
                 params![identity, now],
                 |r| r.get(0),
             )?;
@@ -2806,15 +2822,30 @@ mod tests {
             "oidc_replayed"
         );
         let t2 = svc.exchange_oidc(&x("https://b", "j1")).unwrap();
+        // Refusals tell the client nothing more than "unauthenticated"; the audit has the reason.
         svc.set_identity_disabled(&admin, "app", true).unwrap();
-        assert_eq!(svc.exchange_oidc(&x("https://a", "j2")).unwrap_err().code, "forbidden");
+        assert_eq!(
+            svc.exchange_oidc(&x("https://a", "j2")).unwrap_err().code,
+            "unauthenticated"
+        );
         svc.set_identity_disabled(&admin, "app", false).unwrap();
+        let mut to_root = x("https://a", "j2");
+        to_root.identity = "root".into();
+        assert_eq!(svc.exchange_oidc(&to_root).unwrap_err().code, "unauthenticated");
         let mut bad = x("https://a", "j2");
         bad.ttl_seconds = MAX_EXCHANGE_TTL + 1;
         assert!(svc.exchange_oidc(&bad).is_err());
 
-        // Past both the JWTs and the tokens: the next exchange prunes them, and its id is new.
+        // Past the JWT's exp but within the verifier's leeway, the JWT is still accepted, so its record must remain.
         svc.fixed_now = Some(now + 301);
+        svc.exchange_oidc(&x("https://a", "j-other")).unwrap();
+        assert_eq!(
+            svc.exchange_oidc(&x("https://a", "j1")).unwrap_err().code,
+            "oidc_replayed"
+        );
+
+        // Past the leeway too: the next exchange prunes what expired, and its id is new.
+        svc.fixed_now = Some(now + 300 + OIDC_LEEWAY + 1);
         let t3 = svc.exchange_oidc(&x("https://a", "j3")).unwrap();
         assert!(t3.id > t2.id);
         let ids: Vec<i64> = {
@@ -2833,8 +2864,16 @@ mod tests {
             .query_row("SELECT count(*) FROM oidc_exchanges", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept, 1);
-        // An expired JWT's record is gone, but the JWT itself is refused by its `exp` before it gets here.
+        // Gone only once the verifier refuses the JWT by its `exp` anyway.
         assert!(svc.exchange_oidc(&x("https://a", "j1")).is_ok());
+
+        // Exchanged tokens do not count against the self-issued cap.
+        for i in 0..MAX_SELF_ISSUED_TOKENS {
+            svc.exchange_oidc(&x("https://a", &format!("cap-{i}"))).unwrap();
+        }
+        let own = svc.exchange_oidc(&x("https://a", "own")).unwrap();
+        let p = svc.authenticate(&own.token).unwrap();
+        svc.create_token(&p, "app", Some(30), "").unwrap();
 
         let events: Vec<String> = {
             let mut st = svc

@@ -247,7 +247,8 @@ guardchange server run ... --oidc-trust-file /etc/guardchange/oidc.json   # or G
 - A rule's `claims` must all match exactly; a list accepts any of its values. Every rule must constrain `sub`. For
   GitHub, also bind `repository_owner_id` or `repository_id`: names can be re-registered after a rename, ids
   cannot. Rules are tried in order; the first match wins.
-- The identity must exist (`identity create`) and carries its own grants; the exchanged token has nothing more.
+- The identity must exist (`identity create`), must not hold a system `admin` grant, and carries its own grants;
+  the exchanged token has nothing more.
 - The file is read at startup: restart after changing it. `server check-config` validates it.
 - Every exchange is audited as `token.exchange` (issuer, subject, rule, token id; never the JWT). Refusals are
   audited with their reason; the client only sees `401`.

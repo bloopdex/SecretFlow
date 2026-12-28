@@ -72,8 +72,8 @@ runs with `--oidc-trust-file`. When the JWT verifies against a trusted issuer an
 `identity` chooses among rules that match.
 
 Any verification failure is `401 unauthenticated` with no reason; the reason is in the audit log
-(`token.exchange`, outcome `denied`). A JWT already exchanged is `401 oidc_replayed`. A disabled identity is
-`403 forbidden`.
+(`token.exchange`, outcome `denied`). A JWT already exchanged is `401 oidc_replayed`. A rule that maps to a
+missing, disabled or admin identity, or past 500 live exchanged tokens, is refused the same way (`401`).
 
 ## Approvals (ADR-011)
 

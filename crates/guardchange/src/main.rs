@@ -825,6 +825,15 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 });
             }
             TokenCmd::Exchange { jwt_file, identity } => {
+                // The JWT is a credential and the answer is a token: the guard in `Client::new` only covers a token.
+                if c.server.to_ascii_lowercase().starts_with("http://")
+                    && !guardchange_client::is_loopback_url(&c.server)
+                {
+                    return Err(CliError::new(
+                        exit::USAGE,
+                        "refusing to send a JWT over plain HTTP to a non-loopback server; use https://",
+                    ));
+                }
                 let mut jwt = zeroize::Zeroizing::new(String::new());
                 let read = if jwt_file.as_os_str() == "-" {
                     std::io::stdin().read_to_string(&mut jwt).map(|_| ())
