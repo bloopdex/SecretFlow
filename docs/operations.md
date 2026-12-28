@@ -296,8 +296,12 @@ guardchange access review --unused-days 90            # findings: inactive, unus
 guardchange --json access review > access-review-$(date +%F).json
 ```
 
-- `unused` means the grant decided no audited operation in the window. Listing, describing and reading the audit log
-  are not audited on success, so a grant with only `list` or `audit` shows "not audited" instead of a date.
+- `unused` means the grant decided no audited operation in the window. It is reported only for grants made of
+  `read`, `write` and `revoke`, whose every use is audited. Grants with `list`, `audit`, `admin` or `rotate` show
+  "not audited" with no `unused` finding (listing, inspecting and reading staged versions leave no attributable
+  event), and an identity holding one is never reported `inactive`.
+- The audit chain is checked for consistency, not against your anchor: after an incident, run `server check` first.
+- The review holds the server while it reads the audit log: on a large log, run it off-peak.
 - A grant that another, earlier grant always overrides shows as unused: it never decides. That is usually worth
   removing too.
 - `same grants:` lists identities that hold identical grants.

@@ -1916,3 +1916,56 @@ fn access_simulation_lists_changed_decisions_and_the_grant_diff() {
         "forbidden"
     );
 }
+
+/// ADR-024 review findings: uses that leave no attributable audit event never produce `unused` or `inactive`; an
+/// approval request is attributed to the grant that allowed it.
+#[test]
+fn access_review_makes_no_unused_finding_it_cannot_back() {
+    const DAY: i64 = 86_400;
+    let mut e = Env::new();
+    let t0 = model_now();
+    e.svc.fixed_now = Some(t0);
+    e.create("db/main", VALUE);
+    e.svc.protect(&e.admin, "db/main").unwrap();
+    // An auditor that only lists grants (not audited on success) and a poller that only lists secrets.
+    let auditor = e.identity("auditor", IdentityKind::User, &[(&[Action::Admin][..], "**", None)]);
+    let poller = e.identity("poller", IdentityKind::Service, &[(&[Action::List][..], "db/*", None)]);
+    // A requester whose revoke grant is used only to ask for a second identity's approval.
+    let requester = e.identity(
+        "requester",
+        IdentityKind::User,
+        &[(&[Action::Revoke][..], "db/*", None)],
+    );
+    e.svc.fixed_now = Some(t0 + 100 * DAY);
+    e.svc.list_grants(&auditor, None).unwrap();
+    assert_eq!(e.svc.list_secrets(&poller).unwrap().len(), 1);
+    let req = NewApproval {
+        path: "db/main".into(),
+        operation: "secret.revoke".into(),
+        version: None,
+        reason: "leaked".into(),
+    };
+    e.svc.request_approval(&requester, req).unwrap();
+
+    let r = e.svc.access_review(&e.admin, 90).unwrap();
+    let of = |n: &str| r.identities.iter().find(|i| i.identity.name == n).unwrap();
+    for name in ["auditor", "poller"] {
+        let i = of(name);
+        assert!(!i.findings.contains(&"inactive"), "{name}: {:?}", i.findings);
+        assert!(
+            !i.grants[0].observable && !i.grants[0].findings.contains(&"unused"),
+            "{name}: {:?}",
+            i.grants[0]
+        );
+    }
+    let q = of("requester");
+    assert_eq!(q.grants[0].last_used, Some(t0 + 100 * DAY), "{:?}", q.grants[0]);
+    assert!(
+        q.grants[0].findings.is_empty() && q.findings.iter().all(|f| *f != "inactive"),
+        "{q:?}"
+    );
+    assert_eq!(
+        e.svc.simulate(&e.admin, Vec::new()).unwrap_err().code,
+        "invalid_request"
+    );
+}

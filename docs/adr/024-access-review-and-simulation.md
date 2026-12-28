@@ -33,10 +33,11 @@ sharing one grant set. Nobody has reported that.
 - `guardchange access review [--unused-days N]` (`GET /v1/access:review`, admin on `**`), read-only, default 90 days.
   For every identity: kind, disabled, last audited activity, live tokens (and how many have no expiry), and each grant
   with the last time it decided an allowed operation. Findings:
-  - `inactive`: no audited activity within the window, for an identity older than the window;
+  - `inactive`: no audited activity within the window, for an identity older than the window whose grants are all
+    observable (see the limits);
   - `disabled_with_grants`: a disabled identity still holds grants;
   - `token_without_expiry`: live tokens with no expiry;
-  - `unused`: a grant older than the window that decided no audited operation within it;
+  - `unused`: an observable grant older than the window that decided no audited operation within it;
   - `expired`: a grant past its expiry, still stored;
   - `admin_everywhere`: `admin` on `**`.
   Plus `shared_grant_sets`: identities with identical grants, the evidence a roles feature would need.
@@ -54,12 +55,22 @@ sharing one grant set. Nobody has reported that.
 
 **Limits, documented.**
 
-- Only audited operations leave evidence: value reads, writes, rotations, revocations, administrative changes.
-  Listing, describing, status and reading the audit log are not audited on success, so a grant holding only `list` or
-  `audit` reports its use as not observable rather than unused.
-- Approvals take the action of the operation they approve; those events are not attributed to a grant. Tokens an
-  identity issues or revokes for itself need no grant and are not attributed either.
-- The review reads the whole audit log (verification already does). On a log of millions of events this takes seconds.
+- Only audited operations leave evidence. Listing, describing, status, reading the audit log, listing identities,
+  grants and tokens, `access inspect` and `access simulate` are not audited on success, and reading a staged version
+  (which needs `rotate` as well as `read`) is attributed to `read`. So only grants made entirely of `read`, `write`
+  and `revoke` are *observable*: only they get an `unused` finding, and an identity holding any other grant never
+  gets `inactive`. Other grants still show the last use seen. A false `unused` would lead an operator to remove
+  access that is needed, so the review leaves the doubt out rather than in.
+- Approval requests and decisions are attributed through the operation in their detail (its action on its path);
+  break-glass through its `approval.bypassed` event.
+- The chain is verified for internal consistency only, as `audit verify` without an anchor: a rolled-back database
+  passes. Check the anchor (`server check`, ADR-015/022) before relying on a review after an incident. Verification
+  and every read the review makes come from one read snapshot.
+- The review reads the whole audit log (verification already does) while holding the service, so other requests wait.
+  On a log of millions of events this takes seconds; run it off-peak.
+- A simulation needs at least one grant per identity it names, so it cannot show the effect of removing every grant of
+  an identity: `access inspect` shows what that identity has now. An empty file is refused rather than answered with
+  "no decision changes".
 - Environments are taken from the secret as it is now; an event on a path that no longer holds a secret is not
   attributed. Grants deleted since an event are gone and are not considered.
 - `token.*` operations an identity performs on its own tokens need no grant and are not attributed.

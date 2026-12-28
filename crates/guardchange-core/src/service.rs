@@ -250,7 +250,8 @@ pub struct GrantReview {
     pub created_at: Timestamp,
     /// The last audited operation this grant decided.
     pub last_used: Option<Timestamp>,
-    /// False when every action of the grant is one whose successful use is not audited (list, audit).
+    /// False when some use of the grant leaves no attributable audit event (it holds list, audit, admin or rotate):
+    /// `last_used` is then only what was seen, and no `unused` finding is made.
     pub observable: bool,
     pub findings: Vec<&'static str>,
 }
@@ -283,8 +284,8 @@ pub struct DecisionChange {
     pub file_grant: Option<usize>,
 }
 
-/// The action an audited operation is authorized with, and whether it is system-wide. Approvals take the action of the
-/// operation they approve, so they are not listed and not attributed to a grant (ADR-024).
+/// The action an audited operation is authorized with, and whether it is system-wide. Approval requests and decisions
+/// take the action of the operation they concern: `approval_op_action`.
 fn op_action(op: &str) -> Option<(Action, bool)> {
     use Action::*;
     Some(match op {
@@ -293,18 +294,35 @@ fn op_action(op: &str) -> Option<(Action, bool)> {
         "secret.create" | "consumer.register" | "consumer.deregister" => (Write, false),
         "rotation.initiate" | "rotation.promote" | "rotation.cancel" => (Rotate, false),
         "rotation.complete" | "rotation.force_complete" | "secret.revoke" | "version.revoke" => (Revoke, false),
-        "secret.protect" | "secret.unprotect" => (Admin, false),
+        "secret.protect" | "secret.unprotect" | "approval.bypass" | "approval.bypassed" => (Admin, false),
         "audit.list" | "audit.verify" => (Audit, true),
         "identity.create" | "identity.disable" | "identity.enable" | "identity.list" | "grant.create"
         | "grant.delete" | "grant.list" | "token.create" | "token.revoke" | "token.list" | "access.inspect"
-        | "access.review" | "access.simulate" | "approval.bypass" => (Admin, true),
+        | "access.review" | "access.simulate" => (Admin, true),
         _ => return None,
     })
 }
 
-/// Actions whose successful use leaves an audit event.
+/// Keeps the latest time, not the last row's: a clock step backwards must not make use look older.
+fn later<K: std::hash::Hash + Eq>(m: &mut std::collections::HashMap<K, Timestamp>, k: K, at: Timestamp) {
+    let e = m.entry(k).or_insert(at);
+    *e = (*e).max(at);
+}
+
+/// `approval.request`, `.approve` and `.reject` are authorized with the action of the operation in their detail.
+fn approval_op_action(op: &str, detail: &str) -> Option<(Action, bool)> {
+    if !matches!(op, "approval.request" | "approval.approve" | "approval.reject") {
+        return None;
+    }
+    let d: Value = serde_json::from_str(detail).ok()?;
+    Some((approval_action(d["operation"].as_str()?).ok()?, false))
+}
+
+/// Actions every use of which leaves an attributable audit event. Not `list` and `audit` (reads are not audited on
+/// success), `admin` (listing identities, grants and tokens, inspecting access are not either) or `rotate` (reading a
+/// staged version needs it, but the event is attributed to `read`). Only grants made of these get an `unused` finding.
 fn observable(a: Action) -> bool {
-    !matches!(a, Action::List | Action::Audit)
+    matches!(a, Action::Read | Action::Write | Action::Revoke)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1984,7 +2002,9 @@ impl Service {
             return Err(Error::invalid("unused_days is 1 to 3650"));
         }
         self.require_system(p, Action::Admin, "access.review", "-")?;
-        let v = audit::verify(&self.conn, &self.keys, None, None)?;
+        // One read snapshot for the verification and every row the review reads, so nothing changes in between.
+        let tx = self.conn.unchecked_transaction()?;
+        let v = audit::verify(&tx, &self.keys, None, None)?;
         if !v.ok {
             // A review built from a tampered log would mislead: refuse, as the server refuses to run on one.
             return Err(Error::conflict(
@@ -1999,16 +2019,14 @@ impl Service {
         let now = self.now();
         let since = now - unused_days * 86_400;
         let identities: Vec<Identity> = {
-            let mut st = self
-                .conn
-                .prepare("SELECT name, kind, disabled, created_at FROM identities ORDER BY name")?;
+            let mut st = tx.prepare("SELECT name, kind, disabled, created_at FROM identities ORDER BY name")?;
             let rows = st.query_map([], store::map_identity)?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         // Grants in id order with their creation time: an event is attributed only to grants that existed then.
         let mut grants: std::collections::HashMap<String, Vec<(Grant, Timestamp)>> = Default::default();
         {
-            let mut st = self.conn.prepare(
+            let mut st = tx.prepare(
                 "SELECT id, identity, actions, path, environment, expires_at, created_at FROM grants ORDER BY id",
             )?;
             let rows = st.query_map([], |r| Ok((store::map_grant(r)?, r.get::<_, Timestamp>(6)?)))?;
@@ -2017,22 +2035,26 @@ impl Service {
                 grants.entry(g.identity.clone()).or_default().push((g, at));
             }
         }
-        let environments: std::collections::HashMap<String, String> = store::all_secrets(&self.conn)?
+        let environments: std::collections::HashMap<String, String> = store::all_secrets(&tx)?
             .into_iter()
             .map(|s| (s.path.as_str().to_owned(), s.environment))
+            .collect();
+        let plain: std::collections::HashMap<String, Vec<Grant>> = grants
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().map(|(g, _)| g.clone()).collect()))
             .collect();
         let mut last_activity: std::collections::HashMap<String, Timestamp> = Default::default();
         let mut last_used: std::collections::HashMap<i64, Timestamp> = Default::default();
         {
-            let mut st = self.conn.prepare(
-                "SELECT at, actor, action, target FROM audit WHERE outcome = 'ok' AND seq <= ?1 ORDER BY seq",
+            let mut st = tx.prepare(
+                "SELECT at, actor, action, target, detail FROM audit WHERE outcome = 'ok' AND seq <= ?1 ORDER BY seq",
             )?;
             let mut rows = st.query([v.head_seq])?;
             while let Some(r) = rows.next()? {
-                let (at, actor, op, target): (Timestamp, String, String, String) =
-                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-                last_activity.insert(actor.clone(), at);
-                let Some((action, system)) = op_action(&op) else {
+                let (at, actor, op, target, detail): (Timestamp, String, String, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+                later(&mut last_activity, actor.clone(), at);
+                let Some((action, system)) = op_action(&op).or_else(|| approval_op_action(&op, &detail)) else {
                     continue;
                 };
                 // Tokens an identity issues, lists or revokes for itself need no grant.
@@ -2053,21 +2075,22 @@ impl Service {
                         None => continue,
                     }
                 };
-                let held: Vec<Grant> = grants
-                    .get(&actor)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, created)| *created <= at)
-                    .map(|(g, _)| g.clone())
-                    .collect();
-                if let Some(id) = policy::authorize(&held, action, resource, at).grant {
-                    last_used.insert(id, at);
+                let Some(held) = grants.get(&actor) else { continue };
+                // Usually every grant predates the event: no copy then.
+                let decision = if held.iter().all(|(_, created)| *created <= at) {
+                    policy::authorize(&plain[&actor], action, resource, at)
+                } else {
+                    let then: Vec<Grant> = held.iter().filter(|(_, c)| *c <= at).map(|(g, _)| g.clone()).collect();
+                    policy::authorize(&then, action, resource, at)
+                };
+                if let Some(id) = decision.grant {
+                    later(&mut last_used, id, at);
                 }
             }
         }
         let mut tokens: std::collections::HashMap<String, (i64, i64)> = Default::default();
         {
-            let mut st = self.conn.prepare(
+            let mut st = tx.prepare(
                 "SELECT identity, count(*), coalesce(sum(expires_at IS NULL), 0) FROM tokens
                  WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?1) GROUP BY identity",
             )?;
@@ -2077,6 +2100,7 @@ impl Service {
                 tokens.insert(name, counts);
             }
         }
+        drop(tx); // read-only: ends the snapshot
         let mut sets: std::collections::BTreeMap<Vec<String>, Vec<String>> = Default::default();
         let mut findings = 0;
         let mut out = Vec::new();
@@ -2103,7 +2127,7 @@ impl Service {
                 .into_iter()
                 .map(|(grant, created_at)| {
                     let used = last_used.get(&grant.id).copied();
-                    let observable = grant.actions.iter().any(|a| observable(*a));
+                    let observable = grant.actions.iter().all(|a| observable(*a));
                     let expired = grant.expires_at.is_some_and(|e| e <= now);
                     let mut f = Vec::new();
                     if expired {
@@ -2126,7 +2150,12 @@ impl Service {
             let activity = last_activity.get(&identity.name).copied();
             let (live, open_ended) = tokens.get(&identity.name).copied().unwrap_or_default();
             let mut f = Vec::new();
-            if !identity.disabled && identity.created_at < since && activity.is_none_or(|a| a < since) {
+            // Activity through a grant whose uses are not all audited would be invisible: no finding then.
+            if !identity.disabled
+                && identity.created_at < since
+                && activity.is_none_or(|a| a < since)
+                && reviews.iter().all(|g| g.observable)
+            {
                 f.push("inactive");
             }
             if identity.disabled && !reviews.is_empty() {
@@ -2167,6 +2196,10 @@ impl Service {
     /// changes, on every secret and on system-wide operations. Read-only, like `inspect`.
     pub fn simulate(&mut self, p: &Principal, proposed: Vec<NewGrant>) -> Result<Simulation> {
         self.require_system(p, Action::Admin, "access.simulate", "-")?;
+        if proposed.is_empty() {
+            // An empty answer would read as "nothing changes" when nothing was evaluated.
+            return Err(Error::invalid("the grants file names no identity"));
+        }
         for (i, g) in proposed.iter().enumerate() {
             let check =
                 |r: Result<()>| r.map_err(|e| Error::invalid(format!("grant {i} ({}): {}", g.identity, e.message)));
@@ -3221,9 +3254,19 @@ mod tests {
                 continue;
             }
             seen += 1;
-            assert_eq!(op_action(op).map(|(a, _)| a), Some(action), "{op}");
+            let (a, system) = op_action(op).unwrap_or_else(|| panic!("{op} is not in op_action"));
+            assert_eq!(a, action, "{op}");
+            // `require_system(p, Action::X, "op"` is system-wide; `load(p, path, Action::X, op)` is on a path.
+            let call = &src[i.saturating_sub(48)..i];
+            if call.contains("require_system(") {
+                assert!(system, "{op} is system-wide");
+            } else if call.contains("load(") {
+                assert!(!system, "{op} is on a path");
+            }
         }
         assert!(seen > 20, "the scan found only {seen} authorizations");
+        // Break-glass is checked as `approval.bypass` but its success event is `approval.bypassed`.
+        assert_eq!(op_action("approval.bypassed"), op_action("approval.bypass"));
     }
 
     fn installation() -> (tempfile::TempDir, std::path::PathBuf, MasterKey, Service, Principal) {

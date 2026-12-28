@@ -1565,7 +1565,7 @@ fn simulation_text(v: &Value) -> String {
     }
     for g in v["add"].as_array().into_iter().flatten() {
         o += &format!(
-            "\nadd: {} {} on {}{}",
+            "\nadd: guardchange grant add {} --actions {} --path '{}'{}",
             s(&g["identity"]),
             g["actions"]
                 .as_array()
@@ -1574,7 +1574,7 @@ fn simulation_text(v: &Value) -> String {
             s(&g["path"]),
             g["environment"]
                 .as_str()
-                .map(|e| format!(" (env {e})"))
+                .map(|e| format!(" --env {e}"))
                 .unwrap_or_default()
         );
     }
