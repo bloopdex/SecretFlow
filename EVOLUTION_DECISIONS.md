@@ -62,3 +62,11 @@ cannot change the configuration (the service account, snapshots, backup tooling)
 original witness keeps the newer entries, found by an off-host `audit verify --expect-seq --expect-mac`. Pinning the
 witness identity in the database was considered and rejected: root can also run the reset that would accept a new
 one.
+
+## D5 (2026-12-28): M7 without a lease engine (ADR-023)
+
+The master plan asked for per-workload dynamic credentials with leases. That is Vault's core feature, Phase 0
+approved the project on the condition that it does not become another Vault, and a lease engine would issue
+credentials outside the adoption gate, which is the product. M7 instead rotates a database credential through two
+alternating login roles: the old credential keeps working until every consumer adopted the new one. Revisit only
+with evidence that consumers need credentials per workload rather than per application.

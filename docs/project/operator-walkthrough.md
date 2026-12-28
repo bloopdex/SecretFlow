@@ -104,3 +104,5 @@ binary, in an empty work directory: **62 checks passed, 0 failed**, no token or 
 build also opened an installation made by the published 1.7.0 binary (`scripts/upgrade-from-release.sh`). 1.8.0 has
 no schema change, so 1.7.0 still opens the file afterwards. The PostgreSQL provider (`scripts/test-postgres.sh`)
 passed against PostgreSQL 17 in CI (`postgres` job); there is no PostgreSQL on the Windows machine.
+Repeated with the **published** 1.8.0 Windows binary (from the release archive, verified against `SHA256SUMS`): 62
+passed, 0 failed, no leak; it opened an installation made by the published 1.7.0 binary.

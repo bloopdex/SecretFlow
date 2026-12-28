@@ -5,16 +5,16 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
 
 | Item | Value |
 |---|---|
-| Current release | **1.7.0** (annotated tag `v1.7.0` on `42916bc`, release run 52249806245, Latest). Image `ghcr.io/bloopdex/guardchange:1.7.0` = `sha256:f6e789b2…7e9c` (also `1.7`, `1`, `latest`), anonymously pullable |
-| Current milestone | M7: dynamic PostgreSQL credentials (leases), for the next release |
-| Current objective | ADR-023: a lease model (create, renew, revoke, expire, crash recovery) and a PostgreSQL provider tested against a real PostgreSQL in CI; decide in the ADR whether it changes a stable surface |
-| Last verified commit | `42916bc` (main): PR #26 CI (17 checks, including the new `witness` job against SeaweedFS) and the release run green on Linux, Windows and macOS |
+| Current release | **1.8.0** (annotated tag `v1.8.0` on `21bdf18`, release run 52258805639, Latest). Image `ghcr.io/bloopdex/guardchange:1.8.0` = `sha256:1c7ddbc3…a098` (also `1.8`, `1`, `latest`), anonymously pullable |
+| Current milestone | M8: policy model, for the next release |
+| Current objective | ADR-024: decide from evidence which of roles or namespaces, access reviews, separation of duties and policy simulation GuardChange needs, and whether any of it changes grant or path semantics (a major version only if it must) |
+| Last verified commit | `21bdf18` (main): PR #28 CI (18 checks, including the new `postgres` job against PostgreSQL 17) and the release run green on Linux, Windows and macOS |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
 | GitHub state | 0 open CodeQL alerts (10 re-opened by the rename's path change were re-verified and dismissed with reasons, 2026-12-28); 0 Dependabot alerts; rulesets: no force-push or deletion on `main`, immutable release tags; no required status checks (merges are made only on all-green CI) |
 | Known defects | none open |
-| Security findings | none open. M6: the PR #24 review found 1 important issue (out-of-scheme entry names could be planted to choose the checked entry; fixed with strict names and a decoy test) and 3 low; the pre-release review found 2 important documentation issues (the witness claim overstated protection against root on the host; check-config warned on the recommended file mode) and low items, all fixed before the release |
+| Security findings | none open. M7: the PR #27 review found 10 low items (fixed: duplicate roles, unvalidated verify input, repeated `{password}`, vacuous test steps; documented: cancel and `--force`); the pre-release review found 2 important (a staged value could set the password of the role in use; the admin-role check trusted `PGUSER`), both fixed with database-side checks and regression cases before the release |
 | Blockers | none |
-| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection), 022 (audit witness) |
+| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection), 022 (audit witness), 023 (PostgreSQL alternating roles) |
 
 ## Completed
 
@@ -65,19 +65,28 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
   and an independent hash (`aa2fbdfc…fa9a`), both Windows binaries print `guardchange 1.7.0`, walkthrough 62/62, an
   upgrade from the published 1.6.0 and the witness test on the published binary; every image tag resolves anonymously
   to the pushed digest.
+- M7, 1.8.0: PostgreSQL credentials rotated through two alternating login roles, gated by adoption (ADR-023, PR #27);
+  no lease engine (Phase 0's "not another Vault" verdict, and leases would bypass the adoption gate). Providers gain
+  optional `generate` and `retire` phases; `deploy/providers/guardchange-postgres`; CI job `postgres` against
+  PostgreSQL 17. Reviews: PR #27 (10 low, fixed or documented) and pre-release (2 important, fixed in PR #28). Release
+  verified: dry run 52257444796, release run 52258805639, published archives against `SHA256SUMS` and an independent
+  hash (`6c5b1296…8a9e`), both Windows binaries print `guardchange 1.8.0`, walkthrough 62/62 and an upgrade from
+  the published 1.7.0 on the published binary; every image tag resolves anonymously to the pushed digest.
 
 ## Tests last executed
 
-2026-12-28, Windows 11, on `42916bc`: fmt, clippy `-D warnings`, 104 Rust tests (0 failed), TypeScript 2 tests,
-operator walkthrough 62/62 (release build and published binary), upgrade from published 1.6.0, `scripts/test-witness.sh`
-against SeaweedFS 4.59 (release build and published binary).
-Hosted CI on `42916bc`: lint, tests on Linux, Windows and macOS, TypeScript SDK, upgrade (published 1.0.0–1.6.0),
-systemd, full-disk, witness (SeaweedFS), container, oidc (real GitHub Actions tokens), supply-chain (cargo-deny),
-secrets scan (gitleaks), CodeQL.
+2026-12-28, Windows 11, on `21bdf18`: fmt, clippy `-D warnings`, 104 Rust tests (0 failed), TypeScript 2 tests,
+cargo-deny, operator walkthrough 62/62 (release build and published binary), upgrade from published 1.7.0. The
+PostgreSQL provider's refusals checked locally against a stub `psql`; there is no PostgreSQL on this machine.
+Hosted CI on `21bdf18`: lint, tests on Linux, Windows and macOS, TypeScript SDK, upgrade (published 1.0.0–1.7.0),
+systemd, full-disk, witness (SeaweedFS), postgres (PostgreSQL 17), container, oidc (real GitHub Actions tokens),
+supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
 
 ## Outstanding
 
-- M7 to M9 (EVOLUTION_MASTER_PLAN.md, re-planned after M3).
+- M8 and M9 (EVOLUTION_MASTER_PLAN.md, re-planned after M3).
+- Not tested: the PostgreSQL provider against PostgreSQL other than 17, and with an admin connection using a service
+  file or `.pgpass` (the role check asks the database, so it does not depend on them).
 - Not tested: the witness path of `guardchange-rotate-credential` (the systemd job covers the anchor file); the
   same-name 412 branch of a witness write; witnesses other than SeaweedFS (AWS S3 needs credentials the project does
   not hold). The rotation script misreads `Environment=` values containing spaces (pre-existing).
@@ -91,10 +100,10 @@ secrets scan (gitleaks), CodeQL.
 
 ## Next exact action
 
-M7: write ADR-023 (dynamic PostgreSQL credentials). Define the lease model (create, renew, revoke, expiry, recovery
-after a crash between creating a role and recording the lease), the provider boundary (only as general as one real
-provider needs) and how leases relate to grants and the audit log; test against a real PostgreSQL service container
-in CI; decide in the ADR whether any stable surface changes.
+M8: write ADR-024 (policy model). Start from what exists (grants on path patterns per environment, protected secrets
+with approvals, break-glass, `access inspect`); list the problems an operator cannot solve with it today, with
+evidence; choose the smallest addition (for example a read-only policy simulation or an access review export) before
+any change to grant semantics; decide in the ADR whether a stable surface changes.
 
 ## Resume
 

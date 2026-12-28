@@ -111,3 +111,19 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   Windows binaries print `guardchange 1.7.0`; walkthrough 62/62, an upgrade from published 1.6.0 and the witness test
   on the published binary. `ghcr.io/bloopdex/guardchange` tags `1.7.0`, `1.7`, `1` and `latest` resolve anonymously
   to the pushed digest `sha256:f6e789b2…7e9c`. 0 open CodeQL and Dependabot alerts.
+- PR #27 merged: PostgreSQL credentials through two alternating roles (ADR-023). The CI job `postgres` passed on its
+  first run. Review: 10 low (duplicate roles, unvalidated `verify` input that psql could read as an option, a
+  repeated `{password}` leaking to argv, vacuous test steps; cancel and `--force` behaviour documented), fixed before
+  merge.
+- PR #28 merged: release 1.8.0 preparation. Pre-release review: 2 important (a value staged by someone with write
+  access could make `apply` set the password of the role consumers use; the admin-role check compared only with
+  `PGUSER`), fixed by asking the database before any change (the only role that can log in is never changed; neither
+  role may be the admin connection's role or a superuser) and by requiring values to match the URI template; errors
+  after a completion now say the rotation is completed. Regression cases in `scripts/test-postgres.sh`.
+- A first local walkthrough run reported 6 failures; the cause was a wrong path to the 1.0.0 binary in the command,
+  not the build. Rerun with the right path in an empty directory: 62/62.
+- **1.8.0 released**: dry run 52257444796 on `21bdf18`, tag `v1.8.0` (annotated), release run 52258805639. Published
+  archives verified against `SHA256SUMS`; an independent hash of the Windows zip (`6c5b1296…8a9e`) matches; both
+  Windows binaries print `guardchange 1.8.0`; walkthrough 62/62 and an upgrade from published 1.7.0 on the published
+  binary. `ghcr.io/bloopdex/guardchange` tags `1.8.0`, `1.8`, `1` and `latest` resolve anonymously to the pushed
+  digest `sha256:1c7ddbc3…a098`. 0 open CodeQL and Dependabot alerts.

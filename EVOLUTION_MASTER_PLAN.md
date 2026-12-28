@@ -103,7 +103,13 @@ break. The version numbers below are the expected minors, not promises.
   the rollback guarantee when the host is compromised. Define behaviour during unavailability (fail closed or
   degraded, explicit) and recovery after anchor loss.
 
-### M7: dynamic PostgreSQL credentials (leases)
+### M7: dynamic PostgreSQL credentials (leases): DONE in 1.8.0, re-scoped by ADR-023
+
+- Done as two alternating login roles behind a group role, rotated through the adoption gate; no lease engine
+  (ADR-023 and D5). No stable surface changed, so a minor release.
+
+Original plan:
+
 
 - Problem: static database passwords are the most common secret GuardChange holds. Short-lived, per-workload
   credentials remove most of their risk.
