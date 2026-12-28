@@ -313,6 +313,14 @@ impl Trust {
         })
     }
 
+    /// Fetches every issuer's keys once at startup: exchanges that arrive while a fetch is in flight are refused rather
+    /// than queued, so the first ones after a restart should not have to wait for it.
+    pub fn prefetch(&self) {
+        for i in self.issuers.iter().filter(|i| !matches!(i.source, Source::Pinned(_))) {
+            let _ = self.key(i, Some(""));
+        }
+    }
+
     fn key(&self, issuer: &Issuer, kid: Option<&str>) -> Result<Jwk, &'static str> {
         let find = |set: &JwkSet| match kid {
             Some(k) => set.find(k).cloned(),
@@ -668,12 +676,13 @@ mod tests {
         )
         .unwrap();
         let c = claims(json!({"iss": base}));
-        assert_eq!(t.verify(&sign(&a, "a", &c), None).unwrap().identity, "i");
+        t.prefetch();
         assert_eq!(
             served.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "discovery document and key set"
         );
+        assert_eq!(t.verify(&sign(&a, "a", &c), None).unwrap().identity, "i");
         assert_eq!(t.verify(&sign(&a, "a", &c), None).unwrap().identity, "i");
         for _ in 0..5 {
             assert_eq!(t.verify(&sign(&a, "unknown", &c), None).unwrap_err(), "unknown key id");

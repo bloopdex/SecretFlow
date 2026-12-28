@@ -482,25 +482,32 @@ impl Service {
             }),
             other => {
                 let actor = other.map(|o| o.1).unwrap_or_else(|| "anonymous".into());
-                Err(self.auth_failed(&actor, "auth.authenticate", &Error::unauthenticated(), reason))
+                Err(self.auth_failed(
+                    &actor,
+                    "auth.authenticate",
+                    "-",
+                    &Error::unauthenticated(),
+                    json!({"reason": reason}),
+                ))
             }
         }
     }
 
     /// Audits a failed authentication or exchange within the per-minute budget; past it, only counts it.
-    fn auth_failed(&mut self, actor: &str, action: &str, err: &Error, reason: &str) -> Error {
+    fn auth_failed(&mut self, actor: &str, action: &str, target: &str, err: &Error, detail: Value) -> Error {
         self.flush_auth_failures();
         self.auth_failures.1 += 1;
         if self.auth_failures.1 > AUTH_FAILURES_AUDITED_PER_MINUTE {
             self.auth_failures.2 += 1;
             return err.clone();
         }
-        self.record_failure(actor, action, "-", err, json!({"reason": reason}))
+        self.record_failure(actor, action, target, err, detail)
     }
 
     /// Records an OIDC token that failed verification (ADR-020). The client is told only that it is unauthenticated.
     pub fn refuse_exchange(&mut self, reason: &'static str) -> Error {
-        self.auth_failed("anonymous", "token.exchange", &Error::unauthenticated(), reason)
+        let detail = json!({"reason": reason});
+        self.auth_failed("anonymous", "token.exchange", "-", &Error::unauthenticated(), detail)
     }
 
     /// Issues a short-lived token for an identity a verified OIDC token maps to (ADR-020). The caller has verified the
@@ -514,6 +521,15 @@ impl Service {
         let digest = crypto::token_digest(&format!("{}\n{}", x.issuer, x.jti));
         let detail = json!({"issuer": x.issuer, "subject": x.subject, "rule": x.rule});
         let r = begin(&mut self.conn, &self.keys, &mut self.authz).and_then(|tx| {
+            // The verifier accepts a JWT until `exp + OIDC_LEEWAY`, its replay record lasts exactly that long, and the
+            // verification ran before this transaction: re-check here, on this clock, so the record is always there.
+            if now >= x.jwt_expires_at + OIDC_LEEWAY {
+                return Err(Error::new(
+                    Kind::Unauthenticated,
+                    "unauthenticated",
+                    "the token has expired",
+                ));
+            }
             match store::identity(&tx, &x.identity)? {
                 None => return Err(Error::not_found("identity")),
                 Some(i) if i.disabled => return Err(Error::forbidden("identity disabled")),
@@ -590,12 +606,21 @@ impl Service {
         // Resubmitting one valid JWT costs nothing, so every refusal shares the failed-authentication budget, and the
         // client learns only that it is unauthenticated (a replay says so); the reason is audited.
         r.map_err(|e| {
-            let shown = if e.code == "oidc_replayed" {
-                e.clone()
-            } else {
-                Error::unauthenticated()
+            let mut detail = detail;
+            detail["reason"] = e.message.clone().into();
+            // Refusals of a verified JWT: the client learns only that it is unauthenticated (a replay says so), and
+            // they share the failed-authentication budget. Server faults (integrity, storage) pass through unchanged.
+            let shown = match e.kind {
+                _ if e.code == "oidc_replayed" => e.clone(),
+                Kind::Unauthenticated | Kind::Forbidden | Kind::NotFound | Kind::Conflict | Kind::Invalid => {
+                    Error::unauthenticated()
+                }
+                _ => {
+                    detail["error"] = e.code.into();
+                    return self.record_failure(&x.identity, "token.exchange", &x.identity, &e, detail);
+                }
             };
-            self.auth_failed(&x.identity, "token.exchange", &shown, e.code);
+            self.auth_failed(&x.identity, "token.exchange", &x.identity, &shown, detail);
             shown
         })
     }
@@ -1574,6 +1599,17 @@ impl Service {
         ttl_seconds: Option<i64>,
         description: &str,
     ) -> Result<CreatedToken> {
+        // An exchanged token stays short-lived whatever grants its identity gains later (ADR-020): it issues only
+        // for itself and never past its own expiry.
+        let exchanged: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM oidc_exchanges WHERE token_id = ?1)",
+            [p.token_id],
+            |r| r.get(0),
+        )?;
+        if exchanged && identity != p.name {
+            let err = Error::forbidden("an exchanged token cannot issue tokens for other identities");
+            return Err(self.deny(p, "token.create", identity, err, None));
+        }
         if identity != p.name {
             self.require_system(p, Action::Admin, "token.create", identity)?;
         }
@@ -1590,7 +1626,7 @@ impl Service {
             path: None,
             environment: None,
         };
-        if identity == p.name && !policy::authorize(&p.grants, Action::Admin, system, now).allowed {
+        if identity == p.name && (exchanged || !policy::authorize(&p.grants, Action::Admin, system, now).allowed) {
             // A short-lived credential must not be able to extend itself.
             let parent: Option<Timestamp> = self
                 .conn
@@ -2805,13 +2841,15 @@ mod tests {
     fn oidc_exchange_issues_once_and_prunes_what_expired() {
         let (_dir, db, mk, mut svc, admin) = installation();
         let now = svc.now();
+        // The JWTs presented next expire then (a later JWT gets a later `exp`).
+        let exp = std::cell::Cell::new(now + 300);
         let x = |iss: &str, jti: &str| OidcExchange {
             identity: "app".into(),
             ttl_seconds: 60,
             issuer: iss.into(),
             subject: "repo:o/r:ref:refs/heads/main".into(),
             jti: jti.into(),
-            jwt_expires_at: now + 300,
+            jwt_expires_at: exp.get(),
             rule: "ci".into(),
         };
         let t1 = svc.exchange_oidc(&x("https://a", "j1")).unwrap();
@@ -2846,6 +2884,7 @@ mod tests {
 
         // Past the leeway too: the next exchange prunes what expired, and its id is new.
         svc.fixed_now = Some(now + 300 + OIDC_LEEWAY + 1);
+        exp.set(now + 900);
         let t3 = svc.exchange_oidc(&x("https://a", "j3")).unwrap();
         assert!(t3.id > t2.id);
         let ids: Vec<i64> = {
@@ -2867,12 +2906,41 @@ mod tests {
         // Gone only once the verifier refuses the JWT by its `exp` anyway.
         assert!(svc.exchange_oidc(&x("https://a", "j1")).is_ok());
 
+        // At the verifier's limit (`exp + leeway`), the exchange itself refuses: its replay record could be gone.
+        let at_limit = svc.now();
+        let mut late = x("https://a", "late");
+        late.jwt_expires_at = at_limit - OIDC_LEEWAY;
+        assert_eq!(svc.exchange_oidc(&late).unwrap_err().code, "unauthenticated");
+
         // Exchanged tokens do not count against the self-issued cap.
         for i in 0..MAX_SELF_ISSUED_TOKENS {
             svc.exchange_oidc(&x("https://a", &format!("cap-{i}"))).unwrap();
         }
         let own = svc.exchange_oidc(&x("https://a", "own")).unwrap();
         let p = svc.authenticate(&own.token).unwrap();
+        svc.create_token(&p, "app", Some(30), "").unwrap();
+
+        // Granted admin after the exchange, the token still cannot outlive itself or issue for anyone else.
+        svc.add_grant(
+            &admin,
+            NewGrant {
+                identity: "app".into(),
+                actions: vec![Action::Admin],
+                path: "**".into(),
+                environment: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+        let p = svc.authenticate(&own.token).unwrap();
+        assert_eq!(
+            svc.create_token(&p, "app", None, "").unwrap_err().code,
+            "invalid_request"
+        );
+        assert_eq!(
+            svc.create_token(&p, "root", Some(30), "").unwrap_err().code,
+            "forbidden"
+        );
         svc.create_token(&p, "app", Some(30), "").unwrap();
 
         let events: Vec<String> = {

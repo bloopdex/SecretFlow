@@ -37,7 +37,9 @@ authorization path apply unchanged.
   minute per issuer, so key rotation at the issuer works and a flood of unknown `kid`s cannot turn the server into a
   request amplifier. A failed refetch keeps the previous keys, for at most 24 h after they were fetched. Fetches have
   a 10 s timeout, no redirects and a 1 MiB limit, and run outside the service lock and the cache lock: while one is
-  in flight, other requests answer from the cache or are refused at once.
+  in flight, other requests answer from the cache or are refused at once. Keys are fetched once at startup, so the
+  first exchanges after a restart do not depend on that race; a `kid` the issuer introduces is refused for the few
+  seconds its first fetch takes.
 - **Replay.** The JWT's `jti` (scoped by issuer, stored as a SHA-256 digest) is recorded in a new table
   `oidc_exchanges` (schema 8) in the same transaction that issues the token; a second exchange of the same JWT is
   refused with `oidc_replayed`. A record is kept until both the JWT (its `exp` plus the 60 s leeway the verifier allows) and the token it
@@ -47,13 +49,16 @@ authorization path apply unchanged.
   one deleted). Only exchanged tokens are pruned; tokens created by `token create` keep their current semantics. At
   most 500 exchanged tokens per identity may be live at once; they do not count against the 50 self-issued tokens.
 - **No admin tokens.** A rule cannot map to an identity holding a system `admin` grant: an admin token can issue
-  tokens that never expire, for any identity, so the exchange would no longer be short-lived. The check runs at each
-  exchange, so a grant added later is covered.
+  tokens that never expire, for any identity, so the exchange would no longer be short-lived. An exchanged token
+  whose identity gains `admin` later still issues tokens only for itself and never past its own expiry.
 - **Audit.** A successful exchange is a `token.exchange` event by the mapped identity: token id, expiry, issuer,
   subject and rule; never the JWT. A refusal is audited with a fixed reason through the same per-minute limit as a
   failed token authentication (actor `anonymous`, or the mapped identity when the refusal comes after the mapping:
   replay, disabled or missing identity, admin identity, token cap). The client gets `401 unauthenticated` without
-  the reason; only a replay is named (`oidc_replayed`).
+  the reason; only a replay is named (`oidc_replayed`). Server faults (a broken seal, storage errors) keep their own
+  status. The audit detail carries the issuer, subject, rule and reason.
+- **Clock.** The exchange re-checks `exp + leeway` on the service clock inside its transaction, so a JWT verified
+  just before its limit cannot be exchanged after its replay record was pruned.
 - **Client.** `guardchange token exchange` refuses to send a JWT over plain HTTP to a non-loopback server.
 
 **Consequences.**
@@ -63,6 +68,10 @@ authorization path apply unchanged.
   they have captured, until that JWT expires (minutes for GitHub). They gain only a token of the identity the JWT
   already maps to. Sealing it would change the sealed text format (ADR-016) for little gain; revisited if a sealed
   format change is needed for another reason.
+- Exchanged tokens are recognised by their `oidc_exchanges` row, which is not sealed: a database writer can plant
+  rows to have expired tokens described as `oidc: ...` pruned, to exempt tokens from the self-issued cap, or to fill
+  an identity's exchange cap. Marking them in a sealed column would change the sealed token format; revisited with
+  the next change to it.
 - Trust-file changes need a restart. Anyone who can write the trust file can map any JWT to any identity, so it is
   root-owned configuration (deployment guide), like the unit file.
 - Not built: claim globbing, claim-to-grant templating, SPIFFE, mTLS workload identity, token exchange for humans

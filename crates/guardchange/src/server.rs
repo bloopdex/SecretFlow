@@ -701,6 +701,9 @@ pub async fn serve(
     tracing::info!(target: "guardchange::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
     let st: Shared = Arc::new(Mutex::new(svc));
     crate::metrics::started();
+    if let Some(t) = oidc.clone() {
+        tokio::task::spawn_blocking(move || t.prefetch());
+    }
     tokio::spawn(sweep_deadlines(st.clone()));
     let anchor = anchor.map(|(p, a)| (p, Arc::new(Mutex::new(a))));
     if let Some((p, a)) = &anchor {
