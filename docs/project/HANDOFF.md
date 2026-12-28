@@ -1,5 +1,8 @@
 # GuardChange: completion handoff
 
+> Superseded on 2026-12-28 by [EVOLUTION_HANDOFF.md](../../EVOLUTION_HANDOFF.md) (1.10.0, end of the evolution
+> programme). Kept as the record of the post-1.0 phase; its open decisions were settled there.
+
 The permanent engineering handoff, written at the end of the post-1.0 security and stabilization phase
 (2026-12-27). The lifecycle is BloopLab SOT §15. Evidence is in POST_1_0_STATUS.md, the plan in
 POST_1_0_ROADMAP.md, and the starting state in POST_1_0_AUDIT.md.

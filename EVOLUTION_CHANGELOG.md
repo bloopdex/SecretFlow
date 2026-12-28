@@ -140,3 +140,19 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   matches; the Windows binary prints `guardchange 1.9.0`; walkthrough 62/62 and an upgrade from published 1.8.0
   on the published binary. `ghcr.io/bloopdex/guardchange` tags `1.9.0`, `1.9`, `1` and `latest` resolve
   anonymously to the pushed digest `sha256:e5360658…997f`. 0 open CodeQL and Dependabot alerts.
+- M9 (PR #31): build provenance with `actions/attest@v4`, the TypeScript SDK compiled and packed (it was unusable
+  from `node_modules`: Node refuses type stripping there), the compatibility contract and support policy (ADR-025).
+  Full security review by two independent reviewers, then a review of the fixes. Fixed with mutation-checked tests:
+  a non-canonical audit `detail` that let an upgrade re-seal planted tokens (high); plain HTTP through an
+  environment proxy, no header or body read timeout, the Windows working-directory ACL, attestation checks
+  accepting any branch (medium); approvals replayable after a failure, unbounded dead rows in the sealed state, the
+  TypeScript URL check, the attesting job running npm, an unverified first event on the schema-6 path (low).
+  Documented: the unsealed OIDC replay records, `--server` keeping the profile's token.
+- **1.10.0 released**: dry run 52327293233 on `1678ecc` (the candidate's attestation verifies for `main` and is
+  refused when pinned to the tag), tag `v1.10.0` (annotated), release run 52329572148. Published files verified
+  against `SHA256SUMS` and an independent hash of the Windows zip (`47ee7902…cefdc`); attestations verify for all
+  four files and the image with `--source-ref refs/tags/v1.10.0`, and a tampered copy fails; walkthrough 62/62 and
+  upgrades from published 1.0.0 and 1.9.0 on the published binary; the SDK installs from its release URL and
+  imports. `ghcr.io/bloopdex/guardchange` tags `1.10.0`, `1.10`, `1` and `latest` resolve anonymously to
+  `sha256:bbb4bf4c…abc4`. Benchmarks of 1.9.0 and 1.10.0 back to back: no regression. 0 open CodeQL and Dependabot
+  alerts. Evolution programme complete.

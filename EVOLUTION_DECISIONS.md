@@ -79,3 +79,13 @@ that operators need roles: a role would be a new sealed entity and would change 
 what an operator cannot do today, see which access is unused and what a change to grants would do, without changing
 grant semantics. The review reports `shared_grant_sets` (identities with identical grants), which is the evidence
 to revisit roles on.
+
+## D7 (2026-12-28): the final version is 1.10.0; no registry publishing yet (ADR-025)
+
+The programme aimed at a mature 4.0.0 only if real breaking changes justified majors. None did: every change from
+1.0.0 to 1.10.0 was additive, every schema change migrates in place (tested from every published release), and the
+frozen formats never changed. A 2.0.0 or 4.0.0 would be a number chosen to mark progress, which the compatibility
+promise rules out, so the mature release is 1.10.0. The names `guardchange`, `guardchange-core` and
+`guardchange-client` were free on crates.io and npm on 2026-12-28, but publishing needs registry accounts owned by
+the maintainer, and a published `guardchange-core` would make an internal API a semver promise. The TypeScript SDK
+ships as an attested release asset instead; the Rust client is a git dependency pinned to a tag.

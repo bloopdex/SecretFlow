@@ -130,7 +130,13 @@ Original plan:
 - A major version only if grant or path semantics must change incompatibly. The migration tool and the
   compatibility tests against real historical data come first.
 
-### M9: maturity release
+### M9: maturity release: DONE in 1.10.0 (ADR-025)
+
+- Done: provenance attestations, the TypeScript SDK as a release asset, no registry publishing (D7), the
+  compatibility contract and support policy, a full security review, and 1.10.0 as the truthful number: no stable
+  surface changed incompatibly, so no major version, and no 4.0.0.
+
+Original plan:
 
 - Packaging decision (crates.io, npm) after a name and ownership check.
 - Build provenance (GitHub artifact attestations) for archives and images.

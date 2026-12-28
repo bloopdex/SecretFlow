@@ -1,5 +1,27 @@
 # Benchmarks
 
+## 1.10 revalidation (own connection loop, body-read middleware, canonical audit check)
+
+Measured 2026-12-28 with `cargo run --release --example bench`, the 1.9.0 and 1.10.0 tags built in separate worktrees and
+run back to back on the same machine (as below). Single runs: compare the columns, not with older tables.
+
+| Measurement | 1.9.0 | 1.10.0 |
+|---|---|---|
+| fetch value (service, audited) | 987.88µs | 940.51µs |
+| create secret (service) | 1.06ms | 995.67µs |
+| rotation: rotate + adopt + complete | 3.67ms | 3.70ms |
+| integrity check (all versions + audit chain) | 5.30ms | 5.54ms |
+| authorization change, sealed (create token; ~1,000 token rows) | 2.27ms | 2.30ms |
+| authenticate after a foreign write (full seal re-verification) | 1.82ms | 1.84ms |
+| authenticate, no foreign write (seal cached) | 28.33µs | 27.95µs |
+| server startup (open, verify audit head, bind) | 92.31ms | 101.98ms |
+| HTTP fetch, 4 concurrent clients | 1.28ms | 1.07ms |
+| HTTP fetch latency p50 / p99 / max | 5.25 / 7.58 / 12.15 ms | 4.26 / 5.54 / 7.86 ms |
+
+- No regression from serving connections with hyper's timer and reading each body before the handler: HTTP fetches
+  measured faster in this run, within what this noisy machine varies.
+- The canonical-text check in audit verification (one re-serialization per event) is within noise for this log size.
+
 ## 1.3 revalidation (lifecycle state sealed, ADR-016)
 
 Measured 2026-12-28, same machine and command, back to back: the 1.2 tree, then this change. Single runs; this

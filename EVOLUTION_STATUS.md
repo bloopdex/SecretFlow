@@ -5,16 +5,16 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
 
 | Item | Value |
 |---|---|
-| Current release | **1.9.0** (annotated tag `v1.9.0` on `17f587f`, release run 52315455634, Latest). Image `ghcr.io/bloopdex/guardchange:1.9.0` = `sha256:e5360658…997f` (also `1.9`, `1`, `latest`), anonymously pullable |
-| Current milestone | M9: maturity release |
-| Current objective | Packaging decision (crates.io, npm) after a name and ownership check; build provenance for archives and images; the compatibility contract and support policy; a full independent security review; the final version number, explained |
-| Last verified commit | `17f587f` (main): PR #30 CI (18 checks) and the release run green on Linux, Windows and macOS |
+| Current release | **1.10.0** (annotated tag `v1.10.0` on `1678ecc`, release run 52329572148, Latest). Image `ghcr.io/bloopdex/guardchange:1.10.0` = `sha256:bbb4bf4c…abc4` (also `1.10`, `1`, `latest`); every release file and the image carry a verified build provenance attestation |
+| Current milestone | none: the evolution programme is complete (M1–M9). Stage: MAINTENANCE (EVOLUTION_HANDOFF.md) |
+| Current objective | maintenance: security fixes on the latest 1.x minor; new work only from demand evidence (EVOLUTION_HANDOFF.md, *Future opportunities*) |
+| Last verified commit | `1678ecc` (main): PR #31 CI (18 checks) and the release run green on Linux, Windows and macOS |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
 | GitHub state | 0 open CodeQL alerts (10 re-opened by the rename's path change were re-verified and dismissed with reasons, 2026-12-28); 0 Dependabot alerts; rulesets: no force-push or deletion on `main`, immutable release tags; no required status checks (merges are made only on all-green CI) |
 | Known defects | none open |
-| Security findings | none open. M8: two reviews of PR #29 (findings fixed: unused or inactive findings the audit log could not back, approval attribution) and a pre-release review (2 important: a grant behind an overlapping temporary one was reported unused; a simulated `grant add` dropped the expiry; both fixed with tests before the release). M7: the PR #27 review found 10 low items (fixed: duplicate roles, unvalidated verify input, repeated `{password}`, vacuous test steps; documented: cancel and `--force`); the pre-release review found 2 important (a staged value could set the password of the role in use; the admin-role check trusted `PGUSER`), both fixed with database-side checks and regression cases before the release |
+| Security findings | none open. M9: full review of the tree (two reviewers) and a review of the fixes: 1 high, 4 medium, 7 low plus 2 gaps in the fixes, all fixed with mutation-checked regression tests or documented with reasons (ADR-025, CHANGELOG 1.10.0). M8: two reviews of PR #29 (findings fixed: unused or inactive findings the audit log could not back, approval attribution) and a pre-release review (2 important: a grant behind an overlapping temporary one was reported unused; a simulated `grant add` dropped the expiry; both fixed with tests before the release). M7: the PR #27 review found 10 low items (fixed: duplicate roles, unvalidated verify input, repeated `{password}`, vacuous test steps; documented: cancel and `--force`); the pre-release review found 2 important (a staged value could set the password of the role in use; the admin-role check trusted `PGUSER`), both fixed with database-side checks and regression cases before the release |
 | Blockers | none |
-| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection), 022 (audit witness), 023 (PostgreSQL alternating roles), 024 (access review and policy simulation) |
+| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection), 022 (audit witness), 023 (PostgreSQL alternating roles), 024 (access review and policy simulation), 025 (maturity release) |
 
 ## Completed
 
@@ -80,19 +80,26 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
   published archives against `SHA256SUMS` and an independent hash (`2849e2ce…07fc`), the Windows binary prints
   `guardchange 1.9.0`, walkthrough 62/62 and an upgrade from the published 1.8.0 on the published binary; every
   image tag resolves anonymously to the pushed digest.
+- M9, 1.10.0: the maturity release (ADR-025, PR #31; D7). Build provenance attestations for every release file and
+  the image (verified pinned to the tag; a tampered file fails); the TypeScript SDK compiled and attached as a
+  release asset (it could not be used from `node_modules` before); no registry publishing; the compatibility
+  contract for every surface added since 1.0 and a support policy; a full security review with every finding fixed
+  or documented; 1.10.0, not a major. Release verified: dry run 52327293233, release run 52329572148, published
+  files against `SHA256SUMS` and an independent hash (`47ee7902…cefdc`), attestations, the Windows binary prints
+  `guardchange 1.10.0`, walkthrough 62/62 and upgrades from published 1.0.0 and 1.9.0 on the published binary, the
+  SDK installed from its release URL; every image tag resolves anonymously to the pushed digest.
 
 ## Tests last executed
 
-2026-12-28, Windows 11, on `6f5de02` (= `17f587f` content): fmt, clippy `-D warnings`, 108 Rust tests (0 failed),
-TypeScript 2 tests, cargo-deny, operator walkthrough 62/62 (release build and published binary), upgrade from
-published 1.8.0.
-Hosted CI on `17f587f`: lint, tests on Linux, Windows and macOS, TypeScript SDK, upgrade (published 1.0.0–1.8.0),
-systemd, full-disk, witness (SeaweedFS), postgres (PostgreSQL 17), container, oidc (real GitHub Actions tokens),
-supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
+2026-12-28, Windows 11, on `f4cac7b` (= `1678ecc` content): fmt, clippy `-D warnings`, 113 Rust tests (0 failed),
+TypeScript 2 tests and the SDK package test, cargo-deny, operator walkthrough 62/62 (release build and published
+binary), upgrades from published 1.0.0 and 1.9.0, benchmarks of 1.9.0 and 1.10.0 back to back (docs/benchmarks.md).
+Hosted CI on `1678ecc`: lint, tests on Linux, Windows and macOS, TypeScript SDK and its package, upgrade (published
+1.0.0–1.9.0), systemd, full-disk, witness (SeaweedFS), postgres (PostgreSQL 17), container, oidc (real GitHub Actions
+tokens), supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
 
 ## Outstanding
 
-- M9 (EVOLUTION_MASTER_PLAN.md).
 - Access review limits (ADR-024): listing, describing, audit reads and admin reads leave no success event, so
   grants with `list`, `audit`, `admin` or `rotate` get no `unused` finding.
 - Not tested: the PostgreSQL provider against PostgreSQL other than 17, and with an admin connection using a service
@@ -104,19 +111,15 @@ supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
   250 to 252.
 - Deferred: a TypeScript SDK method for the OIDC exchange (no demand evidence yet). The `oidc_exchanges` replay
   marker is not sealed (documented limitation, ADR-020).
-- Publishing crates and the npm package: decided in the packaging milestone (M9).
+- Publishing crates and the npm package: decided against for now (ADR-025, D7): the names are free, publishing needs
+  the maintainer's registry accounts. The TypeScript SDK is a release asset.
 - Not available on the development machine: Docker, WSL, cargo-fuzz, cargo-mutants (mutation checks by hand). The
   systemd and container tests run in CI only.
 
 ## Next exact action
 
-M9: write ADR-025 (maturity release). In it: (1) packaging: a fresh name and ownership check for `guardchange` on
-crates.io and npm, publishing only under a namespace the project controls, else documented as not published;
-(2) build provenance with `actions/attest-build-provenance` for the archives and the image, verified with
-`gh attestation verify` after the release; (3) the compatibility contract (frozen formats, schema, CLI exit codes,
-API routes, `SECRETFLOW_*` fallback) and a support policy; (4) a full independent security review of the tree;
-(5) the version number: no stable surface has changed incompatibly since 1.0, so the truthful number is a minor
-(2.0 or 4.0 would be manufactured).
+None required. The programme is complete; see EVOLUTION_HANDOFF.md for maintenance, the decisions only the
+maintainer can make, and future opportunities.
 
 ## Resume
 
