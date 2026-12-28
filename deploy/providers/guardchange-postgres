@@ -19,10 +19,7 @@ die() { echo "guardchange-postgres: $*" >&2; exit 2; }
 read -r -a roles <<<"${GUARDCHANGE_PG_ROLES:?set GUARDCHANGE_PG_ROLES to the two login roles}"
 [ "${#roles[@]}" -eq 2 ] || die "GUARDCHANGE_PG_ROLES must name exactly two roles"
 [ "${roles[0]}" != "${roles[1]}" ] || die "GUARDCHANGE_PG_ROLES names the same role twice"
-for r in "${roles[@]}"; do
-  [[ $r =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "not a plain role name: $r"
-  [ "$r" != "${PGUSER:-}" ] || die "$r is the admin role; use two roles of their own"
-done
+for r in "${roles[@]}"; do [[ $r =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "not a plain role name: $r"; done
 template=${GUARDCHANGE_PG_URI:?set GUARDCHANGE_PG_URI}
 # The password appears once, right after the role, so verify can move it out of the URI and off the command line.
 [[ $template =~ ^postgres(ql)?://\{role\}:\{password\}@ && ${template#*\{password\}} != *'{password}'* ]] ||
@@ -34,21 +31,40 @@ role_of() { local r=${1#*://}; r=${r%%:*}; printf '%s' "$r"; }
 other_of() { if [ "$1" = "${roles[0]}" ]; then printf '%s' "${roles[1]}"; elif [ "$1" = "${roles[1]}" ]; then printf '%s' "${roles[0]}"; else die "the current value names neither configured role"; fi; }
 password_of() { local p=${1#*://*:}; printf '%s' "${p%%@*}"; }
 admin() { psql -X -q -v ON_ERROR_STOP=1 "$@"; } # libpq environment; SQL on stdin
-# A value this provider generated: one of the two roles and a 64-hex-digit password (no URI escaping needed).
+fill() { local u=${template//\{role\}/$1}; printf '%s' "${u//\{password\}/$2}"; }
+# The shape generate produces: the template with one of the two roles and 64 hex digits (no URI escaping needed).
 check() {
-  [[ $1 =~ ^postgres(ql)?://[a-z_][a-z0-9_]*:[0-9a-f]{64}@ ]] || die "unexpected value format; stage values with --value-from-provider"
-  other_of "$(role_of "$1")" >/dev/null
+  local role pw; role=$(role_of "$1"); pw=$(password_of "$1")
+  [[ $pw =~ ^[0-9a-f]{64}$ && $1 == "$(fill "$role" "$pw")" ]] ||
+    die "the value does not match GUARDCHANGE_PG_URI; stage values with --value-from-provider"
+  other_of "$role" >/dev/null
+}
+# Asked of the database, not the environment: the admin connection is neither role, and neither role is a superuser.
+# Prints the roles that can log in now.
+guard() {
+  local out bad
+  out=$(admin -At <<SQL
+\set a '${roles[0]}'
+\set b '${roles[1]}'
+SELECT rolname, rolcanlogin, rolname = current_user OR rolsuper FROM pg_roles WHERE rolname IN (:'a', :'b');
+SQL
+  ) || die "cannot query the admin connection"
+  bad=$(awk -F'|' '$3 == "t" { printf "%s ", $1 }' <<<"$out")
+  [ -z "$bad" ] || die "refusing: ${bad}is the admin connection's role or a superuser"
+  awk -F'|' '$2 == "t" { print $1 }' <<<"$out"
 }
 
 case "$phase" in
   generate) # the other role, a new password (64 hex digits: no URI escaping needed)
     next=$(other_of "$(role_of "$value")")
     pw=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-    uri=${template//\{role\}/$next}
-    printf '%s\n' "${uri//\{password\}/$pw}"
+    printf '%s\n' "$(fill "$next" "$pw")"
     ;;
   apply)
     check "$value"; role=$(role_of "$value"); pw=$(password_of "$value")
+    # In steady state exactly one role can log in, the one consumers use; its password is never the one set.
+    live=$(guard) # an assignment, so a refusal in guard stops here
+    [ "$live" != "$role" ] || die "$role is the only role that can log in, so consumers use it; nothing was changed"
     # psql can echo the failing statement; keep the password out of what reaches the terminal.
     if ! err=$(admin 2>&1 >/dev/null <<SQL
 \set role '$role'
@@ -58,12 +74,11 @@ SQL
     ); then die "${err//$pw/[password]}"; fi
     ;;
   verify) # connect as the new role; the password goes in the environment, not the command line
-    check "$value"; pw=$(password_of "$value"); conn=${value//:$pw@/@}
-    [[ $conn != *"$pw"* ]] || die "the password appears elsewhere in the value"
+    check "$value"; pw=$(password_of "$value"); conn=${value/:$pw@/@}
     PGPASSWORD=$pw PGPASSFILE=/dev/null psql -X -q -v ON_ERROR_STOP=1 --dbname="$conn" -c 'SELECT 1' >/dev/null
     ;;
   retire) # the role the current value does not name stops accepting logins
-    old=$(other_of "$(role_of "$value")")
+    check "$value"; guard >/dev/null; old=$(other_of "$(role_of "$value")")
     admin <<SQL
 \set role '$old'
 ALTER ROLE :"role" WITH NOLOGIN PASSWORD NULL;

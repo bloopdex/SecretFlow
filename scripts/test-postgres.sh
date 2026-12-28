@@ -38,14 +38,21 @@ printf '%s' "$first" | "$provider" apply
 works "$first" || fail "the first credential does not log in"
 seen=("$first") # every password issued, checked against the logs at the end
 
-# Refused before anything reaches the database: a role twice, the admin role, a second {password}, a value that is
-# not a generated URI (here one psql would read as an option).
+# Refused, and nothing changed: a role twice, the admin connection's role (asked of the database), a second
+# {password}, values not of the template's shape (one psql would read as an option, one for another host), and a new
+# password for the only role that can log in (the one consumers use).
 refused() { local out; if out=$("$@" 2>&1); then fail "accepted: $*"; fi; [[ $out == guardchange-postgres:* ]] || fail "$out"; }
 refused env GUARDCHANGE_PG_ROLES="app_blue app_blue" "$provider" generate </dev/null
-refused env GUARDCHANGE_PG_ROLES="app_blue ${PGUSER:-postgres}" PGUSER="${PGUSER:-postgres}" "$provider" generate </dev/null
+hex() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
+admin_role=$(psql -X -At -c 'SELECT current_user')
+refused env GUARDCHANGE_PG_ROLES="app_blue $admin_role" "$provider" apply <<<"postgresql://$admin_role:$(hex)@${GUARDCHANGE_PG_URI#*@}"
 refused env GUARDCHANGE_PG_URI="${GUARDCHANGE_PG_URI}?sslpassword={password}" "$provider" generate </dev/null
 refused "$provider" verify <<<"-o$dir/x://app_blue:${first#*://app_blue:}"
 [ ! -e "$dir/x" ] || fail "verify passed a value to psql as an option"
+refused "$provider" verify <<<"postgresql://app_blue:$(hex)@elsewhere.invalid:5432/postgres"
+refused "$provider" apply <<<"postgresql://app_blue:$(hex)@${GUARDCHANGE_PG_URI#*@}"
+works "$first" || fail "a refused apply changed the live role"
+psql -X -At -c 'SELECT 1' >/dev/null || fail "a refused apply changed the admin role"
 
 server() { "$bin" server "$@" --data-dir "$dir/data" --master-key-file "$dir/master.key"; }
 mkdir "$dir/data"

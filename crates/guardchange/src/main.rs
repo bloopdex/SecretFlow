@@ -1308,18 +1308,23 @@ fn retire(
         }
         Err(e) => return Err(e.into()),
     };
-    let current = fetch(c, path, None)?;
-    let version = current["version"].as_i64().unwrap_or_default();
-    let value = zeroize::Zeroizing::new(s(&current["value"]));
-    let (code, _) = run_provider(provider, "retire", path, version, &value, false)?;
-    if code != 0 {
-        return Err(CliError::new(
+    // From here on the rotation is completed: every failure must say so, or it reads as a refused completion.
+    let pending = |why: String| {
+        CliError::new(
             exit::FAILED,
             format!(
-                "the rotation is completed in GuardChange, but provider retire exited with {code}: the target may still \
-                 accept the old credential. Fix it and rerun `guardchange rotation complete {path} -- PROVIDER...`"
+                "the rotation is completed in GuardChange, but {why}: the target may still accept the old credential. \
+                 Fix it and rerun `guardchange rotation complete {path} -- PROVIDER...`"
             ),
-        ));
+        )
+    };
+    let current =
+        fetch(c, path, None).map_err(|e| pending(format!("reading the current value failed ({})", e.message)))?;
+    let version = current["version"].as_i64().unwrap_or_default();
+    let value = zeroize::Zeroizing::new(s(&current["value"]));
+    let (code, _) = run_provider(provider, "retire", path, version, &value, false).map_err(|e| pending(e.message))?;
+    if code != 0 {
+        return Err(pending(format!("provider retire exited with {code}")));
     }
     Ok(v)
 }
