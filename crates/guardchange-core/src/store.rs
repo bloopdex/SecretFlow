@@ -213,6 +213,29 @@ pub fn restrict(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Why `path` is not owner-only, or `None` when it is; inspects, never changes (ADR-018). Unix: no group or other
+/// bits. Windows: exactly one ACL entry, with full control, as `restrict` leaves it (ADR-013).
+pub fn private_problem(path: &Path) -> Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| Error::invalid(format!("cannot inspect {}: {}", path.display(), e.kind())))?
+            .permissions()
+            .mode();
+        Ok((mode & 0o077 != 0).then(|| format!("mode {:o}: group or others have access", mode & 0o777)))
+    }
+    #[cfg(windows)]
+    {
+        windows_acl::problem(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
 /// Windows (ADR-013): replaces the ACL with one entry, full control for the user running this process; on a
 /// directory the entry is inherited by everything created in it. Others, including administrators, lose access, as
 /// with mode 0600/0700 (administrators can still take ownership, as root can read anything).
@@ -296,6 +319,27 @@ mod windows_acl {
         } else {
             Err(fail(format!("{} entries remain", names.len())))
         }
+    }
+
+    pub fn problem(path: &Path) -> Result<Option<String>> {
+        let path = std::path::absolute(path).map_err(|e| Error::internal(format!("bad path: {}", e.kind())))?;
+        let out = Command::new(system32("icacls.exe"))
+            .arg(&path)
+            .output()
+            .map_err(|e| Error::internal(format!("cannot run icacls.exe: {}", e.kind())))?;
+        if !out.status.success() {
+            return Err(Error::invalid(format!("cannot inspect the ACL of {}", path.display())));
+        }
+        // Principal names are localized, the `:(F)` form is not.
+        let listing = String::from_utf8_lossy(&out.stdout);
+        let acl: Vec<&str> = listing.lines().filter(|l| l.contains(":(")).collect();
+        Ok(match acl.as_slice() {
+            [one] if one.trim_end().ends_with("(F)") && !one.contains("(DENY)") => None,
+            _ => Some(format!(
+                "{} ACL entries; expected exactly one, full control for the owner",
+                acl.len()
+            )),
+        })
     }
 
     /// The principals of an `icacls PATH` listing, as icacls accepts them back (`*SID` when a SID is unnamed).

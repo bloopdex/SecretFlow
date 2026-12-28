@@ -122,30 +122,10 @@ enum ServerCmd {
         admin: String,
     },
     /// Serve the HTTP API.
-    Run {
-        #[command(flatten)]
-        loc: DataLoc,
-        #[arg(long, default_value = "127.0.0.1:8200", env = "GUARDCHANGE_LISTEN")]
-        listen: SocketAddr,
-        /// Allow plain HTTP on a non-loopback address because a TLS-terminating proxy is in front.
-        #[arg(long)]
-        behind_tls_proxy: bool,
-        /// Serve HTTPS with this PEM certificate chain (requires --tls-key).
-        #[arg(
-            long,
-            env = "GUARDCHANGE_TLS_CERT",
-            requires = "tls_key",
-            conflicts_with = "behind_tls_proxy"
-        )]
-        tls_cert: Option<PathBuf>,
-        /// PEM private key for --tls-cert.
-        #[arg(long, env = "GUARDCHANGE_TLS_KEY", requires = "tls_cert")]
-        tls_key: Option<PathBuf>,
-        /// Audit anchor file (ADR-015): refuse to start on a database rolled back behind it, and keep it current.
-        /// Keep it where whoever can replace the database cannot. Create it first with `server anchor`.
-        #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
-        anchor_file: Option<PathBuf>,
-    },
+    Run(ServeArgs),
+    /// Check a server configuration without serving or writing anything (ADR-018): the same arguments as `run`.
+    /// Exit 1 when `run` would refuse to start or a setting is unsafe; warnings alone exit 0.
+    CheckConfig(ServeArgs),
     /// Write a consistent copy of the database. Values stay sealed; the master key is NOT included.
     Backup {
         #[command(flatten)]
@@ -213,6 +193,32 @@ enum ServerCmd {
         #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
         anchor_file: Option<PathBuf>,
     },
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    loc: DataLoc,
+    #[arg(long, default_value = "127.0.0.1:8200", env = "GUARDCHANGE_LISTEN")]
+    listen: SocketAddr,
+    /// Allow plain HTTP on a non-loopback address because a TLS-terminating proxy is in front.
+    #[arg(long, env = "GUARDCHANGE_BEHIND_TLS_PROXY")]
+    behind_tls_proxy: bool,
+    /// Serve HTTPS with this PEM certificate chain (requires --tls-key).
+    #[arg(
+        long,
+        env = "GUARDCHANGE_TLS_CERT",
+        requires = "tls_key",
+        conflicts_with = "behind_tls_proxy"
+    )]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key for --tls-cert.
+    #[arg(long, env = "GUARDCHANGE_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// Audit anchor file (ADR-015): refuse to start on a database rolled back behind it, and keep it current.
+    /// Keep it where whoever can replace the database cannot. Create it first with `server anchor`.
+    #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
+    anchor_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -1556,14 +1562,15 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             }
             Ok(())
         }
-        ServerCmd::Run {
+        ServerCmd::CheckConfig(args) => check_config(out, args),
+        ServerCmd::Run(ServeArgs {
             loc,
             listen,
             behind_tls_proxy,
             tls_cert,
             tls_key,
             anchor_file,
-        } => {
+        }) => {
             init_logging();
             server::check_listen(listen, tls_cert.is_some(), *behind_tls_proxy)?;
             let tls = match (tls_cert, tls_key) {
@@ -1775,6 +1782,254 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             });
             Ok(())
         }
+    }
+}
+
+/// `server check-config` (ADR-018): every refusal of `run`, and unsafe settings, without serving or writing.
+fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
+    let mut checks: Vec<Value> = Vec::new();
+    let mut add = |check: &str, status: &str, detail: String| {
+        checks.push(json!({"check": check, "status": status, "detail": detail}));
+    };
+    // Inspects permissions; `bad` is the status when they are too open.
+    let owner_only = |path: &Path, bad: &'static str| match guardchange_core::store::private_problem(path) {
+        Ok(None) => None,
+        Ok(Some(p)) => Some((bad, format!("{}: {p}", path.display()))),
+        Err(e) => Some(("warn", e.message)),
+    };
+    // Anywhere under the data directory, so a file-level copy of it carries the file; a file not created yet is
+    // placed by its parent.
+    let inside = |p: &Path| {
+        let resolved = std::fs::canonicalize(p).or_else(|_| {
+            let parent = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::canonicalize(parent).map(|d| d.join(p.file_name().unwrap_or_default()))
+        });
+        match (std::fs::canonicalize(&a.loc.data_dir), resolved) {
+            (Ok(dir), Ok(p)) => p.starts_with(dir),
+            _ => false,
+        }
+    };
+
+    let tls = a.tls_cert.is_some();
+    match server::check_listen(&a.listen, tls, a.behind_tls_proxy) {
+        Err(e) => add("listen", "fail", e.message),
+        Ok(()) => match std::net::TcpListener::bind(a.listen) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                add("listen", "warn", format!("{} is in use (a running server?)", a.listen))
+            }
+            Err(e) => add("listen", "fail", format!("cannot bind {}: {}", a.listen, e.kind())),
+            Ok(_) if !tls && !a.listen.ip().is_loopback() => add(
+                "listen",
+                "warn",
+                format!(
+                    "plain HTTP on {}: safe only behind the TLS-terminating proxy declared",
+                    a.listen
+                ),
+            ),
+            Ok(_) => add(
+                "listen",
+                "ok",
+                format!(
+                    "{} ({})",
+                    a.listen,
+                    if tls { "HTTPS" } else { "plain HTTP on loopback" }
+                ),
+            ),
+        },
+    }
+    if let (Some(cert), Some(key)) = (&a.tls_cert, &a.tls_key) {
+        match server::tls_config(cert, key) {
+            Err(e) => add("tls", "fail", e.message),
+            Ok(_) => match owner_only(key, "warn") {
+                Some((s, d)) => add("tls", s, d),
+                None => add("tls", "ok", "certificate chain and key load".into()),
+            },
+        }
+    }
+
+    let dir = &a.loc.data_dir;
+    if !dir.is_dir() {
+        add(
+            "data_dir",
+            "fail",
+            format!(
+                "{} is not a directory; run `guardchange server init --data-dir ...`",
+                dir.display()
+            ),
+        );
+    } else if let Some((s, d)) = owner_only(dir, "warn") {
+        add("data_dir", s, d);
+    } else {
+        add("data_dir", "ok", dir.display().to_string());
+    }
+
+    let key_path = a.loc.key();
+    let key = match MasterKey::read(&key_path) {
+        Err(e) => {
+            add("master_key", "fail", format!("{}: {}", key_path.display(), e.message));
+            None
+        }
+        Ok(k) => {
+            // A warning, not a failure: `run` accepts it, and container secret mounts are often 0444.
+            match owner_only(&key_path, "warn") {
+                Some((s, d)) => add("master_key", s, d),
+                None => add("master_key", "ok", key_path.display().to_string()),
+            }
+            if inside(&key_path) {
+                add(
+                    "master_key",
+                    "warn",
+                    "inside the data directory: a file-level copy of the directory carries the key with the data; \
+                     keep it apart (--master-key-file)"
+                        .into(),
+                );
+            }
+            Some(k)
+        }
+    };
+
+    let anchor = match &a.anchor_file {
+        None => {
+            add(
+                "anchor",
+                "warn",
+                "none configured: a database rolled back to an older copy is not detected (ADR-015, \
+                 docs/operations.md, Audit anchors)"
+                    .into(),
+            );
+            None
+        }
+        Some(p) => {
+            if inside(p) {
+                add(
+                    "anchor",
+                    "warn",
+                    format!(
+                        "{} is inside the data directory; keep it where the database writer cannot",
+                        p.display()
+                    ),
+                );
+            }
+            match anchor::read(p) {
+                Err(e) => {
+                    add("anchor", "fail", e.message);
+                    None
+                }
+                Ok(None) => {
+                    add(
+                        "anchor",
+                        "fail",
+                        format!(
+                            "{} does not exist; create it with `guardchange server anchor`",
+                            p.display()
+                        ),
+                    );
+                    None
+                }
+                Ok(Some(x)) => Some(x),
+            }
+        }
+    };
+
+    let db = a.loc.db();
+    match key.map(|k| Service::preflight(&db, &Keyring::new(&k, &[]), anchor.as_ref())) {
+        None => add("database", "warn", "not checked without a readable master key".into()),
+        Some(Err(e)) => add("database", "fail", format!("{}: {}", db.display(), e.message)),
+        Some(Ok(p)) => {
+            if p.schema < p.supported_schema {
+                add(
+                    "database",
+                    "warn",
+                    format!(
+                        "{}: schema {} is upgraded to {} by `server run`; take a `server backup` first",
+                        db.display(),
+                        p.schema,
+                        p.supported_schema
+                    ),
+                );
+            } else {
+                add("database", "ok", format!("{} (schema {})", db.display(), p.schema));
+            }
+            if let Some((s, d)) = owner_only(&db, "warn") {
+                add("database", s, d);
+            }
+            match (p.seal_checked, p.seal_problem) {
+                (false, _) => add(
+                    "seal",
+                    "warn",
+                    "not checked before the schema upgrade, which verifies it".into(),
+                ),
+                (true, None) => add("seal", "ok", "the authorization and lifecycle seal verifies".into()),
+                (true, Some(why)) => add(
+                    "seal",
+                    "fail",
+                    format!("{why}: `server run` refuses to start (docs/operations.md, Authorization seal)"),
+                ),
+            }
+            if let Some(v) = p.anchor {
+                if v.ok {
+                    add(
+                        "anchor",
+                        "ok",
+                        format!("the database extends the anchor (audit head {})", v.head_seq),
+                    );
+                } else {
+                    let why = v.problem.unwrap_or_default();
+                    add(
+                        "anchor",
+                        "fail",
+                        format!("{why}: `server run` refuses to start (docs/recovery.md)"),
+                    );
+                }
+            }
+        }
+    }
+
+    let legacy: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| {
+            k.starts_with("SECRETFLOW_") && std::env::var_os(k.replacen("SECRETFLOW_", "GUARDCHANGE_", 1)).is_none()
+        })
+        .collect();
+    if !legacy.is_empty() {
+        add(
+            "environment",
+            "warn",
+            format!(
+                "legacy names in effect: {}; rename them GUARDCHANGE_* (ADR-014)",
+                legacy.join(", ")
+            ),
+        );
+    }
+
+    let count = |s: &str| checks.iter().filter(|c| c["status"] == s).count();
+    let (failed, warned) = (count("fail"), count("warn"));
+    out.show(&json!({"ok": failed == 0, "checks": checks}), |_| {
+        let mut text: Vec<String> = checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{:<5} {:<12} {}",
+                    c["status"].as_str().unwrap_or_default(),
+                    c["check"].as_str().unwrap_or_default(),
+                    c["detail"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        text.push(format!(
+            "{}: {failed} failed, {warned} warning{}",
+            if failed == 0 { "OK" } else { "FAILED" },
+            if warned == 1 { "" } else { "s" }
+        ));
+        text.join("\n")
+    });
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(CliError::new(exit::FAILED, "configuration check failed"))
     }
 }
 
