@@ -36,10 +36,8 @@ authorization path apply unchanged.
 - **Key cache.** Fetched keys are kept for an hour. A `kid` not in the cache triggers a refetch at most once a
   minute per issuer, so key rotation at the issuer works and a flood of unknown `kid`s cannot turn the server into a
   request amplifier. A failed refetch keeps the previous keys, for at most 24 h after they were fetched. Fetches have
-  a 10 s timeout, no redirects and a 1 MiB limit, and run outside the service lock and the cache lock: while one is
-  in flight, other requests answer from the cache or are refused at once. Keys are fetched once at startup, so the
-  first exchanges after a restart do not depend on that race; a `kid` the issuer introduces is refused for the few
-  seconds its first fetch takes.
+  a 10 s timeout, no redirects and a 1 MiB limit, and run outside the service lock and the cache lock. A request that needs keys while another request is fetching them
+  waits for that fetch (at most 5 s) and answers from its result. Keys are also fetched once at startup.
 - **Replay.** The JWT's `jti` (scoped by issuer, stored as a SHA-256 digest) is recorded in a new table
   `oidc_exchanges` (schema 8) in the same transaction that issues the token; a second exchange of the same JWT is
   refused with `oidc_replayed`. A record is kept until both the JWT (its `exp` plus the 60 s leeway the verifier allows) and the token it
