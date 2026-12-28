@@ -21,8 +21,10 @@ did not say so.
   signed through Sigstore, stored by GitHub). The subjects are the archives, the SDK package and `SHA256SUMS`'s
   entries. The pushed image is attested too, with the attestation stored in the registry beside it. Release
   candidates (manual runs) are attested as well, which tests the step before a tag. Verification:
-  `gh attestation verify FILE --repo bloopdex/guardchange --signer-workflow bloopdex/guardchange/.github/workflows/release.yml`,
-  and `oci://ghcr.io/bloopdex/guardchange:VERSION` for the image.
+  `gh attestation verify FILE --repo bloopdex/guardchange --signer-workflow bloopdex/guardchange/.github/workflows/release.yml
+  --source-ref refs/tags/vVERSION`, and `oci://ghcr.io/bloopdex/guardchange:VERSION` for the image. `--source-ref`
+  is required: the workflow path alone also matches a candidate built from any branch by anyone who can push one.
+  The SDK is packed in its own job, so npm's third-party code never holds the permission to sign attestations.
 - **Packaging.** The crates and the npm package stay unpublished on public registries:
   - `guardchange`, `guardchange-core` and `guardchange-client` were all free on crates.io and npm (HTTP 404) on
     2026-12-28;
@@ -49,6 +51,18 @@ did not say so.
   - the frozen formats (HKDF salt and info strings, the `sft_` tokens, the master-key file) are unchanged.
 
   A 2.0.0 or 4.0.0 would be a number chosen to mark progress, which docs/compatibility.md rules out.
+
+**Review.** Two independent reviews covered the whole tree: the core, and the server, clients, deployment files and
+workflows. Every finding was fixed with a regression test, or documented with its reason (CHANGELOG 1.10.0,
+*Security*):
+- 1 high: a non-canonical audit `detail` let an upgrade re-seal planted tokens;
+- 3 medium: a proxy received plain-HTTP requests, attestation verification accepted any branch, and an ACL was
+  rewritten on the working directory;
+- 7 low.
+
+Documented, not changed:
+- the unsealed OIDC replay records (docs/limitations.md; sealing them needs a sealed-format change);
+- a `--server` override keeping the profile's token (docs/cli.md).
 
 **Limits.**
 - An attestation proves which workflow, commit and run built a file. It does not prove the source is safe.

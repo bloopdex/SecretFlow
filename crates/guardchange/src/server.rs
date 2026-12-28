@@ -773,21 +773,98 @@ async fn serve_until_shutdown(
 ) -> std::io::Result<()> {
     match tls {
         Some(cfg) => {
-            axum::serve(TlsListener::new(tcp, cfg)?, router(st, oidc))
-                .with_graceful_shutdown(shutdown_signal())
-                .await
+            serve_connections(
+                TlsListener::new(tcp, cfg)?,
+                router(st, oidc),
+                HEADER_TIMEOUT,
+                shutdown_signal(),
+            )
+            .await
         }
-        None => {
-            axum::serve(tcp, router(st, oidc))
-                .with_graceful_shutdown(shutdown_signal())
-                .await
-        }
+        None => serve_connections(tcp, router(st, oidc), HEADER_TIMEOUT, shutdown_signal()).await,
     }
+    Ok(())
+}
+
+/// A client must finish each request head this soon after the server starts waiting for it, idle keep-alive time
+/// included.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What `axum::serve` does, plus hyper's timer: without one hyper drops its header-read timeout, and a client that
+/// never finishes a request head (or sends nothing) holds its connection forever, so a few hundred of them exhaust
+/// the server's file descriptors (review finding before 1.10).
+async fn serve_connections<L: axum::serve::Listener>(
+    mut listener: L,
+    app: Router,
+    header_timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        let (io, _) = tokio::select! {
+            c = listener.accept() => c,
+            _ = &mut shutdown => break,
+        };
+        let svc = hyper_util::service::TowerToHyperService::new(app.clone());
+        let mut stopped = stopped.clone();
+        conns.spawn(async move {
+            let mut conn = std::pin::pin!(
+                hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_timeout)
+                    .serve_connection(TokioIo::new(io), svc)
+            );
+            tokio::select! {
+                _ = conn.as_mut() => return,
+                _ = stopped.changed() => conn.as_mut().graceful_shutdown(),
+            }
+            let _ = conn.await;
+        });
+        while conns.try_join_next().is_some() {}
+    }
+    drop(listener);
+    // Open requests finish; idle connections close.
+    drop(stop);
+    while conns.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_client_that_never_finishes_its_request_head_is_disconnected() {
+        use std::io::{Read, Write};
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        tokio::spawn(serve_connections(
+            tcp,
+            app,
+            Duration::from_millis(300),
+            std::future::pending(),
+        ));
+        tokio::task::spawn_blocking(move || {
+            let send = |bytes: &[u8]| {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.write_all(bytes).unwrap();
+                let mut rest = Vec::new();
+                // A read that times out is an error here: the server kept the connection open.
+                s.read_to_end(&mut rest).expect("the server closes the connection");
+                String::from_utf8_lossy(&rest).into_owned()
+            };
+            assert!(send(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").starts_with("HTTP/1.1 200"));
+            // Half a request head, then nothing; and a connection that sends nothing at all.
+            send(b"GET / HTTP/1.1\r\nhost:");
+            send(b"");
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn the_dashboard_never_requests_values_or_writes_html() {

@@ -63,6 +63,10 @@ test("tokens never go over plain HTTP to a remote host", () => {
   assert.ok(!isLoopbackUrl("http://127.0.0.1.evil.com") && !isLoopbackUrl("http://10.0.0.1"));
   assert.throws(() => new GuardChangeClient({ server: "http://10.0.0.1:8200", token: "t" }), GuardChangeError);
   assert.throws(() => new GuardChangeClient({ server: "HTTP://10.0.0.1:8200", token: "t" }), GuardChangeError);
+  // Spellings fetch still reads as plain HTTP to 10.0.0.1 (review finding before 1.10).
+  for (const server of ["http:10.0.0.1:8200", "http:/10.0.0.1:8200", " http://10.0.0.1:8200", "ht\ttp://10.0.0.1:8200", "http:\\\\10.0.0.1:8200", "not a url"]) {
+    assert.throws(() => new GuardChangeClient({ server, token: "t" }), GuardChangeError, JSON.stringify(server));
+  }
   assert.equal(new GuardChangeClient({ server: "http://127.0.0.1:1///" }).server, "http://127.0.0.1:1");
   // Linear in the slashes: the regex this replaced took seconds on input like this.
   assert.equal(new GuardChangeClient({ server: "http://h" + "/".repeat(100000) + "x" }).server.length, 100009);

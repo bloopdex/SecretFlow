@@ -54,6 +54,9 @@ const DAY: i64 = 86_400;
 pub const GENERATED_VALUE_LEN: usize = 32;
 /// Live tokens an identity without system `admin` may hold before it must revoke some to issue more.
 pub const MAX_SELF_ISSUED_TOKENS: i64 = 50;
+/// Tokens such an identity may issue itself in 24 hours. Revoked and expired rows stay in the sealed state, so the
+/// live cap alone does not bound what each write re-seals (review L1 before 1.10).
+pub const MAX_SELF_ISSUED_TOKENS_PER_DAY: i64 = 200;
 /// Live tokens an identity may hold from OIDC exchanges (ADR-020).
 pub const MAX_EXCHANGED_TOKENS: i64 = 500;
 /// Bounds of an exchanged token's lifetime, in seconds (ADR-020).
@@ -76,6 +79,8 @@ pub struct OidcExchange {
 }
 /// Open approval requests one identity may have at a time.
 pub const MAX_PENDING_APPROVALS: i64 = 20;
+/// Approval requests one identity may make in 24 hours, for the same reason as `MAX_SELF_ISSUED_TOKENS_PER_DAY`.
+pub const MAX_APPROVAL_REQUESTS_PER_DAY: i64 = 100;
 /// How long an approval request stays open.
 pub const APPROVAL_TTL_DAYS: i64 = 1;
 
@@ -389,7 +394,7 @@ impl Service {
             "INSERT INTO grants (identity, actions, path, created_by, created_at) VALUES (?1, 'admin', '**', 'system', ?2)",
             params![admin, now],
         )?;
-        let token = insert_token(&tx, &svc.keys, admin, "initial admin token", None)?;
+        let token = insert_token(&tx, &svc.keys, admin, "initial admin token", None, now)?;
         audit::append(
             &tx,
             &svc.keys,
@@ -681,6 +686,7 @@ impl Service {
                 &x.identity,
                 &format!("oidc: {}", x.rule),
                 Some(expires_at),
+                now,
             )?;
             tx.execute(
                 "INSERT INTO oidc_exchanges (jti_digest, token_id, keep_until) VALUES (?1, ?2, ?3)",
@@ -1474,6 +1480,17 @@ impl Service {
                     format!("you already have {pending} open approval requests; withdraw some first"),
                 ));
             }
+            let today: i64 = tx.query_row(
+                "SELECT count(*) FROM approvals WHERE requested_by = ?1 AND created_at > ?2",
+                params![actor, now - DAY],
+                |r| r.get(0),
+            )?;
+            if today >= MAX_APPROVAL_REQUESTS_PER_DAY {
+                return Err(Error::conflict(
+                    "too_many_approvals",
+                    format!("you made {today} approval requests in the last 24 hours; try again later"),
+                ));
+            }
             tx.execute(
                 "INSERT INTO approvals (path, operation, version, reason, requested_by, state, created_at, expires_at,
                                         rotation_id)
@@ -1550,6 +1567,10 @@ impl Service {
                 json!({"approval": id}),
             ));
         }
+        // Consumed before the operation runs, so a request is executed at most once: had the operation committed and
+        // then this write failed, the request would stay pending and a later approval would repeat it (review L2
+        // before 1.10). If the operation fails, the requester asks again.
+        let decided = self.decide(p, &a, "executed", "approval.approve")?;
         let path = a.path.as_str().to_owned();
         self.bypass = Some(a.path.clone());
         let done = match a.operation.as_str() {
@@ -1561,7 +1582,7 @@ impl Service {
         };
         self.bypass = None;
         done?;
-        self.decide(p, &a, "executed", "approval.approve")
+        Ok(decided)
     }
 
     /// Rejects a pending request; the requester may withdraw their own.
@@ -1573,10 +1594,16 @@ impl Service {
     fn decide(&mut self, p: &Principal, a: &Approval, state: &str, op: &str) -> Result<Approval> {
         let actor = p.name.clone();
         self.write(p, op, a.path.as_str(), |tx, keys, now| {
-            tx.execute(
-                "UPDATE approvals SET state = ?2, decided_by = ?3, decided_at = ?4 WHERE id = ?1",
+            let n = tx.execute(
+                "UPDATE approvals SET state = ?2, decided_by = ?3, decided_at = ?4 WHERE id = ?1 AND state = 'pending'",
                 params![a.id, state, actor, now],
             )?;
+            if n != 1 {
+                return Err(Error::conflict(
+                    "approval_decided",
+                    format!("approval {} was already decided", a.id),
+                ));
+            }
             let detail = json!({"approval": a.id, "operation": a.operation, "requested_by": a.requested_by});
             audit::append(tx, keys, now, &actor, op, a.path.as_str(), "ok", detail)?;
             Ok(())
@@ -1761,6 +1788,18 @@ impl Service {
                     format!("this identity already has {live} live tokens; revoke some first"),
                 ));
             }
+            let today: i64 = self.conn.query_row(
+                "SELECT count(*) FROM tokens WHERE identity = ?1 AND created_at > ?2
+                 AND id NOT IN (SELECT token_id FROM oidc_exchanges)",
+                params![identity, now - DAY],
+                |r| r.get(0),
+            )?;
+            if today >= MAX_SELF_ISSUED_TOKENS_PER_DAY {
+                return Err(Error::conflict(
+                    "too_many_tokens",
+                    format!("this identity issued {today} tokens in the last 24 hours; try again later"),
+                ));
+            }
         }
         let actor = p.name.clone();
         let parent = (identity == p.name).then_some(p.token_id);
@@ -1768,7 +1807,7 @@ impl Service {
             if store::identity(tx, identity)?.is_none() {
                 return Err(Error::not_found("identity"));
             }
-            let t = insert_token(tx, keys, identity, description, expires_at)?;
+            let t = insert_token(tx, keys, identity, description, expires_at, now)?;
             // A token issued for one's own identity is revoked with the token that issued it (a stolen token
             // cannot leave descendants behind). Tokens an admin issues for others are independent.
             tx.execute("UPDATE tokens SET parent = ?2 WHERE id = ?1", params![t.id, parent])?;
@@ -2477,7 +2516,7 @@ impl Service {
         }
         // Refused over a tampered authorization state: sealing a new token would also seal the tampering.
         let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;
-        let t = insert_token(&tx, &self.keys, identity, "offline recovery token", expires_at)?;
+        let t = insert_token(&tx, &self.keys, identity, "offline recovery token", expires_at, now)?;
         let detail = json!({"token": t.id, "expires_at": t.expires_at, "offline": true});
         audit::append(&tx, &self.keys, now, "system", "token.create", identity, "ok", detail)?;
         commit(tx, &self.keys, now)?;
@@ -2718,11 +2757,12 @@ fn insert_token(
     identity: &str,
     description: &str,
     expires_at: Option<Timestamp>,
+    at: Timestamp,
 ) -> Result<CreatedToken> {
     let (token, digest) = crypto::new_token();
     conn.execute(
         "INSERT INTO tokens (identity, digest, description, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![identity, digest, description, now(), expires_at],
+        params![identity, digest, description, at, expires_at],
     )?;
     let id = conn.last_insert_rowid();
     seal_tokens(conn, keys, Some(id), false)?;
@@ -2905,11 +2945,13 @@ fn seal_problem(conn: &Connection, keys: &Keyring, v1: bool) -> Result<Option<&'
         ));
     }
     let event: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT action, json_extract(detail, '$.seal') FROM audit WHERE seq = ?1",
-            [seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row("SELECT action, detail FROM audit WHERE seq = ?1", [seq], |r| {
+            let detail: String = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                audit::canonical_detail(&detail).and_then(|d| d["seal"].as_str().map(String::from)),
+            ))
+        })
         .optional()?;
     if event != Some(("authz.sealed".into(), Some(crypto::hex(&mac)))) {
         return Ok(Some("the authorization seal does not match its audit event"));
@@ -3011,7 +3053,7 @@ fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
     let Some((action, detail)) = first else {
         return refuse("the audit log is empty");
     };
-    let detail: Value = serde_json::from_str(&detail).unwrap_or(Value::Null);
+    let detail = audit::canonical_detail(&detail).unwrap_or(Value::Null);
     if action != "system.init" || detail["authz_sealed"] == true {
         return refuse("this database was created with an authorization seal, which was removed");
     }
@@ -3029,11 +3071,10 @@ fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
     }
     // 1.0 sealed token rows at open and recorded it; an interrupted 1.0 upgrade may not have.
     let tokens_sealed: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed'
-            OR (action = 'system.init' AND json_extract(detail, '$.tokens_sealed') = 1))",
+        "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed')",
         [],
         |r| r.get(0),
-    )?;
+    )? || born_with(tx, "tokens_sealed")?;
     if prior < 5 || !tokens_sealed {
         let n = seal_tokens(tx, keys, None, false)?;
         audit::append(
@@ -3053,15 +3094,17 @@ fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
 /// Whether the database's first event, `system.init`, says it was created with this seal (`authz_sealed`,
 /// `lifecycle_sealed`). A file writer can rewrite `user_version` and the tail of the log, but not the first event.
 fn born_with(conn: &Connection, marker: &str) -> Result<bool> {
-    Ok(conn
+    let detail: Option<String> = conn
         .query_row(
-            "SELECT json_extract(detail, '$.' || ?1) = 1 FROM audit WHERE seq = 1 AND action = 'system.init'",
-            [marker],
-            |r| r.get::<_, Option<bool>>(0),
+            "SELECT detail FROM audit WHERE seq = 1 AND action = 'system.init'",
+            [],
+            |r| r.get(0),
         )
-        .optional()?
-        .flatten()
-        .unwrap_or(false))
+        .optional()?;
+    Ok(detail
+        .as_deref()
+        .and_then(audit::canonical_detail)
+        .is_some_and(|d| d[marker] == true))
 }
 
 /// The schema a database at this version must have: computed once by migrating an empty in-memory database.

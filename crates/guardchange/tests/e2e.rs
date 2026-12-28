@@ -63,6 +63,14 @@ impl Cli<'_> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if self.server.starts_with("http://") {
+            // A proxy must never see a plain-HTTP request (it would carry the token in clear): one that cannot be
+            // reached makes every call here fail if the client used it.
+            for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                c.env(v, "http://127.0.0.1:9");
+            }
+            c.env_remove("NO_PROXY").env_remove("no_proxy");
+        }
         let mut child = c.spawn().unwrap();
         if let Some(s) = stdin {
             child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
@@ -1378,4 +1386,23 @@ fn an_anchor_file_and_a_witness_are_refused_together() {
             assert!(err.contains("cannot be used with"), "{cmd:?} {flags:?} {vars:?}: {err}");
         }
     }
+}
+
+/// An offline command run where no database is, with the default `--data-dir .`, fails without touching the
+/// directory's ACL. It used to restrict the working directory to the current user first (review finding before 1.10).
+#[cfg(windows)]
+#[test]
+fn an_offline_command_leaves_a_directory_without_a_database_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let acl = || String::from_utf8_lossy(&Command::new("icacls").arg(dir.path()).output().unwrap().stdout).into_owned();
+    let before = acl();
+    let out = Command::new(BIN)
+        .args(["server", "check"])
+        .current_dir(dir.path())
+        .env_remove("GUARDCHANGE_DATA_DIR")
+        .env_remove("SECRETFLOW_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(acl(), before);
 }

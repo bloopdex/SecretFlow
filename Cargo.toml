@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.9.0"
+version = "1.10.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -28,6 +28,9 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+# Already in the tree through axum; used directly for the connection loop, which needs hyper's timer (server.rs).
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "service", "http1"] }
 # One TLS stack: rustls with aws-lc-rs (hybrid post-quantum key exchange X25519MLKEM768 by default; ADR-009). The server
 # uses tokio-rustls, the CLI ureq; main() installs the provider as the process default.
 # JWT verification for OIDC token exchange (ADR-020), on the aws-lc-rs provider TLS already uses.

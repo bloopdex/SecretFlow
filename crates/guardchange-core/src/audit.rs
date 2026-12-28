@@ -14,6 +14,15 @@ fn message(seq: i64, at: Timestamp, actor: &str, action: &str, target: &str, out
     serde_json::to_vec(&json!([seq, at, actor, action, target, outcome, detail])).expect("JSON values serialize")
 }
 
+/// A stored `detail`, parsed, only if it is spelled exactly as `append` writes it. The MAC covers the parsed value,
+/// so another spelling of the same value (a duplicate key, other key order, spaces) would verify while SQL's JSON
+/// functions read something else. Read event fields through this, never with `json_extract`.
+pub fn canonical_detail(text: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(|v| serde_json::to_string(v).is_ok_and(|s| s == text))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn append(
     conn: &Connection,
@@ -160,12 +169,12 @@ fn verify_range(
             failure = fail(expected, "missing or reordered event");
             break;
         }
-        let detail: Value = match serde_json::from_str(&detail) {
-            Ok(v) => v,
-            Err(_) => {
-                failure = fail(seq, "detail is not valid JSON");
-                break;
-            }
+        let Some(detail) = canonical_detail(&detail) else {
+            failure = fail(
+                seq,
+                "detail is not stored as GuardChange writes it: the event was modified",
+            );
+            break;
         };
         let msg = message(
             seq,

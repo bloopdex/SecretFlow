@@ -269,9 +269,12 @@ impl DataLoc {
     }
     fn open(&self) -> Result<Service, CliError> {
         // Windows installs from 1.0 never restricted the data directory: the inherited ACL now flows to the key
-        // and anything else in it (ADR-013). Unix data directories were created 0700 by init.
+        // and anything else in it (ADR-013). Unix data directories were created 0700 by init. Only a directory that
+        // holds a database: with the default `--data-dir .`, any other working directory would lose its ACL.
         #[cfg(windows)]
-        guardchange_core::store::restrict(&self.data_dir, 0o700)?;
+        if self.db().is_file() {
+            guardchange_core::store::restrict(&self.data_dir, 0o700)?;
+        }
         let key = MasterKey::read(&self.key())?;
         Ok(Service::open(&self.db(), Keyring::new(&key, &[]))?)
     }

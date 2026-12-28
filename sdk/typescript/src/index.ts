@@ -43,7 +43,14 @@ export class GuardChangeClient {
   readonly #token: string | undefined;
 
   constructor({ server, token }: ClientOptions) {
-    if (token && server.toLowerCase().startsWith("http://") && !isLoopbackUrl(server)) {
+    // Parsed the way fetch parses it: `http:10.0.0.1`, a leading space or a tab inside the scheme are plain HTTP too.
+    let protocol: string | undefined;
+    try {
+      protocol = new URL(server).protocol;
+    } catch {
+      protocol = undefined;
+    }
+    if (token && protocol !== "https:" && !(protocol === "http:" && isLoopbackUrl(server))) {
       throw new GuardChangeError(
         undefined,
         "invalid_config",

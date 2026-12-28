@@ -61,7 +61,7 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - ~~OIDC workload identity exchange~~ — DONE 2026-12-28 in 1.5.0 (ADR-020)
 - ~~Master key protection and fault injection~~ — DONE 2026-12-28 in 1.6.0 (ADR-021: systemd credentials; kill, full-disk
   and concurrency tests)
-- ~~Access review and policy simulation~~ — for 1.9.0 (ADR-024): last use per grant derived from the verified audit
+- ~~Access review and policy simulation~~ — DONE 2026-12-28 in 1.9.0 (ADR-024): last use per grant derived from the verified audit
   log, findings for unused and expired access; a simulation of a grants file before applying it. Roles were decided
   against until the review's `shared_grant_sets` shows demand
 - ~~External audit witness~~ — DONE 2026-12-28 in 1.7.0 (ADR-022: S3-compatible storage, deletes denied by bucket

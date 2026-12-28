@@ -93,8 +93,29 @@ jobs:
           name: archive-${{ matrix.target }}
           path: guardchange-*.*z*
 
+  # Packed here, not in the attesting job: npm runs third-party code (the TypeScript compiler), which must not hold
+  # the permission to sign attestations.
+  sdk-package:
+    needs: [check, ci]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Pack and test
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm pack
+          ../../scripts/test-sdk-package.sh "guardchange-client-${{ needs.check.outputs.version }}.tgz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-sdk-typescript
+          path: sdk/typescript/guardchange-client-*.tgz
+
   checksums:
-    needs: [check, build]
+    needs: [check, build, sdk-package]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -102,17 +123,6 @@ jobs:
       attestations: write
       artifact-metadata: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - name: TypeScript SDK package
-        working-directory: sdk/typescript
-        run: |
-          npm ci
-          npm pack
-          ../../scripts/test-sdk-package.sh "guardchange-client-${{ needs.check.outputs.version }}.tgz"
-          mkdir -p ../../dist && mv guardchange-client-*.tgz ../../dist/
       - uses: actions/download-artifact@v8
         with: { path: dist, pattern: archive-*, merge-multiple: true }
       - uses: actions/download-artifact@v8

@@ -7,7 +7,7 @@ One binary, `guardchange`. `guardchange <command> --help` documents every flag.
 | Option | Env | Meaning |
 |---|---|---|
 | `--profile NAME` | `GUARDCHANGE_PROFILE` | configuration profile (default: the one `login` marked default) |
-| `--server URL` | `GUARDCHANGE_SERVER` | server URL (default `http://127.0.0.1:8200`) |
+| `--server URL` | `GUARDCHANGE_SERVER` | server URL (default `http://127.0.0.1:8200`); overrides the profile's URL but not its token, so the profile's token goes to that server: use another profile for another server |
 | — | `GUARDCHANGE_TOKEN` | token; overrides the profile (CI, containers) |
 | `--ca-cert FILE` | `GUARDCHANGE_CA_CERT` | trust only this PEM CA/certificate for the server (stored in the profile by `login`) |
 | `--json` | — | print the raw JSON response; errors as JSON on stderr |

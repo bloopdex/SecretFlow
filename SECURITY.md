@@ -25,14 +25,16 @@ keeps receiving security fixes.
 
 ## Verifying a release
 
-Each release file and the container image carry a signed build provenance attestation (ADR-025):
+Each release file and the container image carry a signed build provenance attestation (ADR-025). Always pass
+`--source-ref`: release candidates and runs on other branches are attested by the same workflow, and only the tag
+says the file is the release.
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
 gh attestation verify guardchange-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo bloopdex/guardchange \
-  --signer-workflow bloopdex/guardchange/.github/workflows/release.yml
+  --signer-workflow bloopdex/guardchange/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 gh attestation verify oci://ghcr.io/bloopdex/guardchange:X.Y.Z --repo bloopdex/guardchange \
-  --signer-workflow bloopdex/guardchange/.github/workflows/release.yml
+  --signer-workflow bloopdex/guardchange/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
 ## Scope
