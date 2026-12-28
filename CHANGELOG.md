@@ -15,6 +15,9 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
   TLS, data directory, master key (readable by others warns), database (schema, key), authorization seal, audit
   anchor, legacy variables. Exit 1 on a failure, 0 on warnings alone (ADR-018).
 - `GUARDCHANGE_BEHIND_TLS_PROXY` sets `--behind-tls-proxy` (for containers and unit files).
+- Deployment (ADR-019, docs/deployment.md): hardened systemd units with a daily backup timer that verifies each
+  backup and applies retention; a distroless, non-root container image published to `ghcr.io/bloopdex/guardchange`;
+  both tested in CI (jobs `systemd` and `container`), the image again on the exact build the release pushes.
 
 ## 1.3.0 - 2026-12-28
 

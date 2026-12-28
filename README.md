@@ -119,7 +119,8 @@ curl -s -H "Authorization: Bearer $API_TOKEN" http://127.0.0.1:8200/v1/secrets/d
 
 ## Deployment, backup and recovery
 
-[docs/operations.md](docs/operations.md) covers the systemd unit, the reverse proxy, backups taken while running,
+[docs/deployment.md](docs/deployment.md) covers the tested systemd units and container image;
+[docs/operations.md](docs/operations.md) covers the reverse proxy, backups taken while running,
 restore with `server check`, backup verification, audit anchors and upgrades. After an incident:
 [docs/recovery.md](docs/recovery.md).
 
