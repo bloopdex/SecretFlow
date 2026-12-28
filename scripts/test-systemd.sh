@@ -63,7 +63,7 @@ sleep 1  # backup files are named to the second
 systemctl start guardchange-backup.service || { journalctl -u guardchange-backup --no-pager | tail -20; exit 1; }
 # Master-key rotation with the credential, through the shipped script (docs/deployment.md).
 escrow=$(mktemp -d)
-systemctl enable --quiet guardchange-backup.timer
+systemctl enable --now --quiet guardchange-backup.timer   # the script restarts it only if it was running
 # No TPM on the runner: the script must refuse tpm2 before it changes anything.
 if deploy/systemd/guardchange-rotate-credential "$escrow" 2>/dev/null; then echo "tpm2 accepted without a TPM"; exit 1; fi
 systemctl is-active --quiet guardchange || { echo "the refused rotation stopped the server"; exit 1; }
