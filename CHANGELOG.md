@@ -5,6 +5,11 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.3.0 - 2026-12-28
+
+Integrity and recovery (evolution milestone M2). Drop-in upgrade from 1.2 (schema 7; take a backup first, see
+docs/operations.md, *Upgrades*).
+
 ### Added
 
 - Audit anchor file (ADR-015): `server anchor` records the audit head outside the database; `server run
