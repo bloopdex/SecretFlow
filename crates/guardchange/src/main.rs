@@ -4,6 +4,7 @@
 mod anchor;
 mod client;
 mod compat;
+mod metrics;
 mod server;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};

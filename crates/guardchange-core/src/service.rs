@@ -358,6 +358,12 @@ impl Service {
         Ok(())
     }
 
+    /// Readiness: the database answers and the seal verifies. Cheap when nothing changed since the last check.
+    pub fn ready(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        check_authz(&tx, &self.keys, &mut self.authz)
+    }
+
     pub fn now(&self) -> Timestamp {
         self.fixed_now.unwrap_or_else(now)
     }

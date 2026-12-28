@@ -31,7 +31,27 @@ guardchange server run --data-dir /var/lib/guardchange --master-key-file /etc/gu
   `login --ca-cert` stores it in the profile).
 - Logs: JSON lines on stderr (`GUARDCHANGE_LOG=info|debug|warn`). Access lines carry method, path, status and latency —
   never bodies, values or tokens.
-- Health: `GET /v1/health` (no authentication).
+- Health: `GET /v1/health` (liveness, no authentication). Readiness: `GET /v1/ready` (no authentication) answers 503
+  when the database cannot be read or the authorization seal does not verify; point load-balancer and orchestrator
+  readiness probes at it.
+- Metrics: `GET /v1/metrics`, Prometheus text format, for any valid token. Give the scraper its own identity with no
+  grants (`guardchange identity create prometheus --kind service`, then `guardchange token create prometheus`) and
+  store the token in a file Prometheus reads:
+
+  ```yaml
+  scrape_configs:
+    - job_name: guardchange
+      metrics_path: /v1/metrics
+      scheme: https
+      authorization:
+        credentials_file: /etc/prometheus/guardchange.token
+      static_configs:
+        - targets: ["guardchange.example.internal:8200"]
+  ```
+
+  Useful alerts: `up == 0`; a rise in `guardchange_http_responses_total{code="401"}` (token guessing or a revoked
+  client); any `code=~"5.."`; latency from the `guardchange_http_request_duration_seconds` histogram. The labels
+  never carry secret paths or identity names (ADR-017).
 - Rate limiting: GuardChange summarizes floods of failed authentications in the audit log but does not slow clients;
   put per-source limits in the reverse proxy or firewall if the API is reachable by untrusted networks.
 - Shutdown: SIGINT/Ctrl-C, and SIGTERM on Unix (what `systemctl stop` sends), stop accepting connections and drain
