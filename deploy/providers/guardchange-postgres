@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# PostgreSQL provider for GuardChange (ADR-023): rotates a credential between two login roles, so the one consumers
+# use keeps working until every consumer has adopted the other.
+#   guardchange rotation run database/app --value-from-provider -- guardchange-postgres
+#   guardchange rotation complete database/app -- guardchange-postgres
+# The secret's value is a connection URI naming one of the two roles; consumers use it as is.
+#
+# Settings (environment):
+#   GUARDCHANGE_PG_ROLES      the two login roles, e.g. "app_blue app_green" (members of a group role, see deployment)
+#   GUARDCHANGE_PG_URI        the URI template, e.g. "postgresql://{role}:{password}@db.internal:5432/app?sslmode=verify-full"
+#   GUARDCHANGE_PG_TERMINATE  1: retire also ends sessions the old role still holds
+#   The admin connection uses libpq's own variables (PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD or PGPASSFILE,
+#   PGSSLMODE...), so its password is never on a command line. The admin role needs CREATEROLE (or to be the roles'
+#   admin, PostgreSQL 16+) and, for GUARDCHANGE_PG_TERMINATE, pg_signal_backend.
+# Phase: the last argument (generate, apply, verify, retire). The value arrives on stdin, never as an argument.
+set -euo pipefail
+phase=${!#}
+die() { echo "guardchange-postgres: $*" >&2; exit 2; }
+read -r -a roles <<<"${GUARDCHANGE_PG_ROLES:?set GUARDCHANGE_PG_ROLES to the two login roles}"
+[ "${#roles[@]}" -eq 2 ] || die "GUARDCHANGE_PG_ROLES must name exactly two roles"
+for r in "${roles[@]}"; do [[ $r =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "not a plain role name: $r"; done
+template=${GUARDCHANGE_PG_URI:?set GUARDCHANGE_PG_URI}
+[[ $template == *'{role}'*'{password}'* ]] || die "GUARDCHANGE_PG_URI must contain {role} and then {password}"
+
+value=$(cat)
+# The role a URI names: the user part between "://" and ":".
+role_of() { local r=${1#*://}; r=${r%%:*}; printf '%s' "$r"; }
+other_of() { if [ "$1" = "${roles[0]}" ]; then printf '%s' "${roles[1]}"; elif [ "$1" = "${roles[1]}" ]; then printf '%s' "${roles[0]}"; else die "the current value names neither configured role"; fi; }
+password_of() { local p=${1#*://*:}; printf '%s' "${p%%@*}"; }
+admin() { psql -X -q -v ON_ERROR_STOP=1 "$@"; } # libpq environment; SQL on stdin
+
+case "$phase" in
+  generate) # the other role, a new password (64 hex digits: no URI escaping needed)
+    next=$(other_of "$(role_of "$value")")
+    pw=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+    uri=${template//\{role\}/$next}
+    printf '%s\n' "${uri//\{password\}/$pw}"
+    ;;
+  apply)
+    role=$(role_of "$value"); other_of "$role" >/dev/null
+    pw=$(password_of "$value")
+    [[ $pw =~ ^[0-9a-f]{64}$ ]] || die "unexpected password format; stage values with --value-from-provider"
+    admin <<SQL
+\set role '$role'
+\set pw '$pw'
+ALTER ROLE :"role" WITH LOGIN PASSWORD :'pw';
+SQL
+    ;;
+  verify) # connect as the new role; the password goes in the environment, not the command line
+    role=$(role_of "$value"); other_of "$role" >/dev/null
+    PGPASSWORD=$(password_of "$value") PGPASSFILE=/dev/null psql -X -q -v ON_ERROR_STOP=1 \
+      "${value/:$(password_of "$value")@/@}" -c 'SELECT 1' >/dev/null
+    ;;
+  retire) # the role the current value does not name stops accepting logins
+    old=$(other_of "$(role_of "$value")")
+    admin <<SQL
+\set role '$old'
+ALTER ROLE :"role" WITH NOLOGIN PASSWORD NULL;
+SQL
+    if [ "${GUARDCHANGE_PG_TERMINATE:-0}" = 1 ]; then
+      admin -t <<SQL >/dev/null
+\set role '$old'
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = :'role';
+SQL
+    fi
+    ;;
+  *) die "unknown phase: $phase" ;;
+esac

@@ -388,7 +388,9 @@ enum RotationCmd {
     Promote {
         path: String,
     },
-    /// Revoke the old version. Refused until every registered consumer adopted, unless --force with --reason.
+    /// Revoke the old version. Refused until every registered consumer adopted, unless --force with --reason. With a
+    /// provider after `--`, then runs `PROVIDER... retire` with the current value on stdin so the target system stops
+    /// accepting the old credential (ADR-023); on an already completed rotation it runs retire again.
     Complete {
         path: String,
         #[arg(long)]
@@ -398,6 +400,9 @@ enum RotationCmd {
         /// Emergency access on a protected secret: needs admin on the path; audited as approval.bypassed.
         #[arg(long, requires = "force")]
         break_glass: bool,
+        /// Optional provider command (after `--`); `retire` is appended as its last argument.
+        #[arg(last = true)]
+        provider: Vec<String>,
     },
     Cancel {
         path: String,
@@ -418,6 +423,10 @@ enum RotationCmd {
         reason: String,
         #[arg(long)]
         adopt_within_days: Option<i64>,
+        /// Let the provider compose the new value: `PROVIDER... generate` gets the current value on stdin and prints
+        /// the new one, which is staged as is (ADR-023). Instead of --generate.
+        #[arg(long, conflicts_with = "generate")]
+        value_from_provider: bool,
         /// The provider command (after `--`); `apply` or `verify` is appended as its last argument.
         #[arg(required = true, last = true)]
         provider: Vec<String>,
@@ -1170,10 +1179,18 @@ fn rotation_cmd(c: &Client, cmd: RotationCmd, out: &Out) -> Result<(), CliError>
             force,
             reason,
             break_glass,
-        } => c.post(
-            &format!("/v1/secrets/{}:complete", q(&path)),
-            &json!({"force": force, "reason": reason, "break_glass": break_glass}),
-        )?,
+            provider,
+        } => {
+            let done = c.post(
+                &format!("/v1/secrets/{}:complete", q(&path)),
+                &json!({"force": force, "reason": reason, "break_glass": break_glass}),
+            );
+            if provider.is_empty() {
+                done?
+            } else {
+                retire(c, &path, done, &provider)?
+            }
+        }
         RotationCmd::Cancel {
             path,
             reason,
@@ -1187,8 +1204,17 @@ fn rotation_cmd(c: &Client, cmd: RotationCmd, out: &Out) -> Result<(), CliError>
             generate,
             reason,
             adopt_within_days,
+            value_from_provider,
             provider,
-        } => provider_rotation(c, &path, generate, &reason, adopt_within_days, &provider)?,
+        } => {
+            let new = NewRotation {
+                generate,
+                from_provider: value_from_provider,
+                reason: &reason,
+                adopt_within_days,
+            };
+            provider_rotation(c, &path, &new, &provider)?
+        }
     };
     out.show(&v, rotation_text);
     Ok(())
@@ -1196,14 +1222,14 @@ fn rotation_cmd(c: &Client, cmd: RotationCmd, out: &Out) -> Result<(), CliError>
 
 /// Stage (or resume a staged rotation), apply and verify through the provider, then promote. Never cancels on its
 /// own: after a failed apply the target system may already hold the new value, so the staged version must survive.
-fn provider_rotation(
-    c: &Client,
-    path: &str,
+struct NewRotation<'a> {
     generate: usize,
-    reason: &str,
+    from_provider: bool,
+    reason: &'a str,
     adopt_within_days: Option<i64>,
-    provider: &[String],
-) -> Result<Value, CliError> {
+}
+
+fn provider_rotation(c: &Client, path: &str, new: &NewRotation, provider: &[String]) -> Result<Value, CliError> {
     let p = q(path);
     let latest = match c.get(&format!("/v1/secrets/{p}:rotation")) {
         Ok(v) => Some(v),
@@ -1225,15 +1251,30 @@ fn provider_rotation(
             ));
         }
         _ => {
-            let body = json!({"generate_length": generate, "reason": reason, "stage_only": true,
-                              "adopt_within_days": adopt_within_days});
+            let mut body =
+                json!({"reason": new.reason, "stage_only": true, "adopt_within_days": new.adopt_within_days});
+            if new.from_provider {
+                let current = fetch(c, path, None)?;
+                let version = current["version"].as_i64().unwrap_or_default();
+                let current = zeroize::Zeroizing::new(s(&current["value"]));
+                let (code, value) = run_provider(provider, "generate", path, version, &current, true)?;
+                if code != 0 || value.trim().is_empty() {
+                    return Err(CliError::new(
+                        exit::FAILED,
+                        format!("provider generate exited with {code} and printed no value; nothing was staged"),
+                    ));
+                }
+                body["value"] = Value::String(value.trim_end_matches(['\r', '\n']).to_owned());
+            } else {
+                body["generate_length"] = json!(new.generate);
+            }
             c.post(&format!("/v1/secrets/{p}:rotate"), &body)?
         }
     };
     let version = r["to_version"].as_i64().unwrap_or_default();
     let value = zeroize::Zeroizing::new(s(&fetch(c, path, Some(version))?["value"]));
     for phase in ["apply", "verify"] {
-        let code = run_provider(provider, phase, path, version, &value)?;
+        let (code, _) = run_provider(provider, phase, path, version, &value, false)?;
         if code != 0 {
             return Err(CliError::new(
                 exit::FAILED,
@@ -1247,8 +1288,53 @@ fn provider_rotation(
     Ok(c.post(&format!("/v1/secrets/{p}:promote"), &json!({}))?)
 }
 
-fn run_provider(provider: &[String], phase: &str, path: &str, version: i64, value: &str) -> Result<i32, CliError> {
-    use std::io::Write;
+/// After `rotation complete`: `PROVIDER retire` with the current value, also when the rotation was already completed
+/// (a rerun after a failed retire). Completion in GuardChange comes first: the gate is enforced there, atomically.
+fn retire(
+    c: &Client,
+    path: &str,
+    done: Result<Value, guardchange_client::Error>,
+    provider: &[String],
+) -> Result<Value, CliError> {
+    let v = match done {
+        Ok(v) => v,
+        Err(e) if e.status == Some(404) => {
+            let latest = c.get(&format!("/v1/secrets/{}:rotation", q(path)))?;
+            if latest["state"] != "completed" {
+                return Err(e.into());
+            }
+            eprintln!("rotation {} is already completed; running retire again", latest["id"]);
+            latest
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let current = fetch(c, path, None)?;
+    let version = current["version"].as_i64().unwrap_or_default();
+    let value = zeroize::Zeroizing::new(s(&current["value"]));
+    let (code, _) = run_provider(provider, "retire", path, version, &value, false)?;
+    if code != 0 {
+        return Err(CliError::new(
+            exit::FAILED,
+            format!(
+                "the rotation is completed in GuardChange, but provider retire exited with {code}: the target may still \
+                 accept the old credential. Fix it and rerun `guardchange rotation complete {path} -- PROVIDER...`"
+            ),
+        ));
+    }
+    Ok(v)
+}
+
+/// Runs one provider phase with `value` on stdin. `capture`: return what it prints (the `generate` phase, at most
+/// 64 KiB); otherwise its output goes to the terminal.
+fn run_provider(
+    provider: &[String],
+    phase: &str,
+    path: &str,
+    version: i64,
+    value: &str,
+    capture: bool,
+) -> Result<(i32, zeroize::Zeroizing<String>), CliError> {
+    use std::io::{Read, Write};
     let mut child = std::process::Command::new(&provider[0])
         .args(&provider[1..])
         .arg(phase)
@@ -1260,6 +1346,11 @@ fn run_provider(provider: &[String], phase: &str, path: &str, version: i64, valu
         .env_remove("GUARDCHANGE_TOKEN")
         .env_remove("SECRETFLOW_TOKEN")
         .stdin(std::process::Stdio::piped())
+        .stdout(if capture {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::inherit()
+        })
         .spawn()
         .map_err(|e| CliError::new(exit::FAILED, format!("cannot start '{}': {e}", provider[0])))?;
     // The value goes on stdin only: argv is visible to other local users, and environments leak to grandchildren.
@@ -1267,10 +1358,28 @@ fn run_provider(provider: &[String], phase: &str, path: &str, version: i64, valu
     // A provider may exit without reading stdin; its exit status is what counts.
     let _ = stdin.write_all(value.as_bytes());
     drop(stdin);
+    let mut out = zeroize::Zeroizing::new(Vec::new());
+    if let Some(o) = child.stdout.take() {
+        o.take(64 * 1024 + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| CliError::new(exit::FAILED, format!("provider {phase}: {e}")))?;
+    }
     let status = child
         .wait()
         .map_err(|e| CliError::new(exit::FAILED, format!("provider {phase}: {e}")))?;
-    Ok(status.code().unwrap_or(exit::FAILED))
+    if out.len() > 64 * 1024 {
+        return Err(CliError::new(
+            exit::FAILED,
+            format!("provider {phase} printed more than 64 KiB"),
+        ));
+    }
+    let text = String::from_utf8(std::mem::take(&mut *out)).map_err(|_| {
+        CliError::new(
+            exit::FAILED,
+            format!("provider {phase} printed something other than UTF-8"),
+        )
+    })?;
+    Ok((status.code().unwrap_or(exit::FAILED), zeroize::Zeroizing::new(text)))
 }
 
 fn rotation_text(r: &Value) -> String {
