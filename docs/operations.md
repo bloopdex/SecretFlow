@@ -203,6 +203,12 @@ guardchange run -e PGPASSWORD=database/admin -- guardchange rotation complete da
   at retire; the admin role then needs `pg_signal_backend`.
 - If retire fails, GuardChange has already revoked the old version, but the database still accepts it. That is
   the safe side: every consumer adopted. Rerun `rotation complete ... -- guardchange-postgres`.
+- `rotation complete --force -- guardchange-postgres` also retires: consumers that had not adopted lose their
+  login. Without the provider argument, `--force` changes GuardChange only and the old role keeps working.
+- After `rotation cancel`, the other role keeps the password that was staged. Lock it out with
+  `guardchange secret get database/app | guardchange-postgres retire` (same settings and admin connection).
+- The provider refuses a role named twice, the admin role (`PGUSER`) as one of the two, a URI template that does not
+  start `postgresql://{role}:{password}@` or repeats `{password}`, and values it did not generate.
 - Tested in CI against PostgreSQL 17 (`postgres` job, `scripts/test-postgres.sh`).
 
 ## Master-key rotation

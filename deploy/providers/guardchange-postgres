@@ -18,9 +18,15 @@ phase=${!#}
 die() { echo "guardchange-postgres: $*" >&2; exit 2; }
 read -r -a roles <<<"${GUARDCHANGE_PG_ROLES:?set GUARDCHANGE_PG_ROLES to the two login roles}"
 [ "${#roles[@]}" -eq 2 ] || die "GUARDCHANGE_PG_ROLES must name exactly two roles"
-for r in "${roles[@]}"; do [[ $r =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "not a plain role name: $r"; done
+[ "${roles[0]}" != "${roles[1]}" ] || die "GUARDCHANGE_PG_ROLES names the same role twice"
+for r in "${roles[@]}"; do
+  [[ $r =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "not a plain role name: $r"
+  [ "$r" != "${PGUSER:-}" ] || die "$r is the admin role; use two roles of their own"
+done
 template=${GUARDCHANGE_PG_URI:?set GUARDCHANGE_PG_URI}
-[[ $template == *'{role}'*'{password}'* ]] || die "GUARDCHANGE_PG_URI must contain {role} and then {password}"
+# The password appears once, right after the role, so verify can move it out of the URI and off the command line.
+[[ $template =~ ^postgres(ql)?://\{role\}:\{password\}@ && ${template#*\{password\}} != *'{password}'* ]] ||
+  die "GUARDCHANGE_PG_URI must start postgresql://{role}:{password}@ and contain {password} once"
 
 value=$(cat)
 # The role a URI names: the user part between "://" and ":".
@@ -28,6 +34,11 @@ role_of() { local r=${1#*://}; r=${r%%:*}; printf '%s' "$r"; }
 other_of() { if [ "$1" = "${roles[0]}" ]; then printf '%s' "${roles[1]}"; elif [ "$1" = "${roles[1]}" ]; then printf '%s' "${roles[0]}"; else die "the current value names neither configured role"; fi; }
 password_of() { local p=${1#*://*:}; printf '%s' "${p%%@*}"; }
 admin() { psql -X -q -v ON_ERROR_STOP=1 "$@"; } # libpq environment; SQL on stdin
+# A value this provider generated: one of the two roles and a 64-hex-digit password (no URI escaping needed).
+check() {
+  [[ $1 =~ ^postgres(ql)?://[a-z_][a-z0-9_]*:[0-9a-f]{64}@ ]] || die "unexpected value format; stage values with --value-from-provider"
+  other_of "$(role_of "$1")" >/dev/null
+}
 
 case "$phase" in
   generate) # the other role, a new password (64 hex digits: no URI escaping needed)
@@ -37,19 +48,19 @@ case "$phase" in
     printf '%s\n' "${uri//\{password\}/$pw}"
     ;;
   apply)
-    role=$(role_of "$value"); other_of "$role" >/dev/null
-    pw=$(password_of "$value")
-    [[ $pw =~ ^[0-9a-f]{64}$ ]] || die "unexpected password format; stage values with --value-from-provider"
-    admin <<SQL
+    check "$value"; role=$(role_of "$value"); pw=$(password_of "$value")
+    # psql can echo the failing statement; keep the password out of what reaches the terminal.
+    if ! err=$(admin 2>&1 >/dev/null <<SQL
 \set role '$role'
 \set pw '$pw'
 ALTER ROLE :"role" WITH LOGIN PASSWORD :'pw';
 SQL
+    ); then die "${err//$pw/[password]}"; fi
     ;;
   verify) # connect as the new role; the password goes in the environment, not the command line
-    role=$(role_of "$value"); other_of "$role" >/dev/null
-    PGPASSWORD=$(password_of "$value") PGPASSFILE=/dev/null psql -X -q -v ON_ERROR_STOP=1 \
-      "${value/:$(password_of "$value")@/@}" -c 'SELECT 1' >/dev/null
+    check "$value"; pw=$(password_of "$value"); conn=${value//:$pw@/@}
+    [[ $conn != *"$pw"* ]] || die "the password appears elsewhere in the value"
+    PGPASSWORD=$pw PGPASSFILE=/dev/null psql -X -q -v ON_ERROR_STOP=1 --dbname="$conn" -c 'SELECT 1' >/dev/null
     ;;
   retire) # the role the current value does not name stops accepting logins
     old=$(other_of "$(role_of "$value")")

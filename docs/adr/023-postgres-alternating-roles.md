@@ -56,6 +56,9 @@ with two additive phases. There is no new server code path and no new dependency
   The setup makes each login role run `SET ROLE` to the group role by default (`ALTER ROLE ... SET role = app`).
 - The provider runs where `guardchange rotation run` runs: on an operator machine or a CI job, not inside the server.
   Scheduled rotation stays outside GuardChange (cron or a CI schedule), as for every provider.
+- `--force` overrides the gate in GuardChange, so with a provider it also retires and cuts off consumers that had not
+  adopted. A cancel leaves the staged password on the other role; `secret get PATH | guardchange-postgres retire`
+  locks it out. Both are covered in operations.md; the cancel path is in the CI test.
 
 **Consequences.**
 - A minor release (1.8.0). The CLI gains a flag and an optional provider after `rotation complete`, providers gain two

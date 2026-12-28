@@ -2,7 +2,8 @@
 # ADR-023 against a real PostgreSQL: a credential rotated between two login roles, gated by adoption. The old
 # credential keeps working until the consumer (an agent) has adopted the new one; completion is refused before that;
 # after `rotation complete -- PROVIDER` the old role cannot log in. A second rotation moves back; a retire rerun is
-# harmless; retire can end the old role's open sessions; no password appears in any output.
+# harmless; retire can end the old role's open sessions; after a cancel, retire by hand locks the staged role out;
+# unsafe settings and values are refused; no password appears in any output.
 # Usage: scripts/test-postgres.sh BINARY, with PG* variables naming an admin connection to a disposable database
 # (CI: a PostgreSQL service container). Disposable values only.
 set -euo pipefail
@@ -35,6 +36,16 @@ works() { # does this URI log in? (password via the environment)
 first="postgresql://app_blue:$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')@${GUARDCHANGE_PG_URI#*@}"
 printf '%s' "$first" | "$provider" apply
 works "$first" || fail "the first credential does not log in"
+seen=("$first") # every password issued, checked against the logs at the end
+
+# Refused before anything reaches the database: a role twice, the admin role, a second {password}, a value that is
+# not a generated URI (here one psql would read as an option).
+refused() { local out; if out=$("$@" 2>&1); then fail "accepted: $*"; fi; [[ $out == guardchange-postgres:* ]] || fail "$out"; }
+refused env GUARDCHANGE_PG_ROLES="app_blue app_blue" "$provider" generate </dev/null
+refused env GUARDCHANGE_PG_ROLES="app_blue ${PGUSER:-postgres}" PGUSER="${PGUSER:-postgres}" "$provider" generate </dev/null
+refused env GUARDCHANGE_PG_URI="${GUARDCHANGE_PG_URI}?sslpassword={password}" "$provider" generate </dev/null
+refused "$provider" verify <<<"-o$dir/x://app_blue:${first#*://app_blue:}"
+[ ! -e "$dir/x" ] || fail "verify passed a value to psql as an option"
 
 server() { "$bin" server "$@" --data-dir "$dir/data" --master-key-file "$dir/master.key"; }
 mkdir "$dir/data"
@@ -60,7 +71,10 @@ rotate_and_check() { # $1 the role rotated to, $2 the role retired
   [ "$(role_of "$new")" = "$1" ] || fail "rotated to $(role_of "$new"), expected $1"
   works "$old" || fail "the old credential stopped working before adoption"
   works "$new" || fail "the new credential does not log in"
-  if "$bin" rotation complete database/app -- "$provider" >>"$log" 2>&1; then fail "completed before adoption"; fi
+  seen+=("$new")
+  if "$bin" rotation complete database/app -- "$provider" >"$dir/refused" 2>&1; then fail "completed before adoption"; fi
+  cat "$dir/refused" >>"$log"
+  grep -q "have no evidence for version" "$dir/refused" || fail "completion refused for another reason: $(cat "$dir/refused")"
   works "$old" || fail "a refused completion retired the old role"
   agent
   [ "$(cat "$dir/app.uri")" = "$new" ] || fail "the agent did not render the new credential"
@@ -77,6 +91,7 @@ rotate_and_check app_blue app_green
 # Retire with GUARDCHANGE_PG_TERMINATE=1 ends a session the old role still holds.
 gc rotation run database/app --value-from-provider -- "$provider"
 old=$(cat "$dir/app.uri")
+seen+=("$("$bin" secret get database/app 2>>"$log")")
 pw=${old#*://*:}; pw=${pw%%@*}
 PGPASSWORD=$pw PGPASSFILE=/dev/null psql -X -q "${old/:$pw@/@}" -c 'SELECT pg_sleep(120)' >/dev/null 2>&1 &
 held=$!
@@ -84,18 +99,32 @@ for _ in $(seq 50); do
   [ "$(psql -X -At -c "SELECT count(*) FROM pg_stat_activity WHERE usename = 'app_blue'")" -ge 1 ] && break
   sleep 0.2
 done
+[ "$(psql -X -At -c "SELECT count(*) FROM pg_stat_activity WHERE usename = 'app_blue'")" -ge 1 ] && kill -0 "$held" ||
+  fail "the held app_blue session did not start"
 agent
 GUARDCHANGE_PG_TERMINATE=1 gc rotation complete database/app -- "$provider"
 for _ in $(seq 50); do kill -0 "$held" 2>/dev/null || break; sleep 0.2; done
 if kill -0 "$held" 2>/dev/null; then fail "the old role's session survived retire with GUARDCHANGE_PG_TERMINATE=1"; fi
 held=
 
+# A cancelled rotation leaves the staged password on the other role; retire by hand with the current value locks it out.
+current=$("$bin" secret get database/app 2>>"$log")
+gc rotation run database/app --value-from-provider -- "$provider"
+staged=$("$bin" secret get database/app 2>>"$log")
+seen+=("$staged")
+gc rotation cancel database/app --reason "test: cancelled"
+[ "$("$bin" secret get database/app 2>>"$log")" = "$current" ] || fail "cancel did not restore the current value"
+works "$staged" || fail "the staged role should still log in before the manual retire"
+"$bin" secret get database/app 2>>"$log" | "$provider" retire >>"$log" 2>&1
+if works "$staged"; then fail "the staged role still logs in after the manual retire"; fi
+works "$current" || fail "the manual retire broke the current credential"
+
 kill "$srv"; wait "$srv" || true; srv=
 for f in "$log" "$dir/server.log"; do
-  for v in "$first" "$(cat "$dir/app.uri")"; do
+  for v in "${seen[@]}"; do
     p=${v#*://*:}; p=${p%%@*}
     if grep -qF "$p" "$f"; then fail "a password appears in $(basename "$f")"; fi
   done
 done
 if grep -qF "$token" "$dir/server.log"; then fail "the token appears in the server log"; fi
-echo "OK: PostgreSQL alternating roles (two rotations and back, gate enforced, old role retired, sessions ended)"
+echo "OK: PostgreSQL alternating roles (two rotations and back, gate enforced, old role retired, sessions ended, cancel retired, unsafe input refused)"
