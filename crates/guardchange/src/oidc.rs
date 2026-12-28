@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
@@ -24,6 +24,8 @@ const KEYS_FRESH: Duration = Duration::from_secs(3600);
 const KEYS_MAX_AGE: Duration = Duration::from_secs(86_400);
 /// At most one fetch per issuer in this interval, so unknown `kid`s cannot make the server a request amplifier.
 const REFETCH_AFTER: Duration = Duration::from_secs(60);
+/// How long a request waits for a fetch another request started, before it is refused.
+const FETCH_WAIT: Duration = Duration::from_secs(5);
 const FETCH_LIMIT: u64 = 1024 * 1024;
 const ALLOWED: &[Algorithm] = &[
     Algorithm::RS256,
@@ -88,6 +90,8 @@ struct Issuer {
     source: Source,
     rules: Vec<Rule>,
     cache: Mutex<Cache>,
+    /// Signalled when a fetch ends.
+    fetched: Condvar,
 }
 
 enum Source {
@@ -100,6 +104,7 @@ enum Source {
 struct Cache {
     keys: Option<(JwkSet, Instant)>,
     last_fetch: Option<Instant>,
+    in_flight: bool,
 }
 
 struct Rule {
@@ -211,6 +216,7 @@ impl Trust {
                 source,
                 rules,
                 cache: Mutex::default(),
+                fetched: Condvar::new(),
             });
         }
         let agent = ureq::Agent::config_builder()
@@ -337,21 +343,32 @@ impl Trust {
                 .filter(|(_, at)| at.elapsed() < KEYS_MAX_AGE)
                 .and_then(|(set, at)| find(set).map(|k| (k, at.elapsed() < KEYS_FRESH)))
         };
-        // The lock is never held across a fetch: while one is in flight (its `last_fetch` is recent), other requests
-        // answer from the cache or are refused at once instead of queueing on the blocking pool.
-        {
-            let mut cache = issuer.cache.lock().map_err(|_| "key cache poisoned")?;
-            let cached = lookup(&cache);
-            if let Some((k, true)) = cached {
-                return Ok(k);
-            }
-            if cache.last_fetch.is_some_and(|t| t.elapsed() < REFETCH_AFTER) {
-                return cached.map(|(k, _)| k).ok_or("unknown key id");
-            }
-            cache.last_fetch = Some(Instant::now());
+        // The lock is never held across a fetch. A request that needs keys while another request fetches them waits
+        // for that fetch (at most FETCH_WAIT), then answers from what it brought; past the refetch interval it fetches.
+        let poisoned = |_| "key cache poisoned";
+        let mut cache = issuer.cache.lock().map_err(poisoned)?;
+        if let Some((k, true)) = lookup(&cache) {
+            return Ok(k);
         }
+        cache = issuer
+            .fetched
+            .wait_timeout_while(cache, FETCH_WAIT, |c| c.in_flight)
+            .map_err(|_| "key cache poisoned")?
+            .0;
+        let cached = lookup(&cache);
+        if let Some((k, true)) = cached {
+            return Ok(k);
+        }
+        if cache.in_flight || cache.last_fetch.is_some_and(|t| t.elapsed() < REFETCH_AFTER) {
+            return cached.map(|(k, _)| k).ok_or("unknown key id");
+        }
+        cache.last_fetch = Some(Instant::now());
+        cache.in_flight = true;
+        drop(cache);
         let fetched = self.fetch(issuer);
-        let mut cache = issuer.cache.lock().map_err(|_| "key cache poisoned")?;
+        let mut cache = issuer.cache.lock().map_err(poisoned)?;
+        cache.in_flight = false;
+        issuer.fetched.notify_all();
         match fetched {
             Ok(set) => cache.keys = Some((set, Instant::now())),
             // A failed refetch keeps the previous keys, up to their maximum age.
@@ -656,6 +673,8 @@ mod tests {
                 let mut line = String::new();
                 BufReader::new(&s).read_line(&mut line).unwrap();
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Slow, so the first verification below arrives while the prefetch is in flight.
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 let body = if line.contains("openid-configuration") {
                     json!({"issuer": iss, "jwks_uri": format!("{iss}/keys")})
                 } else {
@@ -676,7 +695,15 @@ mod tests {
         )
         .unwrap();
         let c = claims(json!({"iss": base}));
-        t.prefetch();
+        let t = std::sync::Arc::new(t);
+        let pre = std::thread::spawn({
+            let t = t.clone();
+            move || t.prefetch()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Arrives while the prefetch is in flight: waits for it instead of being refused.
+        assert_eq!(t.verify(&sign(&a, "a", &c), None).unwrap().identity, "i");
+        pre.join().unwrap();
         assert_eq!(
             served.load(std::sync::atomic::Ordering::SeqCst),
             2,
