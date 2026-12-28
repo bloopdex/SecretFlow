@@ -1,6 +1,6 @@
 # Known limitations
 
-Current as of 1.1.0. Each item says what would change it.
+Current as of 1.10.0, the final release (the project is in maintenance: MAINTENANCE.md). Each item says what would change it.
 
 | Limitation | Consequence | Plan |
 |---|---|---|
@@ -26,5 +26,5 @@ Current as of 1.1.0. Each item says what would change it.
 | The access review sees only audited operations | Listing, describing, reading the audit log and the admin reads leave no success event, and staged reads are attributed to `read`: grants with `list`, `audit`, `admin` or `rotate` never get an `unused` finding, and identities holding one never get `inactive`; grants deleted since an event are not considered; a simulation cannot remove every grant of an identity (ADR-024) | Record the deciding grant in each audit event if reviews need more |
 | Creating a secret answers `secret_exists` for an existing path | An identity with `write` but not `list` on a path learns the path is taken | Inherent to create; grant `write` where `list` is acceptable |
 | Removing a consumer of a protected secret has no approval request | It needs break-glass, or unprotect by approval first | An approval operation carrying the identity, if needed |
-| Crates and the npm package are not on registries (ADR-025) | Install from the attested release assets (the TypeScript SDK as `guardchange-client-X.Y.Z.tgz`) or a git tag; `npm update` does not find new versions | Publish when the maintainer registers the names |
+| Crates and the npm package are not on registries (ADR-025) | Install from the attested release assets (the TypeScript SDK as `guardchange-client-X.Y.Z.tgz`) or a git tag; `npm update` does not find new versions | Owner decision: a packaging-only patch release with trusted publishing (MAINTENANCE.md, *Package distribution*) |
 | `guardchange-rotate-credential` reads the anchor file and witness config from the unit's `Environment=` lines by splitting on spaces | A path containing a space is misread | Pass `ANCHOR_FILE` and `WITNESS_FILE` to the script explicitly, or use paths without spaces |

@@ -1,8 +1,9 @@
 # Evolution handoff
 
-The final completion handoff, written on 2026-12-28 at the end of the evolution programme (M1–M9). It supersedes
+The final completion handoff, written on 2026-12-28 at the end of the evolution programme (M1–M9), updated at the
+formal closure the same day. It supersedes
 docs/project/HANDOFF.md (the post-1.0 handoff). Evidence for every statement: EVOLUTION_STATUS.md and
-EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D7) and docs/adr/ (001–025).
+EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D8) and docs/adr/ (001–025).
 
 ## Status
 
@@ -11,7 +12,12 @@ EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D7) and docs/adr
   - The archives for Linux, Windows and macOS, the TypeScript SDK package and `SHA256SUMS` were each verified.
   - Each file has a build provenance attestation, verified pinned to the tag.
   - The image `ghcr.io/bloopdex/guardchange:1.10.0` is attested too.
-- **Stage:** MAINTENANCE. No milestone is open and no required work is unfinished.
+- **v1.10.0 is the completed product baseline.**
+- **Lifecycle state: CLOSED** (2026-12-28). **Operational state: MAINTENANCE**, under MAINTENANCE.md: what
+  maintenance covers, versioning, security response, release process and repository safeguards. No milestone is open,
+  no required work is unfinished, and no feature development is under way. A new feature or architectural initiative
+  needs a new, explicit authorization from the owner.
+- **Registered** in the BloopLab SOT (Section 4.8, SOT version 2.0.1) and in Logseq (`SecretFlow`, alias GuardChange).
 - **Repository:** https://github.com/bloopdex/guardchange (public; renamed from bloopdex/SecretFlow, which redirects).
   The local checkout is `A:\BloopLab\SecretFlow`.
 - **Why 1.10.0 and not 4.0.0 (D7):** no stable surface has changed incompatibly since 1.0.0, so a major version would
@@ -34,6 +40,8 @@ EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D7) and docs/adr
 | 1.10.0 | `1678ecc` | Maturity release: provenance, an installable SDK, the compatibility contract, a full security review (ADR-025) |
 
 ## Maintenance
+
+The policy is MAINTENANCE.md. The release checklist:
 
 - **Security fixes** go to the latest 1.x minor as patch releases (SECURITY.md). Reports come in through GitHub
   private vulnerability reporting.
@@ -59,14 +67,20 @@ EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D7) and docs/adr
 
 ## Decisions only the maintainer can make
 
-1. **Registry publishing** (crates.io, npm). The names were free on 2026-12-28, but publishing needs registry
-   accounts you own. Until then the TypeScript SDK is installed from the release URL (docs/sdk.md).
-2. **Trademark and domain clearance for "GuardChange".** Only registries, GitHub and web search were checked
+1. **Revoke the exposed registry tokens.** An npm token and a crates.io token were pasted into the closure
+   conversation on 2026-12-28. They were not used, and their revocation could not be verified from here. Revoke
+   both in the registry account settings.
+2. **Registry publishing** (crates.io, npm). Not done (D8): the v1.10.0 manifests are marked unpublishable, so
+   publishing needs a packaging-only 1.10.1 release. The procedure, with trusted publishing instead of long-lived
+   tokens, is in MAINTENANCE.md (*Package distribution*). Until then the TypeScript SDK is installed from the
+   release URL (docs/sdk.md).
+3. **Trademark and domain clearance for "GuardChange".** Only registries, GitHub and web search were checked
    (docs/project/naming.md). A trademark register search, or legal advice, needs a person with that authority.
-3. **The BloopLab SOT update.** docs/BLOOPLAB_SOT_CHANGE_PROPOSAL.md holds the delta. The SOT file was rebuilt by
-   another session and was not edited from here.
-4. **Required status checks on `main`.** The rulesets block force-pushes, deletion and moving release tags, but do
-   not require CI. Merges were made only on all-green CI by practice; making it a rule is a repository-admin choice.
+4. **Optional: secret-scanning extras.** Non-provider patterns and validity checks need GitHub Secret Protection;
+   the API ignored the request to enable them.
+
+Done at the closure (2026-12-28): the BloopLab SOT was updated directly with the owner's authorization, and `main`
+now requires the 17 CI checks (ruleset "main: CI must pass", admin bypass for record commits).
 
 ## Known limitations
 

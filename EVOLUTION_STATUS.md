@@ -6,11 +6,12 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
 | Item | Value |
 |---|---|
 | Current release | **1.10.0** (annotated tag `v1.10.0` on `1678ecc`, release run 52329572148, Latest). Image `ghcr.io/bloopdex/guardchange:1.10.0` = `sha256:bbb4bf4c…abc4` (also `1.10`, `1`, `latest`); every release file and the image carry a verified build provenance attestation |
-| Current milestone | none: the evolution programme is complete (M1–M9). Stage: MAINTENANCE (EVOLUTION_HANDOFF.md) |
-| Current objective | maintenance: security fixes on the latest 1.x minor; new work only from demand evidence (EVOLUTION_HANDOFF.md, *Future opportunities*) |
-| Last verified commit | `1678ecc` (main): PR #31 CI (18 checks) and the release run green on Linux, Windows and macOS |
+| Lifecycle state | **CLOSED** (2026-12-28): the development programme is complete (phases 0–10, post-1.0, evolution M1–M9); v1.10.0 is the completed product baseline |
+| Operational state | **MAINTENANCE** (MAINTENANCE.md): fixes only; a new feature or architectural initiative needs a new, explicit owner authorization |
+| Current objective | none beyond maintenance (MAINTENANCE.md). The future opportunities in EVOLUTION_HANDOFF.md are optional, not unfinished work |
+| Last verified commit | `1678ecc` (main, the v1.10.0 tag): PR #31 CI (18 checks) and the release run green on Linux, Windows and macOS. Records commit `cb2ad27`: ci 52333173768 and codeql 52333173749 green. The closure commit follows it (EVOLUTION_CHANGELOG.md) |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
-| GitHub state | 0 open CodeQL alerts (10 re-opened by the rename's path change were re-verified and dismissed with reasons, 2026-12-28); 0 Dependabot alerts; rulesets: no force-push or deletion on `main`, immutable release tags; no required status checks (merges are made only on all-green CI) |
+| GitHub state | 0 open CodeQL alerts (10 re-opened by the rename's path change were re-verified and dismissed with reasons, 2026-12-28); 0 Dependabot alerts; rulesets: no force-push or deletion on `main`, immutable release tags, and (since 2026-12-28) "main: CI must pass" with 17 required checks and an admin bypass; secret scanning with push protection, 0 alerts; PRs #30 and #31 merged, no open PRs, no unmerged branches (MAINTENANCE.md, *Repository safeguards*) |
 | Known defects | none open |
 | Security findings | none open. M9: full review of the tree (two reviewers) and a review of the fixes: 1 high, 4 medium, 7 low plus 2 gaps in the fixes, all fixed with mutation-checked regression tests or documented with reasons (ADR-025, CHANGELOG 1.10.0). M8: two reviews of PR #29 (findings fixed: unused or inactive findings the audit log could not back, approval attribution) and a pre-release review (2 important: a grant behind an overlapping temporary one was reported unused; a simulated `grant add` dropped the expiry; both fixed with tests before the release). M7: the PR #27 review found 10 low items (fixed: duplicate roles, unvalidated verify input, repeated `{password}`, vacuous test steps; documented: cancel and `--force`); the pre-release review found 2 important (a staged value could set the password of the role in use; the admin-role check trusted `PGUSER`), both fixed with database-side checks and regression cases before the release |
 | Blockers | none |
@@ -111,15 +112,17 @@ tokens), supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
   250 to 252.
 - Deferred: a TypeScript SDK method for the OIDC exchange (no demand evidence yet). The `oidc_exchanges` replay
   marker is not sealed (documented limitation, ADR-020).
-- Publishing crates and the npm package: decided against for now (ADR-025, D7): the names are free, publishing needs
-  the maintainer's registry accounts. The TypeScript SDK is a release asset.
+- Publishing crates and the npm package: **not done** (D8, MAINTENANCE.md *Package distribution*). The v1.10.0 manifests
+  are marked unpublishable (`publish = false`, `"private": true`), so publishing would need a 1.10.1 packaging
+  release; no credentials were provisioned securely; the name is cleared for registries only. Owner decision. The
+  TypeScript SDK stays a release asset.
 - Not available on the development machine: Docker, WSL, cargo-fuzz, cargo-mutants (mutation checks by hand). The
   systemd and container tests run in CI only.
 
 ## Next exact action
 
-None required. The programme is complete; see EVOLUTION_HANDOFF.md for maintenance, the decisions only the
-maintainer can make, and future opportunities.
+None. The lifecycle is closed; maintenance follows MAINTENANCE.md. The actions only the owner can take are listed
+in EVOLUTION_HANDOFF.md (*Decisions only the maintainer can make*).
 
 ## Resume
 

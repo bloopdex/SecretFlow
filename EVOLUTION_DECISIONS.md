@@ -89,3 +89,14 @@ promise rules out, so the mature release is 1.10.0. The names `guardchange`, `gu
 `guardchange-client` were free on crates.io and npm on 2026-12-28, but publishing needs registry accounts owned by
 the maintainer, and a published `guardchange-core` would make an internal API a semver promise. The TypeScript SDK
 ships as an attested release asset instead; the Rust client is a git dependency pinned to a tag.
+
+## D8 (2026-12-28): development lifecycle closed; maintenance only; no registry publication
+
+The programme delivered every objective, so the development lifecycle is CLOSED and the operational state is
+MAINTENANCE under MAINTENANCE.md. v1.10.0 is the completed product baseline. No further milestones: a new feature
+or architectural initiative needs a new, explicit owner authorization, and the future opportunities are not
+unfinished work. Registry publication was requested at the closure but not performed. The v1.10.0 manifests say
+`publish = false` and `"private": true`, so a publication would not be the tagged source. The tokens offered were
+pasted into a conversation, which exposes them, and none was provisioned through the environment or a credential
+manager. Publishing therefore waits for the owner, as a packaging-only 1.10.1 with trusted publishing. `main` now
+requires the 17 CI checks; repository admins may bypass, so record commits can still be pushed directly.

@@ -156,3 +156,11 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   imports. `ghcr.io/bloopdex/guardchange` tags `1.10.0`, `1.10`, `1` and `latest` resolve anonymously to
   `sha256:bbb4bf4c…abc4`. Benchmarks of 1.9.0 and 1.10.0 back to back: no regression. 0 open CodeQL and Dependabot
   alerts. Evolution programme complete.
+- **Formal closure** (D8). Verified first: `main` = `cb2ad27`, clean; ci 52333173768 and codeql 52333173749 green;
+  release v1.10.0 Latest, its GitHub asset digests equal `SHA256SUMS`, all 11 releases present; PRs #30 and #31
+  merged, none open; 0 CodeQL, Dependabot and secret-scanning alerts. Repository: ruleset "main: CI must pass" added
+  (17 required checks, admin bypass); the leftover `dependabot/cargo/chacha20poly1305-0.11.0` branch of closed PR #6
+  deleted (its commits stay under the PR ref); secret-scanning extras not available (need Secret Protection). Registry
+  publication not performed (D8). MAINTENANCE.md written; README status, limitations header and the `Cargo.toml`
+  publishing notes corrected; the BloopLab SOT updated directly (version 2.0.1) and Logseq updated.
+  **Lifecycle: CLOSED. Operational state: MAINTENANCE.**

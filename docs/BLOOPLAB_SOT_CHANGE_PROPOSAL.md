@@ -1,7 +1,9 @@
 # Proposed change to the BloopLab Source of Truth: bring GuardChange (formerly SecretFlow) to 1.10.0
 
-Status: **proposal.** `A:\BloopLab\BloopLab-SOURCE-OF-TRUTH.md` was not edited: another session rebuilt it as
-version 2.0.0 (last change seen 2026-12-28 00:34), and that version already registers GuardChange, as of 1.2.0.
+Status: **applied** on 2026-12-28, with the owner's authorization, as SOT version 2.0.1 (Section 4.8, the portfolio
+and status rows, Appendices A–C), together with the closure: lifecycle CLOSED, operational state MAINTENANCE. This
+file is kept as the record of the delta. Originally the SOT was not edited from here: another session had rebuilt it
+as version 2.0.0 (last change seen 2026-12-28 00:34), registering GuardChange as of 1.2.0.
 This file now lists only the delta from that version to the state on 2026-12-28 after the 1.10.0 release. Every
 fact below is checked against the repository and GitHub (evidence: `EVOLUTION_STATUS.md`).
 

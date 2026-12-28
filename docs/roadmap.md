@@ -8,15 +8,19 @@ Versions are milestones, not promises: a major version is cut only at a real com
 | 0 | Research and feasibility | **DONE** 2026-12-27 — `docs/research/phase-0-research.md` |
 | 1 | Domain and product design | **DONE** 2026-12-27 — `docs/design.md` |
 | 2 | Architecture | **DONE** 2026-12-27 — `docs/architecture.md`, threat model, ADR-001…008 |
-| 3 | Foundation | **DONE** locally 2026-12-27; hosted CI result pending |
+| 3 | Foundation | **DONE** 2026-12-27 |
 | 4 | Core MVP | **DONE** 2026-12-27 (see DoD) |
-| 5 | Lifecycle management | **IN PROGRESS** — registry, rotation, acknowledgement, revocation, expiry reporting exist; remaining below |
-| 6 | Advanced capabilities | TODO |
-| 7 | Web dashboard | TODO |
-| 8 | Security and reliability hardening | TODO |
-| 9 | Testing and performance | TODO |
-| 10 | Release 1.0.0 | TODO |
-| 11–13 | Evolution 2.0 / 3.0 / 4.0 | TODO |
+| 5 | Lifecycle management | **DONE** 2026-12-27 |
+| 6 | Advanced capabilities | **DONE** 2026-12-27 |
+| 7 | Web dashboard | **DONE** 2026-12-27 |
+| 8 | Security and reliability hardening | **DONE** 2026-12-27 |
+| 9 | Testing and performance | **DONE** 2026-12-27 |
+| 10 | Release 1.0.0 | **DONE** 2026-12-27 — v1.0.0 |
+| — | Post-1.0 security and stabilization | **DONE** 2026-12-27 — v1.1.0 (POST_1_0_STATUS.md) |
+| — | Evolution programme M1–M9 | **DONE** 2026-12-28 — v1.2.0 to v1.10.0 (EVOLUTION_STATUS.md); no major version, because nothing stable broke (D7) |
+
+**Lifecycle closed on 2026-12-28.** v1.10.0 is the final release; the project is in maintenance (MAINTENANCE.md). The
+phase sections below are the historical Definitions of Done.
 
 ## Phase 3 — Foundation: Definition of Done
 

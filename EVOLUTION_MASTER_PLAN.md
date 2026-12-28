@@ -1,6 +1,7 @@
 # Evolution master plan (1.1.0 → mature platform)
 
-Owner: the evolution programme started 2026-12-27. Status: EVOLUTION_STATUS.md. Decisions: EVOLUTION_DECISIONS.md.
+**Status: CLOSED 2026-12-28.** Every milestone is done (M9 last, 1.10.0); the project is in maintenance
+(MAINTENANCE.md). Owner: the evolution programme started 2026-12-27. Status: EVOLUTION_STATUS.md. Decisions: EVOLUTION_DECISIONS.md.
 Versions follow docs/compatibility.md: a major version only when an ADR names a stable surface that must break.
 4.0.0 is the target, not a promise. If the work does not justify it, the programme says so.
 
