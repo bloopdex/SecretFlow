@@ -23,4 +23,5 @@
 | [017](017-readiness-and-metrics.md) | `/v1/ready` reflects the seal; `/v1/metrics` serves process counters (labels: status code, build version) to any valid token |
 | [020](020-oidc-token-exchange.md) | `POST /v1/auth/oidc`: a verified workload JWT buys a short-lived token of the identity a trust rule maps it to; `jti` replay refused (schema 8) |
 | [021](021-master-key-protection.md) | The master key as an encrypted systemd credential (TPM2 or host key) through a drop-in, no code change; no built-in KMS client until one can be tested for real |
+| [023](023-postgres-alternating-roles.md) | PostgreSQL credentials rotated through two alternating login roles, gated by adoption; provider `generate` and `retire` phases; no lease engine |
 | [022](022-external-audit-witness.md) | An optional audit witness in S3-compatible storage: one object per anchored head, deletes denied to the server by bucket policy; fails closed at startup, logged and counted while running |

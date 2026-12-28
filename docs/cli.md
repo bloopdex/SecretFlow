@@ -29,6 +29,8 @@ guardchange server check   [--data-dir D] [--anchor-file A | --witness-file W]  
 guardchange server anchor  [--data-dir D] (--anchor-file A | --witness-file W) [--reset --reason TEXT]   # record the audit head (ADR-015, ADR-022)
 guardchange server reseal  --reason TEXT [--data-dir D]     # accept reviewed authorization rows after a broken seal, audited
 guardchange server issue-token IDENTITY [--ttl-seconds N] [--data-dir D]   # offline recovery token, server stopped
+guardchange rotation run PATH [--value-from-provider] [--adopt-within-days N] -- PROVIDER...   # stage, apply, verify, promote (ADR-023: generate)
+guardchange rotation complete PATH [--force --reason TEXT] [-- PROVIDER...]   # revoke the old version; with a provider, then retire it at the target
 guardchange server rotate-master-key [--data-dir D] [--master-key-file OLD] --new-master-key-file NEW [--anchor-file A | --witness-file W]   # server stopped
 
 guardchange login [--url URL] [--profile NAME]              # token from GUARDCHANGE_TOKEN or stdin

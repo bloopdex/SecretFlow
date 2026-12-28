@@ -77,6 +77,26 @@ jobs:
       - run: cargo build --locked -p guardchange
       - run: sudo scripts/test-full-disk.sh target/debug/guardchange
 
+  # ADR-023 against a real PostgreSQL: two alternating login roles, gated by an agent's adoption.
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_PASSWORD: disposable-ci-only
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p guardchange
+      - run: scripts/test-postgres.sh target/debug/guardchange
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: disposable-ci-only
+          PGDATABASE: postgres
+
   # ADR-022 against real S3-compatible storage (SeaweedFS; MinIO no longer publishes images). The server's user may add
   # and read entries but a bucket policy denies it deletes.
   witness:
