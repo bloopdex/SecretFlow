@@ -52,7 +52,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # name:version of each published release; the name changed in 1.2.0 (ADR-014).
-          for r in secretflow:1.0.0 secretflow:1.1.0 guardchange:1.2.0 guardchange:1.3.0 guardchange:1.4.0 guardchange:1.5.0; do
+          for r in secretflow:1.0.0 secretflow:1.1.0 guardchange:1.2.0 guardchange:1.3.0 guardchange:1.4.0 guardchange:1.5.0 guardchange:1.6.0; do
             n="${r%%:*}"; v="${r#*:}"; a="$n-$v-x86_64-unknown-linux-gnu"
             d="$RUNNER_TEMP/v$v"; mkdir -p "$d"
             gh release download "v$v" -R "${{ github.repository }}" -D "$d" -p "$a.tar.gz" -p SHA256SUMS

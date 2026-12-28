@@ -5,6 +5,11 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.7.0 - 2026-12-28
+
+Rollback detection that survives a compromised host (evolution milestone M6). No schema change: a 1.6 binary still
+opens a 1.7 database. Anchor-file installations behave exactly as before.
+
 - Audit witness (ADR-022): `--witness-file` / `GUARDCHANGE_WITNESS_FILE`, an alternative to `--anchor-file` on
   `server run`, `anchor`, `check`, `check-config` and `rotate-master-key`. Each anchored audit head is a new object in
   S3-compatible storage. With a bucket policy that denies the server's credential deletes, a database rolled back
