@@ -126,3 +126,7 @@ under the stricter check (an event's `detail` must be stored exactly as GuardCha
 Repeated with the **published** 1.10.0 Windows binary (from the release archive, verified against `SHA256SUMS` and
 its attestation): 62 passed, 0 failed, no leak; it upgraded installations made by the published 1.0.0 and 1.9.0
 binaries.
+
+1.10.1 (packaging release): the release-candidate Windows binary (dry run 52355168297) and the **published** one
+(release run 52357582031, verified against `SHA256SUMS` and its attestation) each passed 62, failed 0, no leak, and
+upgraded an installation made by the published 1.10.0 binary.

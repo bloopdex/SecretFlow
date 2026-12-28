@@ -19,7 +19,7 @@ Versions are milestones, not promises: a major version is cut only at a real com
 | — | Post-1.0 security and stabilization | **DONE** 2026-12-27 — v1.1.0 (POST_1_0_STATUS.md) |
 | — | Evolution programme M1–M9 | **DONE** 2026-12-28 — v1.2.0 to v1.10.0 (EVOLUTION_STATUS.md); no major version, because nothing stable broke (D7) |
 
-**Lifecycle closed on 2026-12-28.** v1.10.0 is the final release; the project is in maintenance (MAINTENANCE.md). The
+**Lifecycle closed on 2026-12-28.** v1.10.1 (the 1.10.0 product, packaged for the registries) is the final release; the project is in maintenance (MAINTENANCE.md). The
 phase sections below are the historical Definitions of Done.
 
 ## Phase 3 — Foundation: Definition of Done

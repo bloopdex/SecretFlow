@@ -5,8 +5,8 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
 
 | Item | Value |
 |---|---|
-| Current release | **1.10.0** (annotated tag `v1.10.0` on `1678ecc`, release run 52329572148, Latest). Image `ghcr.io/bloopdex/guardchange:1.10.0` = `sha256:bbb4bf4c…abc4` (also `1.10`, `1`, `latest`); every release file and the image carry a verified build provenance attestation |
-| Lifecycle state | **CLOSED** (2026-12-28): the development programme is complete (phases 0–10, post-1.0, evolution M1–M9); v1.10.0 is the completed product baseline |
+| Current release | **1.10.1** (annotated tag `v1.10.1` on `424ff11`, release run 52357582031, Latest): a packaging release of the 1.10.0 code (D9). Image `ghcr.io/bloopdex/guardchange:1.10.1` = `sha256:b73a0bcd…e629` (also `1.10`, `1`, `latest`); every file and the image attested. **crates.io and npm: not yet published**: both registries refused the first upload on owner account settings (EVOLUTION_HANDOFF.md, items 1–3); the job re-runs without a new release |
+| Lifecycle state | **CLOSED** (2026-12-28): the development programme is complete (phases 0–10, post-1.0, evolution M1–M9); v1.10.1 (the 1.10.0 product, packaged for the registries) is the completed product baseline |
 | Operational state | **MAINTENANCE** (MAINTENANCE.md): fixes only; a new feature or architectural initiative needs a new, explicit owner authorization |
 | Current objective | none beyond maintenance (MAINTENANCE.md). The future opportunities in EVOLUTION_HANDOFF.md are optional, not unfinished work |
 | Last verified commit | `1678ecc` (main, the v1.10.0 tag): PR #31 CI (18 checks) and the release run green on Linux, Windows and macOS. Records commit `cb2ad27`: ci 52333173768 and codeql 52333173749 green. The closure commit follows it (EVOLUTION_CHANGELOG.md) |
@@ -112,10 +112,10 @@ tokens), supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
   250 to 252.
 - Deferred: a TypeScript SDK method for the OIDC exchange (no demand evidence yet). The `oidc_exchanges` replay
   marker is not sealed (documented limitation, ADR-020).
-- Publishing crates and the npm package: **not done** (D8, MAINTENANCE.md *Package distribution*). The v1.10.0 manifests
-  are marked unpublishable (`publish = false`, `"private": true`), so publishing would need a 1.10.1 packaging
-  release; no credentials were provisioned securely; the name is cleared for registries only. Owner decision. The
-  TypeScript SDK stays a release asset.
+- Registry publishing (D9): 1.10.1 is publishable and the release job is in place, but the first upload was refused
+  by both registries: crates.io needs a verified account email, npm needs a token that bypasses 2FA. Owner actions,
+  then `gh run rerun 52357582031 --failed` (EVOLUTION_HANDOFF.md). Rotate the two tokens pasted into the
+  conversation afterwards.
 - Not available on the development machine: Docker, WSL, cargo-fuzz, cargo-mutants (mutation checks by hand). The
   systemd and container tests run in CI only.
 

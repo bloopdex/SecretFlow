@@ -164,3 +164,15 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   publication not performed (D8). MAINTENANCE.md written; README status, limitations header and the `Cargo.toml`
   publishing notes corrected; the BloopLab SOT updated directly (version 2.0.1) and Logseq updated.
   **Lifecycle: CLOSED. Operational state: MAINTENANCE.**
+- **1.10.1 released** (D9, the owner's decision to publish to the registries): PR #32 (crates and SDK made
+  publishable, exact internal pins, a `registries` job using secrets of a `v*`-tag-only environment, a registry dry
+  run on manual runs) and PR #33 (npm read a relative tarball path as a GitHub shorthand, caught by the first dry run
+  52351636139). Local: `cargo publish --workspace --dry-run`, 113 Rust tests, SDK and package tests, cargo-deny. Dry
+  run 52355168297 green including the registry dry run; candidate files against `SHA256SUMS`, walkthrough 62/62 and
+  an upgrade from published 1.10.0. Tag `v1.10.1` (annotated, `424ff11`), release run 52357582031: GitHub release
+  (Latest) and image published; published files verified (`sha256sum -c`, independent hash `0959e21d…2dce` of the
+  Windows zip, attestations pinned to the tag), walkthrough 62/62 and an upgrade from 1.10.0 on the published binary;
+  `1.10.1`, `1.10`, `1` and `latest` resolve to `sha256:b73a0bcd…e629`. **Registries refused the upload**:
+  crates.io requires a verified account email; npm requires a token that bypasses 2FA (a direct publish of the
+  verified SDK file with the same token got the same 403). Nothing reached either registry. Owner actions recorded in
+  EVOLUTION_HANDOFF.md; the failed job re-runs once they are done.

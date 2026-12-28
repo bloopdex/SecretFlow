@@ -4,7 +4,7 @@ GuardChange (formerly SecretFlow) is finished. This file states how it is mainta
 
 | | |
 |---|---|
-| **Product baseline** | **v1.10.0**, the completed product: https://github.com/bloopdex/guardchange/releases/tag/v1.10.0 (annotated tag on `1678ecc`) |
+| **Product baseline** | **v1.10.1**, the completed product (the 1.10.0 code, packaged for the registries): https://github.com/bloopdex/guardchange/releases/tag/v1.10.1 (annotated tag on `424ff11`) |
 | **Lifecycle state** | **CLOSED** (2026-12-28): the development programme (phases 0–10, post-1.0, evolution M1–M9) delivered every objective. No feature development is under way |
 | **Operational state** | **MAINTENANCE**: the repository and the released product are supported through the controlled work below |
 | **Owner** | GitHub account `bloopdex` (sole maintainer) |
@@ -96,9 +96,12 @@ binaries, not only the test suite.
 |---|---|---|
 | GitHub Releases | archives for Linux, Windows and macOS, `guardchange-client-X.Y.Z.tgz`, `SHA256SUMS`, each attested | `release.yml`, on the tag |
 | GHCR | `ghcr.io/bloopdex/guardchange`, attested | `release.yml`, on the tag |
-| crates.io | `guardchange` (server and CLI, `cargo install guardchange --locked`), `guardchange-client`, `guardchange-core` (internal, pinned exactly) | `release.yml` job `registries`, after the GitHub release |
-| npm | `guardchange-client`: the attested release file, byte for byte | the same job |
+| crates.io (pending: see below) | `guardchange` (server and CLI, `cargo install guardchange --locked`), `guardchange-client`, `guardchange-core` (internal, pinned exactly) | `release.yml` job `registries`, after the GitHub release |
+| npm (pending: see below) | `guardchange-client`: the attested release file, byte for byte | the same job |
 
+- **State on 2026-12-28:** the 1.10.1 upload was refused by both registries (crates.io: the account email is not
+  verified; npm: the token cannot bypass 2FA). After the owner fixes both (EVOLUTION_HANDOFF.md), re-run the failed
+  job: `gh run rerun 52357582031 --failed`.
 - **Registry ownership:** the npm and crates.io accounts belong to the owner (`bloopdex`). Published versions are
   permanent: crates.io allows only a yank, and npm allows unpublishing only within 72 hours. Never re-use a version
   number.

@@ -5,7 +5,7 @@ applications, like other secret managers do. What it adds is the **consumer regi
 fetched or acknowledged which version of each secret. A rotation does not revoke the old credential until every
 registered consumer has moved to the new one, unless an operator forces it with a recorded reason.
 
-> **Status: 1.10.0 is the final release.** Development is closed and the project is in maintenance: see
+> **Status: 1.10.1 is the final release** (the 1.10.0 product, packaged for crates.io and npm). Development is closed and the project is in maintenance: see
 > [MAINTENANCE.md](MAINTENANCE.md). GuardChange was called SecretFlow until 1.2.0 (ADR-014); existing installations,
 > variables and the `secretflow` command keep working: see [CHANGELOG.md](CHANGELOG.md) and docs/operations.md
 > (Upgrades). From 1.0.0 the API, CLI, storage format and SDKs follow [docs/compatibility.md](docs/compatibility.md).
@@ -68,7 +68,8 @@ A modular monolith with all the rules in `guardchange-core`. Details:
 ## Installation
 
 Release archives are on [GitHub Releases](https://github.com/bloopdex/guardchange/releases), the image is
-`ghcr.io/bloopdex/guardchange`, and the crate is on crates.io (Rust ≥ 1.89):
+`ghcr.io/bloopdex/guardchange`, and from 1.10.1 the crate goes to crates.io (Rust ≥ 1.89; first upload pending, see
+EVOLUTION_STATUS.md):
 
 ```bash
 cargo install guardchange --locked

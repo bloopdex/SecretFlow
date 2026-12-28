@@ -100,3 +100,13 @@ unfinished work. Registry publication was requested at the closure but not perfo
 pasted into a conversation, which exposes them, and none was provisioned through the environment or a credential
 manager. Publishing therefore waits for the owner, as a packaging-only 1.10.1 with trusted publishing. `main` now
 requires the 17 CI checks; repository admins may bypass, so record commits can still be pushed directly.
+
+## D9 (2026-12-28): publish to crates.io and npm, as the packaging release 1.10.1
+
+The owner decided to publish under the GuardChange name and to keep the registry tokens in GitHub. 1.10.1 changes
+packaging only: `publish = false` and `private: true` removed, exact `=X.Y.Z` pins between the crates (so
+`guardchange-core` stays internal with no semver promise), and a `registries` job in `release.yml`. The tokens are
+secrets (not variables, which are readable) of the `registries` environment, which only `v*` tag runs can use; the
+job holds no GitHub write or signing permission and uploads the attested SDK file byte for byte. This supersedes
+D8's "no registry publication". The tokens were pasted into a conversation, so they are to be rotated once
+publishing works (EVOLUTION_HANDOFF.md).

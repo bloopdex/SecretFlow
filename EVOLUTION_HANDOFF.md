@@ -3,16 +3,18 @@
 The final completion handoff, written on 2026-12-28 at the end of the evolution programme (M1–M9), updated at the
 formal closure the same day. It supersedes
 docs/project/HANDOFF.md (the post-1.0 handoff). Evidence for every statement: EVOLUTION_STATUS.md and
-EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D8) and docs/adr/ (001–025).
+EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D9) and docs/adr/ (001–025).
 
 ## Status
 
-- **Version:** 1.10.0, released 2026-12-28 and marked Latest: https://github.com/bloopdex/guardchange/releases/tag/v1.10.0.
-  It is an annotated tag on `1678ecc`.
+- **Version:** 1.10.1, released 2026-12-28 and marked Latest: https://github.com/bloopdex/guardchange/releases/tag/v1.10.1.
+  It is an annotated tag on `424ff11`, a packaging release: the code is 1.10.0's, and the crates and SDK are
+  publishable (D9). The crates.io and npm upload is still pending: both registries refused the first upload on account
+  settings only the owner can change (*Decisions only the maintainer can make*, items 1–3).
   - The archives for Linux, Windows and macOS, the TypeScript SDK package and `SHA256SUMS` were each verified.
   - Each file has a build provenance attestation, verified pinned to the tag.
-  - The image `ghcr.io/bloopdex/guardchange:1.10.0` is attested too.
-- **v1.10.0 is the completed product baseline.**
+  - The image `ghcr.io/bloopdex/guardchange:1.10.1` (= `1.10`, `1`, `latest`) is attested too.
+- **v1.10.1 is the completed product baseline** (the 1.10.0 product, packaged for the registries).
 - **Lifecycle state: CLOSED** (2026-12-28). **Operational state: MAINTENANCE**, under MAINTENANCE.md: what
   maintenance covers, versioning, security response, release process and repository safeguards. No milestone is open,
   no required work is unfinished, and no feature development is under way. A new feature or architectural initiative
@@ -38,6 +40,7 @@ EVOLUTION_CHANGELOG.md. Decisions: EVOLUTION_DECISIONS.md (D1–D8) and docs/adr
 | 1.8.0 | `21bdf18` | PostgreSQL rotation through two alternating roles (ADR-023) |
 | 1.9.0 | `17f587f` | Access review and policy simulation (ADR-024) |
 | 1.10.0 | `1678ecc` | Maturity release: provenance, an installable SDK, the compatibility contract, a full security review (ADR-025) |
+| 1.10.1 | `424ff11` | Packaging release: crates and SDK made publishable, registry publishing in the release workflow (D9) |
 
 ## Maintenance
 
@@ -67,20 +70,27 @@ The policy is MAINTENANCE.md. The release checklist:
 
 ## Decisions only the maintainer can make
 
-1. **Revoke the exposed registry tokens.** An npm token and a crates.io token were pasted into the closure
-   conversation on 2026-12-28. They were not used, and their revocation could not be verified from here. Revoke
-   both in the registry account settings.
-2. **Registry publishing** (crates.io, npm). Not done (D8): the v1.10.0 manifests are marked unpublishable, so
-   publishing needs a packaging-only 1.10.1 release. The procedure, with trusted publishing instead of long-lived
-   tokens, is in MAINTENANCE.md (*Package distribution*). Until then the TypeScript SDK is installed from the
-   release URL (docs/sdk.md).
-3. **Trademark and domain clearance for "GuardChange".** Only registries, GitHub and web search were checked
+1. **crates.io: verify the account's email address** at https://crates.io/settings/profile. The 1.10.1 release run
+   (52357582031) was refused: "A verified email address is required to publish crates to crates.io."
+2. **npm: a token that can publish.** npm refused the stored token: "Two-factor authentication or granular access
+   token with bypass 2fa enabled is required." Create a granular access token with read and write access to all
+   packages (the package does not exist yet) and "bypass two-factor authentication" enabled. Store it yourself, without
+   pasting it anywhere: `gh secret set NPM_TOKEN --env registries -R bloopdex/guardchange` (it prompts for the value).
+3. **Then re-run the publish job:** `gh run rerun 52357582031 --failed -R bloopdex/guardchange`. It publishes the
+   three crates and the attested SDK file, skipping anything already published. Check the registry pages afterwards
+   (MAINTENANCE.md, *After publishing*). Until then, install from the release (docs/sdk.md).
+4. **Rotate the tokens pasted into the conversation.** On 2026-12-28 an npm token and a crates.io token were
+   pasted into the conversation and, at the owner's request, stored as secrets of the `registries` environment.
+   Text in a conversation is exposed: once publishing works, revoke both and store fresh ones with
+   `gh secret set ... --env registries`. Trusted publishing (GitHub OIDC) would remove stored tokens altogether.
+5. **Trademark and domain clearance for "GuardChange".** Only registries, GitHub and web search were checked
    (docs/project/naming.md). A trademark register search, or legal advice, needs a person with that authority.
-4. **Optional: secret-scanning extras.** Non-provider patterns and validity checks need GitHub Secret Protection;
+6. **Optional: secret-scanning extras.** Non-provider patterns and validity checks need GitHub Secret Protection;
    the API ignored the request to enable them.
 
-Done at the closure (2026-12-28): the BloopLab SOT was updated directly with the owner's authorization, and `main`
-now requires the 17 CI checks (ruleset "main: CI must pass", admin bypass for record commits).
+Done at the closure (2026-12-28): the BloopLab SOT was updated directly with the owner's authorization; `main` now
+requires the 17 CI checks (ruleset "main: CI must pass", admin bypass for record commits); 1.10.1 released on GitHub
+and GHCR; the registry tokens stored in the `registries` environment (only `v*` tags can use it).
 
 ## Known limitations
 

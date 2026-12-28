@@ -1,7 +1,8 @@
 # SDKs
 
 Both clients wrap the HTTP API (docs/api.md), refuse to send a token over plain HTTP to a non-loopback host, and
-expose the server's stable error codes. Both are on package registries from 1.10.1 (D9): crates.io and npm.
+expose the server's stable error codes. From 1.10.1 the release workflow publishes both to crates.io and npm (D9); until the first upload is done
+(EVOLUTION_STATUS.md), install from a release as shown below.
 
 ## Rust: `crates/guardchange-client`
 
