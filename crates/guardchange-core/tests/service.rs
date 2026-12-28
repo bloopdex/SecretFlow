@@ -1617,3 +1617,132 @@ fn an_anchor_detects_rollback_truncation_and_rewrites() {
     a.format = "something-else".into();
     assert_eq!(e.svc.check_anchor(&a, true).unwrap_err().code, "invalid_request");
 }
+
+/// ADR-016. The lifecycle rows are sealed with the authorization rows: what is served, and when an old version may be
+/// revoked, cannot be changed by a database writer either. A fetch that only refreshes timestamps does not re-seal.
+#[test]
+fn a_database_writer_cannot_change_lifecycle_state() {
+    let mut e = Env::new();
+    e.create("app/db", VALUE);
+    e.create("app/other", VALUE);
+    let app = e.identity("app", IdentityKind::Service, &[(&[Action::Read], "app/**", None)]);
+    let token = e.svc.create_token(&e.admin, "app", None, "app").unwrap().token;
+    e.svc.register_consumer(&e.admin, "app/db", "app").unwrap();
+    e.svc.fetch_value(&app, "app/db", None).unwrap();
+    e.rotate_to("app/db", "second-value"); // adopting: app has not fetched version 2
+    let raw = rusqlite::Connection::open(&e.db).unwrap();
+    let get = |q: &str| -> String { raw.query_row(q, [], |r| r.get(0)).unwrap() };
+    let (v1_state, owner, key_id) = (
+        get("SELECT state FROM versions WHERE path = 'app/db' AND number = 1"),
+        get("SELECT owner FROM secrets WHERE path = 'app/db'"),
+        get("SELECT key_id FROM versions WHERE path = 'app/db' AND number = 2"),
+    );
+    raw.execute_batch("CREATE TEMP TABLE c AS SELECT * FROM consumers; CREATE TEMP TABLE r AS SELECT * FROM rotations")
+        .unwrap();
+    for (edit, undo) in [
+        // Faked adoption evidence would let the rotation complete and revoke the version app still uses.
+        (
+            "UPDATE consumers SET last_fetched_version = 2".to_owned(),
+            "UPDATE consumers SET last_fetched_version = 1".to_owned(),
+        ),
+        (
+            "UPDATE consumers SET explicit = 0".into(),
+            "UPDATE consumers SET explicit = 1".into(),
+        ),
+        (
+            "DELETE FROM consumers".into(),
+            "INSERT INTO consumers SELECT * FROM temp.c".into(),
+        ),
+        (
+            "UPDATE rotations SET state = 'adopted'".into(),
+            "UPDATE rotations SET state = 'adopting'".into(),
+        ),
+        (
+            "UPDATE versions SET state = 'revoked' WHERE number = 1 AND path = 'app/db'".into(),
+            format!("UPDATE versions SET state = '{v1_state}' WHERE number = 1 AND path = 'app/db'"),
+        ),
+        (
+            "UPDATE versions SET key_id = 'x' WHERE number = 2 AND path = 'app/db'".into(),
+            format!("UPDATE versions SET key_id = '{key_id}' WHERE number = 2 AND path = 'app/db'"),
+        ),
+        (
+            "UPDATE secrets SET state = 'revoked' WHERE path = 'app/db'".into(),
+            "UPDATE secrets SET state = 'active' WHERE path = 'app/db'".into(),
+        ),
+        (
+            "UPDATE secrets SET owner = 'mallory' WHERE path = 'app/db'".into(),
+            format!("UPDATE secrets SET owner = '{owner}' WHERE path = 'app/db'"),
+        ),
+        (
+            "UPDATE secrets SET max_age_days = 3650 WHERE path = 'app/db'".into(),
+            "UPDATE secrets SET max_age_days = 30 WHERE path = 'app/db'".into(),
+        ),
+        (
+            "UPDATE consumers SET last_acked_version = 2".into(),
+            "UPDATE consumers SET last_acked_version = NULL".into(),
+        ),
+        (
+            "INSERT INTO consumers (path, identity, explicit) VALUES ('app/other', 'app', 1)".into(),
+            "DELETE FROM consumers WHERE path = 'app/other'".into(),
+        ),
+        (
+            "UPDATE rotations SET adopt_by = 1".into(),
+            "UPDATE rotations SET adopt_by = (SELECT adopt_by FROM temp.r)".into(),
+        ),
+        (
+            "UPDATE rotations SET forced = 1".into(),
+            "UPDATE rotations SET forced = 0".into(),
+        ),
+        (
+            "UPDATE rotations SET to_version = 1".into(),
+            "UPDATE rotations SET to_version = 2".into(),
+        ),
+    ] {
+        raw.execute_batch(&edit).unwrap();
+        assert_eq!(
+            e.svc.authenticate(&token).err().map(|x| x.code),
+            Some("authz_tampered"),
+            "{edit}"
+        );
+        raw.execute_batch(&undo).unwrap();
+        assert!(e.svc.authenticate(&token).is_ok(), "after undoing: {edit}");
+    }
+
+    let seals = || -> i64 {
+        raw.query_row("SELECT COUNT(*) FROM audit WHERE action = 'authz.sealed'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let n = seals();
+    e.svc.fetch_value(&app, "app/db", None).unwrap();
+    assert_eq!(seals(), n + 1, "new evidence (and the rotation it completes) is sealed");
+    e.svc.fetch_value(&app, "app/db", None).unwrap();
+    assert_eq!(seals(), n + 1, "a repeated fetch only refreshes timestamps");
+
+    // Every lifecycle operation re-seals what it changed: a fresh open finds the seal intact.
+    e.svc.acknowledge(&app, "app/db", 2).unwrap();
+    e.svc
+        .complete_rotation(&e.admin, "app/db", false, "all adopted")
+        .unwrap();
+    e.svc
+        .rotate(
+            &e.admin,
+            "app/db",
+            RotateRequest {
+                value: NewValue {
+                    value: Some("third-value".into()),
+                    generate_length: None,
+                },
+                reason: "staged".into(),
+                stage_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    e.svc.cancel_rotation(&e.admin, "app/db", "not needed").unwrap();
+    e.svc.revoke_secret(&e.admin, "app/other", "decommissioned").unwrap();
+    e.svc.sweep_deadlines().unwrap();
+    let reopened = Service::open(&e.db, e.keyring()).unwrap();
+    assert_eq!(reopened.authz_problem().unwrap(), None);
+}

@@ -272,8 +272,10 @@ impl Service {
             "system.init",
             admin,
             "ok",
-            // `authz_sealed`: this database never existed without a seal, so it can never be taken for a 1.0 upgrade.
-            json!({"admin": admin, "token": token.id, "tokens_sealed": true, "authz_sealed": true}),
+            // `authz_sealed`, `lifecycle_sealed`: this database never existed without those seals, so it can never be
+            // taken for a 1.0 or a 1.2 upgrade (ADR-012, ADR-016).
+            json!({"admin": admin, "token": token.id, "tokens_sealed": true, "authz_sealed": true,
+                   "lifecycle_sealed": true}),
         )?;
         commit(tx, &svc.keys, now)?;
         Ok((svc, token))
@@ -297,10 +299,17 @@ impl Service {
         }
         conn.execute_batch(AUTHZ_DIRTY)?;
         // The migration and the one-time upgrade seal commit together: an interrupted upgrade leaves the old schema.
-        let tx = conn.transaction()?;
+        // IMMEDIATE: two processes opening the same old database do not both read the old schema and then collide.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let prior = store::migrate_in(&tx)?;
         if prior < 6 {
             upgrade_seal(&tx, &keys, prior)?;
+        } else if prior == 6 && !born_with(&tx, "lifecycle_sealed")? && seal_problem(&tx, &keys, true)?.is_none() {
+            // ADR-016: an intact schema-6 seal is extended to the lifecycle rows as they are. A broken one is not:
+            // it stays broken, for `server check` to report and an operator to restore or re-seal. Nor is a database
+            // born with the lifecycle seal and made to look like schema 6 (truncated back to an old seal, its
+            // `user_version` rewritten): that would seal whatever lifecycle rows a file writer left.
+            seal_authz(&tx, &keys, now(), json!({"lifecycle": true, "from_schema": 6}))?;
         }
         tx.commit()?;
         conn.execute_batch(&authz_triggers())?;
@@ -325,9 +334,10 @@ impl Service {
         authz_problem(&self.conn, &self.keys)
     }
 
-    /// Offline recovery after `authz_problem` reported tampering: accepts the current authorization rows as they are
-    /// and seals them, audited with the operator's reason. Review identities, grants and tokens first, or restore a
-    /// backup instead. Token rows that fail their own MAC stay refused.
+    /// Offline recovery after `authz_problem` reported tampering: accepts the current sealed rows as they are and seals
+    /// them, audited with the operator's reason. Review identities, grants, tokens, approvals, and the lifecycle state
+    /// (version states, consumers and their adoption evidence, rotations) first, or restore a backup instead. Token
+    /// rows that fail their own MAC stay refused.
     pub fn reseal_authz(&mut self, reason: &str) -> Result<()> {
         require_reason(reason)?;
         if let Some(p) = schema_problem(&self.conn)? {
@@ -2076,9 +2086,8 @@ fn seal_tokens(conn: &Connection, keys: &Keyring, only: Option<i64>, check: bool
 
 // ----- authorization seal (ADR-012) ---------------------------------------------------------------------------
 
-/// The rows that decide who may do what. Sealed together, so a database writer without the master key can neither
-/// change one nor put back an older copy of one (that would need the newer seal's audit event removed too).
-const AUTHZ_ROWS: &[&str] = &[
+/// The rows sealed up to schema 6 (ADR-012): who may do what. Kept to verify a seal written before the upgrade.
+const AUTHZ_ROWS_V1: &[&str] = &[
     "SELECT 'identity', name, kind, disabled FROM identities ORDER BY name",
     "SELECT 'grant', id, identity, actions, path, environment, expires_at FROM grants ORDER BY id",
     "SELECT 'token', id, identity, digest, expires_at, revoked, parent FROM tokens ORDER BY id",
@@ -2086,6 +2095,25 @@ const AUTHZ_ROWS: &[&str] = &[
      FROM approvals ORDER BY id",
     // Grants are scoped by environment, and protection gates approvals: both are authorization data.
     "SELECT 'secret', path, environment, approval_required FROM secrets ORDER BY path",
+];
+
+/// The rows sealed from schema 7 (ADR-016): the authorization rows, and the lifecycle state that decides what is
+/// served and when an old version may be revoked. Sealed together, so a database writer without the master key can
+/// neither change one nor put back an older copy of one (that would need the newer seal's audit event removed too).
+/// Not sealed: timestamps and descriptions, and version columns stored after the value (reading them would walk the
+/// value's overflow pages on every seal); values themselves are bound to their path and version by AEAD.
+const AUTHZ_ROWS: &[&str] = &[
+    "SELECT 'identity', name, kind, disabled FROM identities ORDER BY name",
+    "SELECT 'grant', id, identity, actions, path, environment, expires_at FROM grants ORDER BY id",
+    "SELECT 'token', id, identity, digest, expires_at, revoked, parent FROM tokens ORDER BY id",
+    "SELECT 'approval', id, path, operation, version, reason, requested_by, state, expires_at, decided_by, rotation_id
+     FROM approvals ORDER BY id",
+    "SELECT 'secret', path, environment, approval_required, state, owner, max_age_days FROM secrets ORDER BY path",
+    "SELECT 'version', path, number, state, key_id FROM versions ORDER BY path, number",
+    "SELECT 'consumer', path, identity, explicit, last_fetched_version, last_acked_version FROM consumers
+     ORDER BY path, identity",
+    "SELECT 'rotation', id, path, from_version, to_version, state, reason, initiated_by, idempotency_key, forced,
+     adopt_by, deadline_reported_at FROM rotations ORDER BY id",
 ];
 
 const AUTHZ_DIRTY: &str = "CREATE TEMP TABLE authz_dirty (x INTEGER PRIMARY KEY);";
@@ -2100,19 +2128,35 @@ fn authz_triggers() -> String {
             sql += &format!("CREATE TEMP TRIGGER authz_{table}_{event} AFTER {event} ON main.{table} {flag}");
         }
     }
-    sql += &format!("CREATE TEMP TRIGGER authz_secrets_i AFTER INSERT ON main.secrets {flag}");
+    // Lifecycle rows change at rotation pace, so any change re-seals.
+    for table in ["secrets", "versions", "rotations"] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            sql += &format!("CREATE TEMP TRIGGER authz_{table}_{event} AFTER {event} ON main.{table} {flag}");
+        }
+    }
+    // Every fetch updates its consumer row's timestamp: only a change of the sealed evidence re-seals.
+    sql += &format!("CREATE TEMP TRIGGER authz_consumers_INSERT AFTER INSERT ON main.consumers {flag}");
+    sql += &format!("CREATE TEMP TRIGGER authz_consumers_DELETE AFTER DELETE ON main.consumers {flag}");
     sql += &format!(
-        "CREATE TEMP TRIGGER authz_secrets_u AFTER UPDATE OF environment, approval_required ON main.secrets {flag}"
+        "CREATE TEMP TRIGGER authz_consumers_UPDATE AFTER UPDATE ON main.consumers WHEN OLD.path IS NOT NEW.path
+         OR OLD.identity IS NOT NEW.identity OR OLD.explicit IS NOT NEW.explicit
+         OR OLD.last_fetched_version IS NOT NEW.last_fetched_version
+         OR OLD.last_acked_version IS NOT NEW.last_acked_version {flag}"
     );
-    sql += &format!("CREATE TEMP TRIGGER authz_secrets_d AFTER DELETE ON main.secrets {flag}");
     sql
 }
 
 /// The canonical text the seal covers: a version line, the seal's audit sequence number, then one JSON array per row.
-fn authz_state(conn: &Connection, seq: i64) -> Result<String> {
+/// `v1`: the text a schema-6 seal covered (ADR-012), only to verify it once at the upgrade.
+fn authz_state(conn: &Connection, seq: i64, v1: bool) -> Result<String> {
     use rusqlite::types::ValueRef;
-    let mut out = format!("secretflow/authz/v1\n{seq}\n");
-    for sql in AUTHZ_ROWS {
+    let (version, rows) = if v1 {
+        ("secretflow/authz/v1", AUTHZ_ROWS_V1)
+    } else {
+        ("secretflow/authz/v2", AUTHZ_ROWS)
+    };
+    let mut out = format!("{version}\n{seq}\n");
+    for sql in rows {
         let mut st = conn.prepare_cached(sql)?;
         let n = st.column_count();
         let mut rows = st.query([])?;
@@ -2142,7 +2186,7 @@ fn authz_state(conn: &Connection, seq: i64) -> Result<String> {
 /// the MAC, and the seal row pointing at that event.
 fn seal_authz(tx: &Connection, keys: &Keyring, now: Timestamp, mut detail: Value) -> Result<()> {
     let seq = audit::head_seq(tx)? + 1;
-    let mac = keys.authz_mac(&authz_state(tx, seq)?);
+    let mac = keys.authz_mac(&authz_state(tx, seq, false)?);
     detail["seal"] = crypto::hex(&mac).into();
     if audit::append(tx, keys, now, "system", "authz.sealed", "-", "ok", detail)? != seq {
         return Err(Error::internal("the audit sequence moved while sealing"));
@@ -2157,6 +2201,10 @@ fn seal_authz(tx: &Connection, keys: &Keyring, now: Timestamp, mut detail: Value
 }
 
 fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static str>> {
+    seal_problem(conn, keys, false)
+}
+
+fn seal_problem(conn: &Connection, keys: &Keyring, v1: bool) -> Result<Option<&'static str>> {
     if let Some(p) = schema_problem(conn)? {
         return Ok(Some(p));
     }
@@ -2168,9 +2216,10 @@ fn authz_problem(conn: &Connection, keys: &Keyring) -> Result<Option<&'static st
     let Some((seq, mac)) = seal else {
         return Ok(Some("the authorization seal is missing"));
     };
-    if !keys.authz_mac_matches(&authz_state(conn, seq)?, &mac) {
+    if !keys.authz_mac_matches(&authz_state(conn, seq, v1)?, &mac) {
         return Ok(Some(
-            "identities, grants, tokens, approvals or secret protection were changed outside GuardChange",
+            "identities, grants, tokens, approvals, secrets, versions, consumers or rotations were changed outside \
+             GuardChange",
         ));
     }
     let event: Option<(String, Option<String>)> = conn
@@ -2223,7 +2272,7 @@ fn check_authz(conn: &Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Res
         Err(Error::new(
             Kind::Integrity,
             "authz_tampered",
-            "the authorization state failed its integrity check; restore a backup, or review it and re-seal \
+            "the authorization or lifecycle state failed its integrity check; restore a backup, or review it and re-seal \
              (`guardchange server check`, docs/operations.md)",
         ))
     }
@@ -2302,6 +2351,20 @@ fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
         )?;
     }
     seal_authz(tx, keys, now(), json!({"initial": true, "from_schema": prior}))
+}
+
+/// Whether the database's first event, `system.init`, says it was created with this seal (`authz_sealed`,
+/// `lifecycle_sealed`). A file writer can rewrite `user_version` and the tail of the log, but not the first event.
+fn born_with(conn: &Connection, marker: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT json_extract(detail, '$.' || ?1) = 1 FROM audit WHERE seq = 1 AND action = 'system.init'",
+            [marker],
+            |r| r.get::<_, Option<bool>>(0),
+        )
+        .optional()?
+        .flatten()
+        .unwrap_or(false))
 }
 
 /// The schema a database at this version must have: computed once by migrating an empty in-memory database.
@@ -2467,5 +2530,171 @@ fn validate_max_age(d: Option<i64>) -> Result<()> {
     match d {
         Some(d) if !(1..=3650).contains(&d) => Err(Error::invalid("max age must be 1-3650 days")),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::MasterKey;
+
+    fn installation() -> (tempfile::TempDir, std::path::PathBuf, MasterKey, Service, Principal) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("x.db");
+        let mk = MasterKey::generate();
+        let (mut svc, tok) = Service::init(&db, Keyring::new(&mk, &[]), "root").unwrap();
+        let admin = svc.authenticate(&tok.token).unwrap();
+        svc.create_identity(&admin, "app", IdentityKind::Service).unwrap();
+        let new = |v: &str| NewValue {
+            value: Some(v.into()),
+            generate_length: None,
+        };
+        svc.create_secret(
+            &admin,
+            CreateSecret {
+                path: "a/b".into(),
+                environment: "production".into(),
+                description: String::new(),
+                max_age_days: None,
+                value: new("v1"),
+            },
+        )
+        .unwrap();
+        svc.register_consumer(&admin, "a/b", "app").unwrap();
+        let req = RotateRequest {
+            value: new("v2"),
+            reason: "r".into(),
+            ..Default::default()
+        };
+        svc.rotate(&admin, "a/b", req).unwrap();
+        (dir, db, mk, svc, admin)
+    }
+
+    /// Whatever this connection changes in any sealed table is re-sealed at commit, even a change that touches no
+    /// other table: a fresh open finds the seal intact. A consumer's timestamp alone does not re-seal.
+    #[test]
+    fn every_sealed_table_is_resealed_by_its_own_change() {
+        for sql in [
+            "UPDATE identities SET disabled = 1 WHERE name = 'app'",
+            "UPDATE grants SET expires_at = 1",
+            "UPDATE tokens SET expires_at = 1",
+            "UPDATE secrets SET owner = 'someone'",
+            "INSERT INTO secrets (path, environment, description, owner, state, created_at, updated_at)
+             VALUES ('c/d', 'production', '', 'root', 'active', 0, 0)",
+            "UPDATE versions SET state = 'revoked' WHERE number = 1",
+            "INSERT INTO versions SELECT path, number + 10, 'revoked', key_id, dek, value, created_by, created_at,
+             expires_at FROM versions WHERE number = 1",
+            "UPDATE consumers SET last_acked_version = 2",
+            "INSERT INTO consumers (path, identity, explicit, last_fetched_version) VALUES ('a/b', 'app', 0, 2)
+             ON CONFLICT (path, identity) DO UPDATE SET last_fetched_version = excluded.last_fetched_version",
+            "DELETE FROM consumers",
+            "UPDATE rotations SET reason = 'other'",
+            "INSERT INTO rotations (path, to_version, state, reason, initiated_by, created_at, updated_at)
+             VALUES ('a/b', 1, 'cancelled', 'x', 'root', 0, 0)",
+        ] {
+            let (_dir, db, mk, mut svc, _) = installation();
+            let tx = begin(&mut svc.conn, &svc.keys, &mut svc.authz).unwrap();
+            tx.execute_batch(sql).unwrap();
+            commit(tx, &svc.keys, 0).unwrap();
+            let fresh = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
+            assert_eq!(fresh.authz_problem().unwrap(), None, "{sql}");
+        }
+        let (_dir, _, _, mut svc, _) = installation();
+        let seals = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM audit WHERE action = 'authz.sealed'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let before = seals(&svc.conn);
+        let tx = begin(&mut svc.conn, &svc.keys, &mut svc.authz).unwrap();
+        tx.execute_batch("UPDATE consumers SET last_fetched_at = 5, last_acked_at = 5")
+            .unwrap();
+        commit(tx, &svc.keys, 0).unwrap();
+        assert_eq!(seals(&svc.conn), before, "timestamps are not sealed");
+    }
+
+    /// The same events chained again with the key, without the birth marker: a database created by 1.2.
+    fn born_before_lifecycle_seal(svc: &mut Service) {
+        let tx = svc.conn.transaction().unwrap();
+        let events: Vec<(i64, String, String, String, String, String)> = {
+            let mut st = tx
+                .prepare("SELECT at, actor, action, target, outcome, detail FROM audit ORDER BY seq")
+                .unwrap();
+            st.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        tx.execute("DELETE FROM audit", []).unwrap();
+        for (i, (at, actor, action, target, outcome, detail)) in events.into_iter().enumerate() {
+            let mut d: Value = serde_json::from_str(&detail).unwrap();
+            if i == 0 {
+                d.as_object_mut().unwrap().remove("lifecycle_sealed");
+            }
+            audit::append(&tx, &svc.keys, at, &actor, &action, &target, &outcome, d).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// What 1.2 left: the newest seal over the v1 rows, at schema 6.
+    fn sealed_as_schema_6(svc: &mut Service) {
+        let tx = svc.conn.transaction().unwrap();
+        let seq = audit::head_seq(&tx).unwrap() + 1;
+        let mac = svc.keys.authz_mac(&authz_state(&tx, seq, true).unwrap());
+        let detail = json!({"seal": crypto::hex(&mac)});
+        audit::append(&tx, &svc.keys, 0, "system", "authz.sealed", "-", "ok", detail).unwrap();
+        tx.execute("UPDATE authz_seal SET seq = ?1, mac = ?2", params![seq, mac])
+            .unwrap();
+        tx.pragma_update(None, "user_version", 6).unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// ADR-016 upgrade: a schema-6 database is sealed over the lifecycle rows too when it is opened, only if its
+    /// schema-6 seal holds and it was not created with the lifecycle seal. The last case is a file writer's attempt
+    /// to have rows they edited sealed: a 1.3 database truncated back to an old seal, `user_version` set to 6.
+    #[test]
+    fn a_schema_6_seal_is_extended_only_when_intact_and_genuine() {
+        for (born_in_1_2, tampered, extended) in [(true, false, true), (true, true, false), (false, false, false)] {
+            let (_dir, db, mk, mut svc, _) = installation();
+            if born_in_1_2 {
+                born_before_lifecycle_seal(&mut svc);
+            }
+            sealed_as_schema_6(&mut svc);
+            drop(svc);
+            let raw = Connection::open(&db).unwrap();
+            if tampered {
+                raw.execute_batch("UPDATE identities SET kind = 'user' WHERE name = 'app'")
+                    .unwrap();
+            }
+            let svc = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
+            let case = format!("born in 1.2: {born_in_1_2}, tampered: {tampered}");
+            assert_eq!(
+                store::schema_version(&svc.conn).unwrap(),
+                store::SCHEMA_VERSION,
+                "{case}"
+            );
+            assert_eq!(svc.authz_problem().unwrap().is_none(), extended, "{case}");
+            let lifecycle: i64 = raw
+                .query_row(
+                    "SELECT COUNT(*) FROM audit WHERE json_extract(detail, '$.lifecycle') = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(lifecycle == 1, extended, "{case}");
+        }
+
+        // Only `user_version` rewritten on a database sealed over every row: nothing is re-sealed, and its seal holds.
+        let (_dir, db, mk, svc, _) = installation();
+        drop(svc);
+        Connection::open(&db)
+            .unwrap()
+            .pragma_update(None, "user_version", 6)
+            .unwrap();
+        let svc = Service::open(&db, Keyring::new(&mk, &[])).unwrap();
+        assert_eq!(svc.authz_problem().unwrap(), None);
     }
 }

@@ -12,6 +12,12 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
   `server check` and `server rotate-master-key` take it too. A deliberate restore is accepted with `server anchor
   --reset --reason`, audited as `system.anchor_reset`.
 
+### Changed
+
+- The authorization seal also covers the lifecycle state: secret state, version states, consumers and their
+  adoption evidence, and rotations (ADR-016). A database writer can no longer fake adoption to trigger a revocation
+  or un-revoke a version. Schema 7; the upgrade re-seals once if the existing seal verifies.
+
 ### Fixed
 
 - The refusal message of `server run` on a broken authorization seal contained a run of spaces.
