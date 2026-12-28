@@ -892,3 +892,168 @@ fn a_backup_is_verified_without_being_changed() {
     assert!(!verify(&dir.path().join("missing.db"), &[]).0);
     assert_eq!(leftovers(), temps, "a temporary copy was left behind after a failure");
 }
+
+/// ADR-018: `server check-config` reports what `run` would refuse and what is unsafe, exits 1 on a failure and 0 on
+/// warnings alone, never prints key material, and changes nothing.
+#[test]
+fn check_config_reports_problems_without_changing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let key = dir.path().join("keys").join("master.key");
+    std::fs::create_dir(key.parent().unwrap()).unwrap();
+    let server = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("server")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--master-key-file")
+            .arg(&key)
+            .output()
+            .unwrap()
+    };
+    let init = server(&["init", "--admin", "root"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let token = String::from_utf8(init.stdout).unwrap().trim().to_owned();
+    let key_text = std::fs::read_to_string(&key).unwrap();
+    let key_secret = key_text.trim().rsplit(':').next().unwrap().to_owned();
+    let db = data.join("guardchange.db");
+    // (exit code, {check: [statuses]}); the output never carries the key or a token.
+    let check = |extra: &[&str]| {
+        let mut args = vec!["check-config", "--json"];
+        if !extra.contains(&"--listen") {
+            args.extend(["--listen", "127.0.0.1:0"]);
+        }
+        args.extend_from_slice(extra);
+        let o = server(&args);
+        let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !text.contains(&key_secret) && !text.contains(&token),
+            "check-config printed a secret"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{extra:?}: {text}"));
+        let mut by = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for c in v["checks"].as_array().unwrap() {
+            by.entry(c["check"].as_str().unwrap().into())
+                .or_default()
+                .push(c["status"].as_str().unwrap().into());
+        }
+        assert_eq!(v["ok"].as_bool().unwrap(), o.status.code() == Some(0));
+        (o.status.code().unwrap(), by)
+    };
+    let st = |by: &std::collections::BTreeMap<String, Vec<String>>, c: &str| by.get(c).cloned().unwrap_or_default();
+
+    let before = std::fs::read(&db).unwrap();
+    let (code, by) = check(&[]);
+    assert_eq!(code, 0, "{by:?}");
+    for c in ["listen", "data_dir", "master_key", "database", "seal"] {
+        assert_eq!(st(&by, c), ["ok"], "{c}: {by:?}");
+    }
+    assert_eq!(st(&by, "anchor"), ["warn"], "no anchor configured is a warning");
+    assert!(
+        std::fs::read(&db).unwrap() == before,
+        "check-config changed the database"
+    );
+
+    // What `run` refuses fails here too.
+    let o = server(&["check-config", "--listen", "0.0.0.0:8200"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("fail  listen"));
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().to_string();
+    let (code, by) = check(&["--listen", &port]);
+    assert!(
+        code == 0 && st(&by, "listen") == ["warn"],
+        "a port in use only warns: {by:?}"
+    );
+    drop(busy);
+
+    let anchor = dir.path().join("anchor.json");
+    let anchor_arg = ["--anchor-file", anchor.to_str().unwrap()];
+    let (code, by) = check(&anchor_arg);
+    assert!(
+        code == 1 && st(&by, "anchor") == ["fail"],
+        "a missing anchor fails: {by:?}"
+    );
+    assert!(
+        server(&["anchor", "--anchor-file", anchor.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let (code, by) = check(&anchor_arg);
+    assert!(code == 0 && st(&by, "anchor") == ["ok"], "{by:?}");
+    // Rolled back behind the anchor: a copy from before newer events.
+    let old = dir.path().join("old.db");
+    assert!(server(&["backup", "--out", old.to_str().unwrap()]).status.success());
+    assert!(server(&["issue-token", "root"]).status.success());
+    assert!(
+        server(&["anchor", "--anchor-file", anchor.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let current = std::fs::read(&db).unwrap();
+    for ext in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(data.join(format!("guardchange.db{ext}")));
+    }
+    std::fs::copy(&old, &db).unwrap();
+    let (code, by) = check(&anchor_arg);
+    assert!(
+        code == 1 && st(&by, "anchor") == ["fail"],
+        "a rolled-back database fails: {by:?}"
+    );
+    std::fs::write(&db, current).unwrap();
+
+    // A database edit that breaks the seal.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("UPDATE identities SET disabled = 1 WHERE name = 'root'")
+        .unwrap();
+    let (code, by) = check(&[]);
+    assert!(code == 1 && st(&by, "seal") == ["fail"], "{by:?}");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("UPDATE identities SET disabled = 0 WHERE name = 'root'")
+        .unwrap();
+    assert_eq!(check(&[]).0, 0);
+
+    // A wrong key fails on the database.
+    let other = dir.path().join("other.key");
+    assert!(
+        Command::new(BIN)
+            .args(["server", "init", "--data-dir"])
+            .arg(dir.path().join("other"))
+            .arg("--master-key-file")
+            .arg(&other)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    std::fs::write(&key, std::fs::read(&other).unwrap()).unwrap();
+    let (code, by) = check(&[]);
+    assert!(
+        code == 1 && st(&by, "database") == ["fail"],
+        "a wrong key fails: {by:?}"
+    );
+    std::fs::write(&key, &key_text).unwrap();
+    assert_eq!(check(&[]).0, 0);
+
+    // A master key others can read fails.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    assert!(
+        Command::new("icacls")
+            .arg(&key)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let (code, by) = check(&[]);
+    assert!(code == 1 && st(&by, "master_key") == ["fail"], "{by:?}");
+}

@@ -24,6 +24,19 @@ these files; neither OS defends against its administrator.
 guardchange server run --data-dir /var/lib/guardchange --master-key-file /etc/guardchange/master.key --listen 127.0.0.1:8200
 ```
 
+Before starting, restarting or upgrading, run `guardchange server check-config` with the same options (or the same
+`GUARDCHANGE_*` variables). It reads, never writes: SQLite may create the database's empty `-wal`/`-shm` companion
+files, as any reader does. It lists each check as `ok`, `warn` or `fail` (`--json` for tooling) and exits 1 when
+`run` would refuse to start or a setting is unsafe:
+- the listen address (plain HTTP off loopback, an address that cannot be bound);
+- the TLS certificate and key;
+- the data directory, the master key (readable by others is a failure; inside the data directory is a warning), the
+  database (missing, newer than the binary, wrong key; a pending schema upgrade is a warning);
+- the authorization seal; the audit anchor (missing or not extended; none configured is a warning);
+- legacy `SECRETFLOW_*` variables (a warning).
+
+It does not check TLS certificate expiry (ADR-018).
+
 - To expose GuardChange, serve HTTPS directly: `--tls-cert cert.pem --tls-key key.pem` (PEM; TLS 1.2/1.3, post-quantum
   hybrid key exchange preferred; restart to load a renewed certificate). Plain HTTP is served only on loopback, or behind
   a TLS-terminating proxy with `--behind-tls-proxy`.
@@ -255,6 +268,9 @@ fresh anchor after it; its `system.master_key_rotated` event records the previou
 
 Schema migrations run automatically at startup, in one transaction. A binary refuses a database written by a newer
 version (`schema_too_new`). Take a backup before upgrading.
+
+**Any upgrade from 1.4 on.** Run the new binary's `server check-config` with the server's options first: it reports
+the pending schema upgrade, the key and anchor checks, and changes nothing.
 
 **1.2 to 1.3.** Stop the server, take a backup with 1.2, replace the binary, run `server check`, start. The first
 open migrates to schema 7 and extends the authorization seal to the lifecycle rows (versions, consumers, rotations,

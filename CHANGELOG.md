@@ -11,6 +11,9 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
   verify, for load-balancer and orchestrator probes. `GET /v1/metrics`: Prometheus text format for any valid token
   (HTTP responses by status code, a latency histogram, build info), with no label that names a secret or identity
   (ADR-017).
+- `server check-config` takes `server run`'s options and checks them without serving or writing: listen address and
+  TLS, data directory, master key (readable by others fails), database (schema, key), authorization seal, audit
+  anchor, legacy variables. Exit 1 on a failure, 0 on warnings alone (ADR-018).
 
 ## 1.3.0 - 2026-12-28
 

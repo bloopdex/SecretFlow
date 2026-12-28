@@ -291,11 +291,7 @@ impl Service {
         let mut conn = store::open(db)?;
         // Check the key before migrating: an upgrade started with the wrong key must change nothing.
         if store::schema_version(&conn)? > 0 && !audit::verify_head(&conn, &keys)? {
-            return Err(Error::new(
-                Kind::Integrity,
-                "wrong_master_key",
-                "the master key does not match this database, or its newest audit event was modified",
-            ));
+            return Err(wrong_master_key());
         }
         conn.execute_batch(AUTHZ_DIRTY)?;
         // The migration and the one-time upgrade seal commit together: an interrupted upgrade leaves the old schema.
@@ -314,6 +310,50 @@ impl Service {
         tx.commit()?;
         conn.execute_batch(&authz_triggers())?;
         Self::assemble(conn, keys)
+    }
+
+    /// What `server check-config` learns about a database without changing it (ADR-018): opened read-only, nothing
+    /// migrated or re-sealed. The same refusals as `open` for a missing file, a newer schema and a wrong key.
+    pub fn preflight(db: &Path, keys: &Keyring, anchor: Option<&audit::Anchor>) -> Result<Preflight> {
+        if !db.is_file() {
+            return Err(Error::invalid(
+                "database file does not exist; run `guardchange server init` first",
+            ));
+        }
+        let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        let schema = store::schema_version(&conn)?;
+        if schema == 0 {
+            return Err(Error::invalid("not an initialized GuardChange database (schema 0)"));
+        }
+        if schema > store::SCHEMA_VERSION {
+            return Err(Error::conflict(
+                "schema_too_new",
+                format!(
+                    "database schema {schema} is newer than this binary supports ({}); upgrade GuardChange",
+                    store::SCHEMA_VERSION
+                ),
+            ));
+        }
+        if !audit::verify_head(&conn, keys)? {
+            return Err(wrong_master_key());
+        }
+        // An older schema is sealed over fewer rows: its seal is checked by the upgrade, not here.
+        let seal_checked = schema == store::SCHEMA_VERSION;
+        let seal_problem = if seal_checked {
+            seal_problem(&conn, keys, false)?
+        } else {
+            None
+        };
+        let anchor = anchor.map(|a| audit::check_anchor(&conn, keys, a, true)).transpose()?;
+        Ok(Preflight {
+            schema,
+            supported_schema: store::SCHEMA_VERSION,
+            seal_checked,
+            seal_problem,
+            anchor,
+        })
     }
 
     /// `conn` has the authorization triggers installed.
@@ -2024,6 +2064,24 @@ pub struct RekeyReport {
     pub events_rechained: i64,
 }
 
+fn wrong_master_key() -> Error {
+    Error::new(
+        Kind::Integrity,
+        "wrong_master_key",
+        "the master key does not match this database, or its newest audit event was modified",
+    )
+}
+
+/// `Service::preflight`: `seal_problem` is `None` when the seal verifies or was not checked (upgrade pending).
+#[derive(Debug, Clone, Serialize)]
+pub struct Preflight {
+    pub schema: i64,
+    pub supported_schema: i64,
+    pub seal_checked: bool,
+    pub seal_problem: Option<&'static str>,
+    pub anchor: Option<audit::Verification>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IntegrityReport {
     pub ok: bool,
@@ -2656,6 +2714,40 @@ mod tests {
             .unwrap();
         tx.pragma_update(None, "user_version", 6).unwrap();
         tx.commit().unwrap();
+    }
+
+    /// ADR-018: the preflight reads without writing. A current database has its seal checked; one awaiting an upgrade
+    /// is reported as such and left at its schema; a wrong key and a tampered seal are reported as `open` would.
+    #[test]
+    fn preflight_reports_without_changing_the_database() {
+        let (_dir, db, mk, mut svc, _) = installation();
+        let keys = Keyring::new(&mk, &[]);
+        let p = Service::preflight(&db, &keys, None).unwrap();
+        assert!(p.seal_checked && p.seal_problem.is_none() && p.schema == store::SCHEMA_VERSION);
+        let other = Keyring::new(&MasterKey::generate(), &[]);
+        assert_eq!(
+            Service::preflight(&db, &other, None).unwrap_err().code,
+            "wrong_master_key"
+        );
+        let raw = Connection::open(&db).unwrap();
+        raw.execute_batch("UPDATE identities SET kind = 'user' WHERE name = 'app'")
+            .unwrap();
+        assert!(Service::preflight(&db, &keys, None).unwrap().seal_problem.is_some());
+        raw.execute_batch("UPDATE identities SET kind = 'service' WHERE name = 'app'")
+            .unwrap();
+        sealed_as_schema_6(&mut svc);
+        drop(svc);
+        let before = std::fs::read(&db).unwrap();
+        let p = Service::preflight(&db, &keys, None).unwrap();
+        assert!(p.schema == 6 && !p.seal_checked && p.seal_problem.is_none());
+        assert!(
+            std::fs::read(&db).unwrap() == before,
+            "the preflight wrote to the database"
+        );
+        assert_eq!(store::schema_version(&raw).unwrap(), 6);
+        raw.pragma_update(None, "user_version", store::SCHEMA_VERSION + 1)
+            .unwrap();
+        assert_eq!(Service::preflight(&db, &keys, None).unwrap_err().code, "schema_too_new");
     }
 
     /// ADR-016 upgrade: a schema-6 database is sealed over the lifecycle rows too when it is opened, only if its
