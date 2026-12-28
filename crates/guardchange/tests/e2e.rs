@@ -1308,3 +1308,42 @@ fn oidc_tokens_are_exchanged_once_for_the_mapped_identity() {
         Some(4)
     );
 }
+
+/// ADR-022: an anchor file and an audit witness are never combined, whether each comes from a flag or a variable. The
+/// binary must refuse rather than silently use one of them.
+#[test]
+fn an_anchor_file_and_a_witness_are_refused_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = ("anchor.json", "witness.json");
+    let commands: [&[&str]; 5] = [
+        &["run"],
+        &["check-config"],
+        &["check"],
+        &["anchor"],
+        &["rotate-master-key", "--new-master-key-file", "new.key"],
+    ];
+    for cmd in commands {
+        type Way<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+        let ways: [Way; 4] = [
+            (&["--anchor-file", a, "--witness-file", w], &[]),
+            (&["--anchor-file", a], &[("GUARDCHANGE_WITNESS_FILE", w)]),
+            (&["--witness-file", w], &[("GUARDCHANGE_ANCHOR_FILE", a)]),
+            (&[], &[("GUARDCHANGE_ANCHOR_FILE", a), ("GUARDCHANGE_WITNESS_FILE", w)]),
+        ];
+        for (flags, vars) in ways {
+            let o = Command::new(BIN)
+                .current_dir(dir.path())
+                .env_remove("GUARDCHANGE_ANCHOR_FILE")
+                .env_remove("GUARDCHANGE_WITNESS_FILE")
+                .envs(vars.iter().copied())
+                .arg("server")
+                .args(cmd)
+                .args(flags)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(2), "{cmd:?} {flags:?} {vars:?}: {err}");
+            assert!(err.contains("cannot be used with"), "{cmd:?} {flags:?} {vars:?}: {err}");
+        }
+    }
+}

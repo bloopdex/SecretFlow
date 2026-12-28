@@ -21,8 +21,8 @@ not depend on the honesty of the process that writes to it.
   rule, so the witness logic stays in GuardChange and is small. It can be tested for real in CI against a local
   S3-compatible server.
 
-**Decision.** Object storage, as an alternative to the anchor file: `server run`, `anchor`, `check` and
-`rotate-master-key` take `--witness-file FILE` (`GUARDCHANGE_WITNESS_FILE`) instead of `--anchor-file`.
+**Decision.** Object storage, as an alternative to the anchor file: `server run`, `anchor`, `check`,
+`check-config` and `rotate-master-key` take `--witness-file FILE` (`GUARDCHANGE_WITNESS_FILE`) instead of `--anchor-file`.
 - **Config file**, JSON, unknown fields refused: `endpoint`, `region`, `bucket`, `prefix`, `path_style`,
   `access_key_id`, `secret_access_key`. `https://` is required except on loopback. Keep the file owner-only;
   `check-config` warns otherwise. The secret is never logged.
@@ -55,13 +55,20 @@ not depend on the honesty of the process that writes to it.
   - *While running:* a failed write is logged with `code=witness_unavailable` and counted in
     `guardchange_witness_failures_total`, and the server keeps serving. The next successful write catches up to the
     current head. A rollback inside an outage is not detected: the window is the outage, instead of 10 seconds.
-  - *Network time:* the write happens outside the service lock, with a 10 s timeout, so a slow witness never delays
+  - *Network time:* the write happens outside the service lock, with a 10 s timeout per request (a listing, then the write), so a slow witness never delays
     requests.
 - **Loss of the witness.** An empty prefix behaves like a missing anchor file: refused at startup, created by
   `server anchor`. Only a bucket administrator can empty it, and `--reset` documents the event in the audit log.
 - **Dependency.** `rusty-s3` (sans-I/O request signing and response parsing; no async runtime), over the existing
   `ureq` client, using its `aws-lc-rs` signing. It is BSD-2-Clause, added to the cargo-deny allow-list. It saves
   re-implementing SigV4.
+
+**Limit: root on the host.** The configuration file names the witness. Root can point it at an empty prefix, or run
+the server without it, and re-anchor a rolled-back database. Nothing on the host can prevent that. The witness still
+keeps the newer entries, so the rollback is provable from outside. Operations documents an off-host check:
+`audit verify --expect-seq --expect-mac` against the newest entry. The file is root-owned and only group-readable by
+the service, so the service account alone cannot do this. (Found in the pre-release review; the first draft
+overclaimed.)
 
 **Alternatives rejected.**
 - *Both a file and a witness.* The witness is strictly stronger. Keeping both doubles the states to explain for no

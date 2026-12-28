@@ -5,10 +5,17 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.7.0 - 2026-12-28
+
+Rollback detection that survives a compromised host (evolution milestone M6). No schema change: a 1.6 binary still
+opens a 1.7 database. Anchor-file installations keep their messages, exit codes and audit details; `server anchor
+--json` adds an `anchor` field.
+
 - Audit witness (ADR-022): `--witness-file` / `GUARDCHANGE_WITNESS_FILE`, an alternative to `--anchor-file` on
   `server run`, `anchor`, `check`, `check-config` and `rotate-master-key`. Each anchored audit head is a new object in
   S3-compatible storage. With a bucket policy that denies the server's credential deletes, a database rolled back
-  together with everything on its host is still refused. A witness outage while running is logged
+  together with its local files is still refused. Against root on the host, who can reconfigure the server, the
+  witness keeps the newer entries as proof (operations.md, *Audit witness*). A witness outage while running is logged
   (`witness_unavailable`) and counted (`guardchange_witness_failures_total`), and the server keeps serving. Tested in
   CI against SeaweedFS. New dependency: `rusty-s3` (BSD-2-Clause; request signing only, over the existing HTTP client).
 - `guardchange-rotate-credential` also finds and passes `GUARDCHANGE_WITNESS_FILE`.

@@ -2008,8 +2008,26 @@ fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
 
     let anchor = match (&a.anchor_file, &a.witness_file) {
         (None, Some(w)) => {
-            // It holds the witness credential.
-            if let Some((s, d)) = owner_only(w, "warn") {
+            // It holds the witness credential, and whoever can rewrite it can point the server at another witness:
+            // root:guardchange 0640 (operations.md, Audit witness).
+            #[cfg(unix)]
+            let loose = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(w)
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .filter(|m| m & 0o027 != 0)
+                    .map(|m| {
+                        let d = format!(
+                            "{}: mode {m:o}: others can read it or its group can write it",
+                            w.display()
+                        );
+                        ("warn", d)
+                    })
+            };
+            #[cfg(not(unix))]
+            let loose = owner_only(w, "warn");
+            if let Some((s, d)) = loose {
                 add("anchor", s, d);
             }
             let found = anchor::Place::from_args(None, Some(w)).and_then(|place| {

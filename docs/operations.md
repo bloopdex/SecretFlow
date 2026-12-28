@@ -321,13 +321,23 @@ guardchange server run ... --witness-file /etc/guardchange/witness.json
 
   With S3 Object Lock (compliance mode), not even the bucket's administrators can remove entries before retention
   ends. Then a reset after a rollback has to wait for that retention to end, so choose its length with that in mind.
-- Keep the configuration file owner-only (`check-config` warns otherwise). The secret is never logged. `https://` is
-  required except on a loopback address.
+- **The configuration file:** owned by root, group `guardchange`, mode 0640. The server can read it but not rewrite
+  it. Whoever can rewrite it can point the server at another, empty prefix. `check-config` warns when others can read
+  it or its group can write it. The secret is never logged. `https://` is required except on a loopback address.
+  HTTPS_PROXY and NO_PROXY are honoured.
 - The server refuses to start when the witness is unreachable, empty, or holds a newer head than the database. While
   running, it adds an entry every 10 seconds when the log grew, and at a clean shutdown. The write happens outside the
-  service lock and times out after 10 seconds. A failed write is logged with `code=witness_unavailable` and counted in
-  `guardchange_witness_failures_total`, and the server keeps serving. The next successful write catches up.
+  service lock. Each request (a listing, then the write) times out after 10 seconds. A failed write is logged with
+  `code=witness_unavailable`, or `witness_newer_entries` when the witness is ahead of the database. Either is counted
+  in `guardchange_witness_failures_total`, and the server keeps serving. The next successful write catches up.
   **Alert on that counter:** a rollback during a witness outage is not detected.
+- **What it does not stop.** Root on the database host can edit the configuration (or run the server without it) and
+  re-anchor a rolled-back database. Nothing on that host can prevent that. What root cannot do is remove the newer
+  entries from the original witness, so the rollback stays provable. Check that from another machine on a schedule:
+  read the newest entry with any S3 client, then run `guardchange audit verify --expect-seq <seq> --expect-mac <mac>`
+  against the live server with an auditor token. It fails if the live log does not extend that entry.
+- Moving from an anchor file: set `GUARDCHANGE_WITNESS_FILE` and remove `GUARDCHANGE_ANCHOR_FILE`. With both set,
+  every command refuses to run. Then run `server anchor` (server stopped) to write the first entry.
 - **After a deliberate restore**, `server anchor --reset --reason ...` refuses while the witness holds entries newer
   than the restored database. It names them, and records nothing in the audit log. A bucket administrator, a
   different authority from the database host, removes those entries (or moves them to an archive prefix). The reset

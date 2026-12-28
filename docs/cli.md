@@ -25,10 +25,11 @@ guardchange server init    [--data-dir D] [--master-key-file K] [--admin NAME]  
 guardchange server run     [--data-dir D] [--listen ADDR] [--tls-cert C --tls-key K | --behind-tls-proxy] [--anchor-file A | --witness-file W] [--oidc-trust-file T]
 guardchange server backup  [--data-dir D] --out FILE        # sealed copy, no key
 guardchange server check-config [same options as run]      # read-only preflight: exit 1 if run would refuse or a setting is unsafe (ADR-018)
-guardchange server check   [--data-dir D]                   # open every version, verify the audit chain, token MACs and authorization seal
+guardchange server check   [--data-dir D] [--anchor-file A | --witness-file W]   # open every version, verify the audit chain, token MACs, authorization seal and anchor
+guardchange server anchor  [--data-dir D] (--anchor-file A | --witness-file W) [--reset --reason TEXT]   # record the audit head (ADR-015, ADR-022)
 guardchange server reseal  --reason TEXT [--data-dir D]     # accept reviewed authorization rows after a broken seal, audited
 guardchange server issue-token IDENTITY [--ttl-seconds N] [--data-dir D]   # offline recovery token, server stopped
-guardchange server rotate-master-key [--data-dir D] [--master-key-file OLD] --new-master-key-file NEW   # server stopped
+guardchange server rotate-master-key [--data-dir D] [--master-key-file OLD] --new-master-key-file NEW [--anchor-file A | --witness-file W]   # server stopped
 
 guardchange login [--url URL] [--profile NAME]              # token from GUARDCHANGE_TOKEN or stdin
 guardchange status

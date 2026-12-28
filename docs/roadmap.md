@@ -61,6 +61,8 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - ~~OIDC workload identity exchange~~ — DONE 2026-12-28 in 1.5.0 (ADR-020)
 - ~~Master key protection and fault injection~~ — DONE 2026-12-28 in 1.6.0 (ADR-021: systemd credentials; kill, full-disk
   and concurrency tests)
+- ~~External audit witness~~ — DONE 2026-12-28 in 1.7.0 (ADR-022: S3-compatible storage, deletes denied by bucket
+  policy)
 
 ## Phase 7 — Dashboard: DONE 2026-12-27
 

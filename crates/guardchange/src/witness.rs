@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 const SIGNED_FOR: Duration = Duration::from_secs(60);
 const ENTRY_LIMIT: u64 = 64 * 1024;
 const LIST_LIMIT: u64 = 4 * 1024 * 1024;
+/// Listing pages (1000 names each) one search may read: past this, the prefix holds far more than GuardChange writes.
+const MAX_PAGES: usize = 1000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +102,7 @@ impl Witness {
     fn names(&self, start_after: Option<&str>, up_to: Option<i64>) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
-        loop {
+        for _ in 0..MAX_PAGES {
             let mut list: ListObjectsV2 = self.bucket.list_objects_v2(Some(&self.creds));
             list.with_prefix(self.prefix.as_str());
             if let Some(s) = start_after {
@@ -124,6 +126,9 @@ impl Witness {
                 None => return Ok(out),
             }
         }
+        Err(format!(
+            "witness list: more than {MAX_PAGES} pages under the prefix; refusing to read further"
+        ))
     }
 
     fn get(&self, key: &str) -> Result<Anchor, String> {
