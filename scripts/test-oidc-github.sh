@@ -17,15 +17,14 @@ jwt() {
 }
 
 root=$("$bin" server init --admin root --data-dir "$work/data")
-# GitHub's default subject, derived from the job's context rather than read from the token.
-if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-  sub="repo:$GITHUB_REPOSITORY:pull_request"
-else
-  sub="repo:$GITHUB_REPOSITORY:ref:$GITHUB_REF"
-fi
-jq -n --arg sub "$sub" --arg repo "$GITHUB_REPOSITORY" '{issuers: [{
+# GitHub's default subject, derived from the job's context rather than read from the token: the name form, or the
+# immutable form with owner and repository ids that newer repositories get.
+if [ "$GITHUB_EVENT_NAME" = pull_request ]; then ctx=pull_request; else ctx="ref:$GITHUB_REF"; fi
+sub="repo:$GITHUB_REPOSITORY:$ctx"
+sub_ids="repo:$GITHUB_REPOSITORY_OWNER@$GITHUB_REPOSITORY_OWNER_ID/${GITHUB_REPOSITORY#*/}@$GITHUB_REPOSITORY_ID:$ctx"
+jq -n --arg sub "$sub" --arg sub_ids "$sub_ids" --arg repo_id "$GITHUB_REPOSITORY_ID" '{issuers: [{
   issuer: "https://token.actions.githubusercontent.com", audience: "guardchange-ci", algorithms: ["RS256"],
-  rules: [{name: "ci", identity: "ci", claims: {sub: $sub, repository: $repo}, ttl_seconds: 300}]}]}' \
+  rules: [{name: "ci", identity: "ci", claims: {sub: [$sub, $sub_ids], repository_id: $repo_id}, ttl_seconds: 300}]}]}' \
   >"$work/trust.json"
 "$bin" server check-config --data-dir "$work/data" --listen "127.0.0.1:$port" --oidc-trust-file "$work/trust.json"
 
@@ -41,7 +40,7 @@ jwt guardchange-ci >"$work/jwt"
 token=$("$bin" token exchange --jwt-file "$work/jwt") || {
   # The reason is only in the server log. Claims are not a credential; the signature is not printed.
   grep 'oidc' "$work/server.log" >&2 || true
-  echo "expected sub: $sub; claims:" >&2
+  echo "expected sub: $sub or $sub_ids; claims:" >&2
   p=$(cut -d. -f2 "$work/jwt" | tr '_-' '/+')
   while [ $((${#p} % 4)) -ne 0 ]; do p="$p="; done
   printf %s "$p" | base64 -d | jq . >&2 || true

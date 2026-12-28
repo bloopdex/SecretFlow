@@ -233,7 +233,7 @@ server and writable by root only (whoever can change it can map any token to any
   "audience": "guardchange",
   "algorithms": ["RS256"],
   "rules": [{"name": "deploy-main", "identity": "deploy",
-             "claims": {"sub": "repo:my-org/my-repo:ref:refs/heads/main", "repository_owner_id": "123456"},
+             "claims": {"sub": "repo:my-org@123456/my-repo@987654:ref:refs/heads/main", "repository_id": "987654"},
              "ttl_seconds": 900}]
 }]}
 ```
@@ -245,8 +245,9 @@ guardchange server run ... --oidc-trust-file /etc/guardchange/oidc.json   # or G
 - Keys are discovered from `{issuer}/.well-known/openid-configuration` on first use, or set `jwks_uri`, or pin a
   JWK set with `jwks` for an issuer the server cannot reach.
 - A rule's `claims` must all match exactly; a list accepts any of its values. Every rule must constrain `sub`. For
-  GitHub, also bind `repository_owner_id` or `repository_id`: names can be re-registered after a rename, ids
-  cannot. Rules are tried in order; the first match wins.
+  GitHub, also bind `repository_id` (or `repository_owner_id`): names can be re-registered after a rename, ids
+  cannot. GitHub's `sub` is `repo:OWNER/REPO:CONTEXT` for older repositories and
+  `repo:OWNER@OWNER_ID/REPO@REPO_ID:CONTEXT` for newer ones; copy it from a token your workflow actually receives. Rules are tried in order; the first match wins.
 - The identity must exist (`identity create`), must not hold a system `admin` grant, and carries its own grants;
   the exchanged token has nothing more.
 - The file is read at startup: restart after changing it. `server check-config` validates it.
