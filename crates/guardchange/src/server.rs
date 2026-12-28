@@ -657,6 +657,16 @@ fn reanchor(st: &Shared, place: &Place, last: &Mutex<Anchor>) {
     match checked {
         Ok(v) if v.ok && v.head_seq > last.seq => match place.write(&v, false) {
             Ok(a) => *last = a,
+            Err(e) if place.is_witness() && e.code == crate::client::exit::CONFLICT => {
+                crate::metrics::witness_failed();
+                tracing::error!(
+                    target: "guardchange::server",
+                    code = "witness_newer_entries",
+                    error = %e.message,
+                    "the audit witness holds entries newer than this database (a rollback under the server, or \
+                     entries added by whoever holds its credential); serving on"
+                )
+            }
             Err(e) if place.is_witness() => {
                 crate::metrics::witness_failed();
                 tracing::error!(

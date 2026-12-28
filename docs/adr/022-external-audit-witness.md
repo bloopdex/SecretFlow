@@ -43,7 +43,12 @@ not depend on the honesty of the process that writes to it.
 - **A deliberate restore** (`server anchor --reset --reason ...`) succeeds when no entry is newer than the restored
   head. Otherwise it refuses and names the entries a *bucket administrator* must move or delete. The server's
   credential cannot do that by design, so a reset after a rollback takes a second authority. The refusal
-  comes before the reset is audited, so a refused reset leaves no `system.anchor_reset` event.
+  comes before the reset is audited, so a refused reset leaves no `system.anchor_reset` event. A write that fails
+  after that (the witness went away in between) leaves the event without a new entry; running the reset again records
+  a second one.
+- **Entry names are parsed strictly** (exactly 20 digits, `-`, 20 digits). Any other object under the prefix is
+  ignored. A shorter name such as `5-x` sorts after every real entry. Accepting it would let whoever can add objects
+  choose the entry the database is checked against (found in review of the first implementation).
 - **Unavailability.**
   - *At startup:* the server fails closed. It refuses to start when it cannot read the witness, as with a missing
     anchor file.

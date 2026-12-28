@@ -333,7 +333,7 @@ guardchange server run ... --witness-file /etc/guardchange/witness.json
   different authority from the database host, removes those entries (or moves them to an archive prefix). The reset
   then succeeds and is audited.
 - An entry's name is `<prefix><audit seq, 20 digits>-<unix ms, 20 digits>`. The newest entry is the one the database
-  must extend. Entries can be inspected with any S3 client. The object body is the anchor JSON, and it holds no secret.
+  must extend. Objects under the prefix named otherwise are ignored. Entries can be inspected with any S3 client. The object body is the anchor JSON, and it holds no secret.
 
 **Exported heads.** Independently of the file, `guardchange audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
 later, `guardchange audit verify --expect-seq <seq> --expect-mac <mac>` detects a truncated tail, and a log truncated

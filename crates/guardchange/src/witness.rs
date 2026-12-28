@@ -87,8 +87,13 @@ impl Witness {
         format!("{}{seq:020}.", self.prefix)
     }
 
+    /// The sequence number of an entry named exactly as `name` writes it. Anything else under the prefix is ignored:
+    /// a shorter name like `1-x` sorts after every real entry, so accepting it would let whoever can add objects
+    /// choose which entry counts as the newest.
     fn seq_of(&self, key: &str) -> Option<i64> {
-        key.strip_prefix(&self.prefix)?.split_once('-')?.0.parse().ok()
+        let (seq, ms) = key.strip_prefix(&self.prefix)?.split_once('-')?;
+        let digits = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit());
+        (digits(seq) && digits(ms)).then(|| seq.parse().ok())?
     }
 
     /// Entry names after `start_after` (all of them when `None`), in order, until one exceeds `up_to`.
@@ -250,6 +255,16 @@ mod tests {
             (w.seq_of(&b), w.seq_of("other/x"), w.seq_of("gc/notanumber-1")),
             (Some(10), None, None)
         );
+        // Out-of-scheme names sort after every real entry; they must never count (review of PR #24).
+        for odd in [
+            "gc/1-x",
+            "gc/9-1",
+            "gc/+0000000000000000005-00000000000000000001",
+            "gc/00000000000000000005-1",
+        ] {
+            assert_eq!(w.seq_of(odd), None, "{odd}");
+        }
+        assert_eq!(w.seq_of(&format!("{c}x")), None);
         assert!(!w.describe().contains("not-a-real-secret"));
 
         write("http://witness.example:9000");

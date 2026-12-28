@@ -16,7 +16,8 @@ fail() { echo "FAIL: $*"; exit 1; }
 s3() { local who=$1; shift; curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user "$who" "$@"; }
 bucket="$WITNESS_ENDPOINT/$WITNESS_BUCKET"
 prefix="gc-$RANDOM$RANDOM/"
-keys() { s3 "$WITNESS_ADMIN" "$bucket?list-type=2&prefix=$prefix" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' || true; }
+all_keys() { s3 "$WITNESS_ADMIN" "$bucket?list-type=2&prefix=$prefix" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g' || true; }
+keys() { all_keys | grep -E "^$prefix[0-9]{20}-[0-9]{20}$" || true; } # entries; the planted decoy below is not one
 policy() { # $1: actions denied to the server user
   local p
   p=$(printf '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["%s"]},"Action":[%s],"Resource":["arn:aws:s3:::%s/*"]}]}' \
@@ -77,9 +78,15 @@ for k in $(keys); do
   test "$code" = 403 || fail "the server's credential deleted $k (HTTP $code): the bucket policy is not in force"
 done
 test "$(keys | wc -l)" -eq "$entries" || fail "entries disappeared"
+# Decoy: the rolled-back head's own entry, copied under a short name that sorts after every real entry.
+first=$(keys | head -1)
+s3 "$WITNESS_USER" "$bucket/$first" >"$dir/decoy.json"
+seq=$(sed -n 's/.*"seq":\([0-9]*\).*/\1/p' "$dir/decoy.json")
+s3 "$WITNESS_USER" -o /dev/null -X PUT "$bucket/$prefix$seq-x" --data-binary @"$dir/decoy.json"
+all_keys | grep -qx "$prefix$seq-x" || fail "the decoy was not written"
+if server check >"$dir/err" 2>&1; then fail "server check passed a rolled-back database: $(cat "$dir/err")"; fi
 if server run --listen 127.0.0.1:8298 2>"$dir/err"; then fail "started on a rolled-back database"; fi
 grep -q "does not extend the audit anchor" "$dir/err" || fail "unexpected refusal: $(cat "$dir/err")"
-if server check >/dev/null 2>&1; then fail "server check passed a rolled-back database"; fi
 
 # A reset cannot move the witness back: it names the entries and records nothing until an administrator removes them.
 if server anchor --reset --reason "restore test" 2>"$dir/err"; then fail "a reset moved the witness backwards"; fi
