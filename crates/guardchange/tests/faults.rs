@@ -141,7 +141,8 @@ fn a_master_key_rotation_killed_at_any_moment_leaves_exactly_one_working_key() {
     assert!(probe.opens_with(&new) && !probe.opens_with(&probe.key));
 
     let (mut old_kept, mut new_taken) = (0, 0);
-    for step in 0..=12u32 {
+    // Steps 0 to 12 kill at 0 % to 120 % of a full run; step 13 is never killed, so both outcomes are always checked.
+    for step in 0..=13u32 {
         let run = seed.copy_to(&dir.path().join(format!("run{step}")));
         let new = run.key.with_file_name("new.key");
         let finished = kill_after(
@@ -149,7 +150,7 @@ fn a_master_key_rotation_killed_at_any_moment_leaves_exactly_one_working_key() {
                 &run.key,
                 &["rotate-master-key", "--new-master-key-file", new.to_str().unwrap()],
             ),
-            full * step / 10,
+            if step == 13 { Duration::MAX } else { full * step / 10 },
         );
         let (old_ok, new_ok) = (run.opens_with(&run.key), run.opens_with(&new));
         assert!(
@@ -174,6 +175,7 @@ fn a_master_key_rotation_killed_at_any_moment_leaves_exactly_one_working_key() {
                 .starts_with("000299")
         );
     }
+    assert!(old_kept > 0 && new_taken > 0, "{old_kept} {new_taken}");
     eprintln!("rotation killed: old key kept {old_kept} times, new key in force {new_taken} times (full run {full:?})");
 }
 
@@ -400,8 +402,9 @@ fn a_master_key_rotation_under_a_running_server_corrupts_nothing() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let read = inst.cli(&url, &["secret", "get", "seed/s1"], "");
     assert!(
-        !read.status.success(),
-        "the old server served a value after the rotation"
+        !read.status.success() && String::from_utf8_lossy(&read.stderr).contains("wrong_master_key"),
+        "the old server must refuse, naming the key change: {}",
+        String::from_utf8_lossy(&read.stderr)
     );
     let write = inst.cli(
         &url,
@@ -415,7 +418,11 @@ fn a_master_key_rotation_under_a_running_server_corrupts_nothing() {
         ],
         "v",
     );
-    assert!(!write.status.success(), "the old server wrote after the rotation");
+    assert!(
+        !write.status.success() && String::from_utf8_lossy(&write.stderr).contains("wrong_master_key"),
+        "the old server must refuse writes, naming the key change: {}",
+        String::from_utf8_lossy(&write.stderr)
+    );
     let o = inst.check(&new);
     assert!(
         o.status.success(),

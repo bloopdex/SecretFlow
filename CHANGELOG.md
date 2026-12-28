@@ -5,6 +5,11 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.6.0 - 2026-12-28
+
+Key protection and failure behaviour (evolution milestone M5). No schema change: a 1.5 binary still opens a 1.6
+database. Archives and the image are unchanged in layout; the systemd drop-in and rotation script are in `deploy/systemd/`.
+
 - The master key can be an encrypted systemd credential (TPM2 or host key): `deploy/systemd/master-key-credential.conf`
   for both units, and `deploy/systemd/guardchange-rotate-credential` to rotate it safely (backup, anchor, a checked
   credential, the new key escrowed, earlier credentials kept). Both are tested in CI (ADR-021). No code or format
@@ -15,6 +20,9 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 - Fixed: the new master key file written by `server rotate-master-key`, and a finished backup, now have their
   directory entry synced (Unix), so a power loss right after cannot undo the file the database depends on.
 - A full disk is reported as `disk_full` with a message saying so, instead of an anonymous storage error.
+- A server still running when the master key was rotated under it now refuses with `wrong_master_key` ("restart it
+  with the current key") instead of `authz_tampered`, which sent operators toward a restore or a re-seal.
+- `server rotate-master-key` removes its new key file when writing it fails, not only when the rotation fails.
 - Fault-injection tests (M5): hard kills during master-key rotation, backup and concurrent writes; two rotations at
   once; a rotation under a running server; a full disk (CI job `full-disk`). Operations and recovery docs say how to
   tell which key opens the database after an interrupted rotation.

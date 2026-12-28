@@ -6,7 +6,7 @@ Current as of 1.1.0. Each item says what would change it.
 |---|---|---|
 | No mutual TLS; certificate reload needs a restart | — | mTLS with workload identity (3.x) |
 | Single node, single SQLite writer | No HA; writes serialize | Measure first; PostgreSQL store is a 3.x candidate (ADR-004) |
-| Master key in a file; no KMS/HSM; no unseal | Root of trust is file permissions | KMS/HSM key wrapping (evolution) |
+| Master key in a file; no KMS/HSM client; no unseal | Root of trust is file permissions, or an encrypted systemd credential sealed to the TPM2 or host key (ADR-021); a KMS only through a local agent and `LoadCredential=` | A built-in KMS client once one can be tested for real (ADR-021) |
 | Posture thresholds are fixed | 90/7/30 days, not configurable per secret | Per-secret or server-level thresholds when someone needs them |
 | Master-key rotation is offline | The server must be stopped for `server rotate-master-key` | Online re-keying if downtime matters |
 | Windows ACLs are set with `icacls` (no native API, since `unsafe` is forbidden), and only for files GuardChange creates or opens | A master key kept outside the data directory by a 1.0 install keeps its old ACL until restricted or rotated; administrators can take any file, on Windows as root can on Unix | A safe ACL crate when one is maintained (ADR-013) |

@@ -74,3 +74,12 @@ relative binary path this time; the 1.4.0 upgrade passed again.
 Repeated with the **published** 1.5.0 Windows binary (from the release archive, verified against `SHA256SUMS`): 62
 passed, 0 failed, no leak; it upgraded an installation made by the published 1.4.0 binary, and 1.4.0 then refused the
 upgraded file.
+
+## 1.6.0 run (key protection and failure behaviour)
+
+Repeated on 2026-12-28 with the release build against the published 1.0.0 binary: **62 checks passed, 0 failed**, no
+token or value in the server log. The release build also opened an installation made by the published 1.5.0 binary
+(`scripts/upgrade-from-release.sh`). 1.6.0 has no schema change, so 1.5.0 still opens the file afterwards, as the
+changelog says. The systemd credential setup and its rotation script run on a real systemd in CI (`systemd` job); the
+fault-injection tests run on every OS, and the full-disk test on Linux (`full-disk` job). Repeated after the
+pre-release review fixes: 62 passed, 0 failed, no leak; the 1.5.0 upgrade passed again.

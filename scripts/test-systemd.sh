@@ -41,6 +41,14 @@ wait_ready() { for _ in $(seq 30); do curl -fsS http://127.0.0.1:8200/v1/ready >
 value_is_intact() { test "$(/usr/local/bin/guardchange secret get ci/credential)" = systemd-ci-value; }
 cred=/etc/credstore.encrypted/guardchange.master.key
 systemctl stop guardchange
+# An audit anchor (ADR-015) set the way docs/deployment.md says, quoted in the env file: the rotation script must find it.
+install -d -m 0700 -o guardchange -g guardchange /var/lib/guardchange-anchor
+as_service server anchor --anchor-file /var/lib/guardchange-anchor/anchor.json >/dev/null
+echo 'GUARDCHANGE_ANCHOR_FILE="/var/lib/guardchange-anchor/anchor.json"' >/etc/guardchange/guardchange.env
+install -D -m 0644 /dev/stdin /etc/systemd/system/guardchange.service.d/anchor.conf <<'UNIT'
+[Service]
+ReadWritePaths=/var/lib/guardchange-anchor
+UNIT
 install -d -m 0700 /etc/credstore.encrypted
 systemd-creds encrypt --with-key=host --name=master.key /etc/guardchange/master.key "$cred"
 rm /etc/guardchange/master.key
@@ -55,7 +63,11 @@ sleep 1  # backup files are named to the second
 systemctl start guardchange-backup.service || { journalctl -u guardchange-backup --no-pager | tail -20; exit 1; }
 # Master-key rotation with the credential, through the shipped script (docs/deployment.md).
 escrow=$(mktemp -d)
-systemctl enable --quiet guardchange-backup.timer
+systemctl enable --now --quiet guardchange-backup.timer   # the script restarts it only if it was running
+# No TPM on the runner: the script must refuse tpm2 before it changes anything.
+if deploy/systemd/guardchange-rotate-credential "$escrow" 2>/dev/null; then echo "tpm2 accepted without a TPM"; exit 1; fi
+systemctl is-active --quiet guardchange || { echo "the refused rotation stopped the server"; exit 1; }
+ls /var/backups/guardchange/pre-rekey-*.db >/dev/null 2>&1 && { echo "the refused rotation took a backup"; exit 1; }
 WITH_KEY=host deploy/systemd/guardchange-rotate-credential "$escrow"
 wait_ready
 value_is_intact
@@ -64,6 +76,7 @@ ls /var/backups/guardchange/pre-rekey-*.db >/dev/null
 # The documented way to run an offline command with the credential.
 systemd-run --wait --pipe --quiet -p User=guardchange \
   -p LoadCredentialEncrypted=master.key:"$cred" -p Environment=GUARDCHANGE_DATA_DIR=/var/lib/guardchange \
+  -p EnvironmentFile=-/etc/guardchange/guardchange.env \
   /bin/sh -c 'exec /usr/local/bin/guardchange server check --master-key-file "$CREDENTIALS_DIRECTORY/master.key"'
 systemd-creds decrypt --name=master.key "$cred" | cmp -s - "$escrow"/guardchange-master-*.key \
   || { echo "the escrowed key is not the one in the credential"; exit 1; }

@@ -2149,9 +2149,12 @@ impl Service {
         let partial = format!("{name}.partial");
         // VACUUM INTO accepts an empty file: create it owner-only first, so the copy is never readable by others.
         drop(store::create_private(Path::new(&partial)).map_err(|e| {
-            Error::internal(format!(
-                "cannot create {partial}: {e} (a leftover from an interrupted backup can be deleted)"
-            ))
+            let hint = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                " (a leftover from an interrupted backup; delete it)"
+            } else {
+                ""
+            };
+            Error::internal(format!("cannot create {partial}: {e}{hint}"))
         })?);
         let written = self
             .conn
@@ -2173,14 +2176,18 @@ impl Service {
                         "the backup file already exists; refusing to overwrite",
                     ));
                 }
-                std::fs::rename(&partial, dest)
-                    .and_then(|_| store::sync_parent(dest))
-                    .map_err(|e| Error::internal(format!("cannot rename {partial}: {e}")))
+                std::fs::rename(&partial, dest).map_err(|e| Error::internal(format!("cannot rename {partial}: {e}")))
             });
         if written.is_err() {
             let _ = std::fs::remove_file(&partial);
+            return written;
         }
-        written
+        // The copy is complete under its name; only its durability across a power loss is in doubt.
+        store::sync_parent(dest).map_err(|e| {
+            Error::internal(format!(
+                "backup written to {name}, but its directory could not be synced ({e}); run verify-backup on it"
+            ))
+        })
     }
 
     /// Records `rotation.deadline_passed` once for each open rotation whose adoption deadline has passed with
@@ -2519,6 +2526,21 @@ fn check_authz(conn: &Connection, keys: &Keyring, seen: &mut (i64, bool)) -> Res
     }
     if seen.1 {
         Ok(())
+    } else if conn
+        .query_row("SELECT key_id FROM audit ORDER BY seq DESC LIMIT 1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .is_some_and(|id| !keys.holds(&id))
+    {
+        // The newest event was written under a key this process does not hold: the master key was rotated while it
+        // ran. A writer without the key could fake this, but only to change which refusal is shown.
+        Err(Error::new(
+            Kind::Integrity,
+            "wrong_master_key",
+            "the master key no longer matches this database (rotated while this process ran?); restart it with the \
+             current key",
+        ))
     } else {
         Err(Error::new(
             Kind::Integrity,

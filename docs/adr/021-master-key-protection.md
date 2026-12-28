@@ -72,6 +72,10 @@ Two common answers:
 - On a host with a TPM2, a copy of `/etc` or of the disk without the machine does not reveal the key, provided it
   was encrypted with `tpm2` or `host+tpm2`. Root on the running host can still decrypt it: systemd credentials
   protect data at rest, not a compromised host. The threat model says so (T27).
+- A `tpm2` credential bound to PCR 7 (the default of many systemd versions) stops decrypting after a firmware or
+  Secure Boot change; the escrowed key is the recovery path (docs/recovery.md). Unbound, the machine itself unseals it.
+- Converting an existing key leaves its plain bytes in free blocks and old backups of `/etc`; the documented setup
+  ends with a rotation for that reason.
 - Admin commands that open the database offline (`rotate-master-key`, `verify-backup` by hand, `anchor`) need the
   key. They run in a transient unit with the same credential (`systemd-run`, documented and tested).
 - Requires systemd 250 or later, the release that added `systemd-creds` and `LoadCredentialEncrypted=`. Debian 12

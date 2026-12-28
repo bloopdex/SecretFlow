@@ -79,10 +79,17 @@ impl MasterKey {
         })?;
         // The rotation commits right after this: a key whose directory entry a power loss could undo would lose
         // every secret, so the entry is synced too.
-        f.write_all(self.encode().as_bytes())
+        let written = f
+            .write_all(self.encode().as_bytes())
             .and_then(|_| f.sync_all())
-            .and_then(|_| crate::store::sync_parent(path))
-            .map_err(|e| Error::internal(format!("cannot write master key file: {}", e.kind())))
+            .and_then(|_| crate::store::sync_parent(path));
+        if let Err(e) = written {
+            // Nothing is sealed under this key yet: a partial file would only be mistaken for one.
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(Error::internal(format!("cannot write master key file: {}", e.kind())));
+        }
+        Ok(())
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -145,6 +152,11 @@ impl Keyring {
 
     pub fn active_key_id(&self) -> &str {
         &self.keks[0].0
+    }
+
+    /// Whether `key_id` names one of the master keys this keyring was built from.
+    pub fn holds(&self, key_id: &str) -> bool {
+        self.keks.iter().any(|(id, _)| id == key_id)
     }
 
     fn kek(&self, id: &str) -> Result<&[u8; KEY_LEN]> {
