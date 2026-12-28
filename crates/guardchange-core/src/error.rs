@@ -89,9 +89,11 @@ impl From<rusqlite::Error> for Error {
                 Error::new(Kind::Conflict, "busy", "the database is busy; retry")
             }
             // Named, so an operator sees the cause; the transaction rolled back and nothing was written.
-            rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull => {
-                Error::new(Kind::Internal, "disk_full", "the disk holding the database is full; free space and retry")
-            }
+            rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull => Error::new(
+                Kind::Internal,
+                "disk_full",
+                "the disk holding the database is full; free space and retry",
+            ),
             rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
                 Error::conflict("constraint_violation", "the operation conflicts with existing state")
             }
