@@ -121,6 +121,8 @@ fn router(st: Shared) -> Router {
         .route("/ui/app.css", get(|| async { ui(UI_CSS, "text/css; charset=utf-8") }))
         .route("/ui/icon.svg", get(|| async { ui(UI_ICON, "image/svg+xml") }))
         .route("/v1/health", get(health))
+        .route("/v1/ready", get(ready))
+        .route("/v1/metrics", get(metrics))
         .route("/v1/status", get(status))
         .route("/v1/secrets", get(list_secrets).post(create_secret))
         .route("/v1/secrets/{*rest}", get(secret_get).post(secret_post))
@@ -150,13 +152,37 @@ async fn access_log(req: Request, next: Next) -> Response {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res.headers_mut()
         .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    let took = start.elapsed();
+    crate::metrics::record(res.status().as_u16(), took);
     tracing::info!(target: "guardchange::access", %method, path, status = res.status().as_u16(),
-        ms = start.elapsed().as_secs_f64() * 1000.0);
+        ms = took.as_secs_f64() * 1000.0);
     res
 }
 
 async fn health() -> ApiResult {
     ok(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
+}
+
+/// Readiness (ADR-017): the database answers and the seal verifies. The reason goes to the log, not to the caller.
+async fn ready(State(st): State<Shared>) -> Response {
+    match call(&st, |svc| svc.ready()).await {
+        Ok(()) => axum::Json(json!({"status": "ready"})).into_response(),
+        Err(ApiError(e)) => {
+            tracing::warn!(target: "guardchange::server", code = e.code, "not ready");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"status": "not_ready"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Prometheus text format for any valid token: create a scraper identity without grants (ADR-017).
+async fn metrics(State(st): State<Shared>, h: HeaderMap) -> Result<Response, ApiError> {
+    with_principal(&st, &h, |_, _| Ok(())).await?;
+    let ct = "text/plain; version=0.0.4; charset=utf-8";
+    Ok(([(header::CONTENT_TYPE, ct)], crate::metrics::render()).into_response())
 }
 
 async fn status(State(st): State<Shared>, h: HeaderMap) -> ApiResult {
@@ -643,6 +669,7 @@ pub async fn serve(
     let tcp = TcpListener::bind(addr).await?;
     tracing::info!(target: "guardchange::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
     let st: Shared = Arc::new(Mutex::new(svc));
+    crate::metrics::started();
     tokio::spawn(sweep_deadlines(st.clone()));
     let anchor = anchor.map(|(p, a)| (p, Arc::new(Mutex::new(a))));
     if let Some((p, a)) = &anchor {

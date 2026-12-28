@@ -45,6 +45,7 @@ Secret values · the master key · bearer tokens · grants (who can read what) �
 | T14 | Concurrent rotations corrupt state | partial unique index: one open rotation per secret; one current version | concurrency test |
 | T15 | Replay of a captured request | TLS prevents capture; operations are idempotent or state-checked | — |
 | T16 | Backups expose plaintext | backup = SQLite copy of sealed data; key not included; owner-only file (Unix mode, Windows ACL) | `emergency_revocation_and_backup_restore` |
+| T23 | Metrics publish the inventory or help tune a flood | `/v1/metrics` needs a token; process counters only, labels limited to the status code and the build version, values never derived from request data (ADR-017) | `metrics::tests`, `full_lifecycle_over_http` |
 | T22 | A damaged or tampered backup is restored, or a backup turns out unusable when needed | `server verify-backup` checks a backup (versions, chain, token MACs, seal) through a private copy, without changing it; docs/recovery.md | `e2e::a_backup_is_verified_without_being_changed` |
 | T17 | Lost master key | unrecoverable by design; operations doc requires an offline key backup | documented |
 | T19 | Master key possibly copied (staff change, host incident) | `server rotate-master-key`: verifies the audit chain, re-wraps all data keys, re-seals token rows, re-chains the audit log, atomically | `master_key_rotation_*` tests, e2e |

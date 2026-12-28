@@ -362,6 +362,53 @@ fn full_lifecycle_over_http() {
             .contains("content-security-policy: default-src 'none'; script-src 'self'")
     );
 
+    // Readiness and metrics (ADR-017): a scraper identity without grants reads counters that name no secret or
+    // identity; readiness turns 503 while the seal is broken under the running server and recovers when undone.
+    let get = |path: &str, token: &str| {
+        let mut http = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let auth = if token.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {token}\r\n")
+        };
+        http.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut res = String::new();
+        std::io::Read::read_to_string(&mut http, &mut res).unwrap();
+        res
+    };
+    assert!(get("/v1/ready", "").starts_with("HTTP/1.1 200"));
+    assert!(get("/v1/metrics", "").starts_with("HTTP/1.1 401"));
+    assert!(get("/v1/metrics", "sft_wrong").starts_with("HTTP/1.1 401"));
+    cli.ok(&root, &["identity", "create", "prometheus", "--kind", "service"]);
+    let scraper = cli.ok(&root, &["token", "create", "prometheus"]).trim().to_owned();
+    let m = get("/v1/metrics", &scraper);
+    assert!(
+        m.starts_with("HTTP/1.1 200") && m.contains("text/plain; version=0.0.4"),
+        "{m}"
+    );
+    assert!(m.contains("guardchange_http_responses_total{code=\"401\"}"), "{m}");
+    assert!(m.contains(&format!(
+        "guardchange_build_info{{version=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION")
+    )));
+    let body = m.split("\r\n\r\n").nth(1).unwrap();
+    for leak in ["database", "production", "api", "root", "prometheus", "sft_", VALUE] {
+        assert!(!body.contains(leak), "metrics mention {leak}");
+    }
+    let db = rusqlite::Connection::open(data.join("guardchange.db")).unwrap();
+    db.execute_batch("UPDATE identities SET disabled = 1 WHERE name = 'api'")
+        .unwrap();
+    let r = get("/v1/ready", "");
+    assert!(
+        r.starts_with("HTTP/1.1 503") && r.contains("not_ready") && !r.contains("authz"),
+        "{r}"
+    );
+    db.execute_batch("UPDATE identities SET disabled = 0 WHERE name = 'api'")
+        .unwrap();
+    assert!(get("/v1/ready", "").starts_with("HTTP/1.1 200"));
+    drop(db);
+
     // Access explanation, audit, verification.
     let inspect = cli.ok(&root, &["access", "inspect", "api", "--path", "database/production"]);
     assert!(

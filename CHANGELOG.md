@@ -5,6 +5,13 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+### Added
+
+- `GET /v1/ready` (no authentication): 503 when the database cannot be read or the authorization seal does not
+  verify, for load-balancer and orchestrator probes. `GET /v1/metrics`: Prometheus text format for any valid token
+  (HTTP responses by status code, a latency histogram, build info), with no label that names a secret or identity
+  (ADR-017).
+
 ## 1.3.0 - 2026-12-28
 
 Integrity and recovery (evolution milestone M2). Drop-in upgrade from 1.2 (schema 7; take a backup first, see
