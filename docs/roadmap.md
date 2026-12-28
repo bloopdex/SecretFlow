@@ -59,6 +59,8 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - ~~SDKs~~ — DONE 2026-12-27: `guardchange-client` (Rust; the CLI is built on it) and `sdk/typescript` (no runtime
   dependencies, tested against the real binary in CI). Not published to registries until the package name is decided
 - ~~OIDC workload identity exchange~~ — DONE 2026-12-28 in 1.5.0 (ADR-020)
+- ~~Master key protection and fault injection~~ — DONE 2026-12-28 in 1.6.0 (ADR-021: systemd credentials; kill, full-disk
+  and concurrency tests)
 
 ## Phase 7 — Dashboard: DONE 2026-12-27
 
