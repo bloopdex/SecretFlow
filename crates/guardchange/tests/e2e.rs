@@ -765,3 +765,83 @@ fn a_database_rolled_back_behind_its_anchor_is_refused() {
     ok(&["rotate-master-key", "--new-master-key-file", new_key.to_str().unwrap()]);
     assert!(ok(&["check", "--master-key-file", new_key.to_str().unwrap()]).contains("audit anchor extended"));
 }
+
+/// `server verify-backup` checks a backup through a private temporary copy: the backup is never changed, nothing is
+/// left behind, and a wrong key, a tampered or a foreign file fail.
+#[test]
+fn a_backup_is_verified_without_being_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("server")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data)
+            .output()
+            .unwrap()
+    };
+    assert!(server(&["init"]).status.success());
+    let backup = dir.path().join("b.db");
+    assert!(server(&["backup", "--out", backup.to_str().unwrap()]).status.success());
+    let verify = |file: &Path, extra: &[&str]| {
+        let mut args = vec!["verify-backup", "--backup", file.to_str().unwrap()];
+        args.extend(extra);
+        let o = server(&args);
+        (
+            o.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    };
+    let leftovers = || {
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("guardchange-verify-")
+            })
+            .count()
+    };
+    let (before, temps) = (std::fs::read(&backup).unwrap(), leftovers());
+    let (ok, text) = verify(&backup, &[]);
+    assert!(ok && text.starts_with("OK"), "{text}");
+    assert!(std::fs::read(&backup).unwrap() == before, "the backup was changed");
+    assert_eq!(leftovers(), temps, "a temporary copy was left behind");
+
+    let other_key = dir.path().join("other.key");
+    assert!(
+        Command::new(BIN)
+            .args(["server", "init", "--data-dir"])
+            .arg(dir.path().join("other"))
+            .arg("--master-key-file")
+            .arg(&other_key)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let (ok, text) = verify(&backup, &["--master-key-file", other_key.to_str().unwrap()]);
+    assert!(!ok && text.contains("master key"), "{text}");
+
+    let tampered = dir.path().join("tampered.db");
+    std::fs::copy(&backup, &tampered).unwrap();
+    rusqlite::Connection::open(&tampered)
+        .unwrap()
+        .execute_batch("UPDATE grants SET path = 'other/**'")
+        .unwrap();
+    let (ok, text) = verify(&tampered, &[]);
+    assert!(!ok && text.contains("authorization seal BROKEN"), "{text}");
+
+    let foreign = dir.path().join("foreign.db");
+    std::fs::write(&foreign, "not a database at all").unwrap();
+    assert!(!verify(&foreign, &[]).0);
+    assert!(!verify(&dir.path().join("missing.db"), &[]).0);
+    assert_eq!(leftovers(), temps, "a temporary copy was left behind after a failure");
+}
