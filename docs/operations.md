@@ -75,23 +75,9 @@ It does not check TLS certificate expiry (ADR-018).
 - Startup verifies the newest audit event with the loaded key and refuses to start with the wrong master key. It also
   refuses to start when the authorization seal does not verify (see *Authorization seal*).
 
-Example systemd unit:
+Service units (systemd, with a daily verified backup timer), the container image and the Windows options:
+[deployment.md](deployment.md).
 
-```ini
-[Service]
-ExecStart=/usr/local/bin/guardchange server run --data-dir /var/lib/guardchange --master-key-file /etc/guardchange/master.key
-User=guardchange
-NoNewPrivileges=true
-ProtectSystem=strict
-ReadWritePaths=/var/lib/guardchange
-PrivateTmp=true
-UMask=0077
-```
-
-**Windows.** GuardChange has no Windows service integration (it does not answer the Service Control Manager). Run
-`guardchange server run` from a Task Scheduler task ("run whether the user is logged on or not", at startup, as the
-account that ran `init`), or under a service wrapper you already use. Ctrl-C drains requests; a hard stop is safe
-too, because every operation is one SQLite transaction.
 
 ## Backup and restore
 

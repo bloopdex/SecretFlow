@@ -1,0 +1,61 @@
+# GuardChange server (docs/deployment.md). Hardened for `systemd-analyze security`; tested in CI (job `systemd`).
+# Layout: database in /var/lib/guardchange (StateDirectory), master key in /etc/guardchange/master.key, both owned by
+# the `guardchange` user, mode 0600/0700.
+[Unit]
+Description=GuardChange secrets lifecycle server
+Documentation=https://github.com/bloopdex/guardchange/blob/main/docs/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=guardchange
+Group=guardchange
+Environment=GUARDCHANGE_DATA_DIR=/var/lib/guardchange
+Environment=GUARDCHANGE_MASTER_KEY_FILE=/etc/guardchange/master.key
+Environment=GUARDCHANGE_LISTEN=127.0.0.1:8200
+# Serving beyond loopback: GUARDCHANGE_TLS_CERT and GUARDCHANGE_TLS_KEY, or GUARDCHANGE_BEHIND_TLS_PROXY=true.
+# An audit anchor (ADR-015) belongs where whoever can replace the database cannot, for example another mount:
+# Environment=GUARDCHANGE_ANCHOR_FILE=/srv/guardchange-anchor/anchor.json
+EnvironmentFile=-/etc/guardchange/guardchange.env
+ExecStart=/usr/local/bin/guardchange server run
+# SIGTERM drains in-flight requests; every operation is one SQLite transaction, so a kill is safe too.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+StateDirectory=guardchange
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateUsers=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target

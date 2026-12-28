@@ -3,7 +3,8 @@ name: release
 # - the tag matches the workspace version;
 # - the changelog has a section for that version;
 # - every CI gate passes.
-# The release publishes archives for Linux, Windows and macOS with SHA-256 checksums.
+# The release publishes archives for Linux, Windows and macOS with SHA-256 checksums, and the container image on
+# GHCR (ghcr.io/bloopdex/guardchange), each tested before it is published.
 #
 # A manual run (workflow_dispatch) is a release candidate: same checks and builds, uploaded as workflow artifacts only.
 on:
@@ -69,6 +70,7 @@ jobs:
           d=$(mktemp -d)
           "$bin" server init --data-dir "$d" > /dev/null
           "$bin" server check --data-dir "$d"
+          "$bin" server check-config --data-dir "$d" --listen 127.0.0.1:0
       - name: Package
         shell: bash
         run: |
@@ -100,9 +102,42 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: release, path: dist }
 
+  # The container image is built and tested here; a tag push publishes it to GHCR as X.Y.Z, X.Y and latest.
+  image:
+    needs: [check, ci]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test the image
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          docker build -t guardchange:release \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" .
+          scripts/test-container.sh guardchange:release
+      - name: Publish to GHCR
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER}/guardchange"
+          for t in "$VERSION" "${VERSION%.*}" latest; do
+            docker tag guardchange:release "$repo:$t"
+            docker push "$repo:$t"
+          done
+          docker inspect --format '{{index .RepoDigests 0}}' "$repo:$VERSION"
+
   github-release:
     if: github.event_name == 'push'
-    needs: [check, checksums]
+    needs: [check, checksums, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

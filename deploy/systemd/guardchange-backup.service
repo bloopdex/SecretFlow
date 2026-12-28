@@ -1,0 +1,39 @@
+# Daily backup (guardchange-backup.timer): a consistent copy while the server runs, verified, then old copies removed.
+# Keep /var/backups/guardchange on other storage than the database, and the master key apart from both.
+[Unit]
+Description=GuardChange backup, verification and retention
+Documentation=https://github.com/bloopdex/guardchange/blob/main/docs/deployment.md
+
+[Service]
+Type=oneshot
+User=guardchange
+Group=guardchange
+Environment=GUARDCHANGE_DATA_DIR=/var/lib/guardchange
+Environment=GUARDCHANGE_MASTER_KEY_FILE=/etc/guardchange/master.key
+Environment=RETENTION_DAYS=14
+EnvironmentFile=-/etc/guardchange/guardchange.env
+# A failed verification fails the unit (and any OnFailure= alert) and keeps every older copy.
+ExecStart=/bin/sh -ec 'f=/var/backups/guardchange/guardchange-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).db; \
+  /usr/local/bin/guardchange server backup --out "$f"; \
+  /usr/local/bin/guardchange server verify-backup --backup "$f"; \
+  find /var/backups/guardchange -name "guardchange-*.db" -type f -mtime +"$RETENTION_DAYS" -delete'
+UMask=0077
+StateDirectory=guardchange
+StateDirectoryMode=0700
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/backups/guardchange
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
