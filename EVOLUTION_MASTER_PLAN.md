@@ -51,46 +51,78 @@ verified on GitHub.
   - each procedure exercised by a test or the walkthrough.
 - **Threat model updated; independent review; every confirmed finding fixed with a regression test.**
 
-### M3, 1.4.0: Stage H, operational maturity
+### M3, 1.4.0: Stage H, operational maturity (released 2026-12-28, `v1.4.0`)
 
-- Readiness endpoint and Prometheus metrics without labels that carry secrets. Configuration validation command.
-- A Windows service, if it can be done safely without `unsafe`, or a documented decision.
-- Systemd hardening tested in CI.
-- A container image (distroless, non-root), as Weftcheck does. Backup scheduling guidance; retention.
+- Done: readiness and metrics (ADR-017), `server check-config` (ADR-018), tested systemd units with a verified backup
+  timer, a distroless non-root image on GHCR, and a documented decision against a native Windows service (ADR-019).
 
-### M4: Stage B, workload identity (OIDC)
+## Re-plan after M3 (2026-12-28)
 
-- Trust configuration, JWT verification with a maintained JOSE crate, JWKS caching and rotation, claim rules,
-  short-lived tokens, audit.
-- Negative tests: expired, wrong issuer or audience, `alg: none`, key confusion, replay, malformed input. A real
-  GitHub Actions login in CI.
-- Additive, so a 1.x minor, unless the policy work in M5 changes the model.
+The remaining milestones were re-ranked against the code, the threat model and the BloopLab decision priorities:
+security, then data integrity, then reliability. Each is additive unless its ADR shows a stable surface that must
+break. The version numbers below are the expected minors, not promises.
 
-### M5: Stage D, policy model
+### M4, 1.5.0: workload identity (OIDC token exchange)
 
-- Roles and namespaces, access reviews, expiry, policy simulation and explanation, separation of duties.
-- Whether this needs 2.0.0 is decided by ADR: a 2.0.0 only if path or grant semantics must change incompatibly. The
-  migration tool, rollback and compatibility tests come first.
+- Problem: every CI job or workload needs a long-lived `sft_` token, stored as a CI secret. This is the most common
+  way secrets managers leak credentials.
+- Plan:
+  - an operator-managed trust file (issuer, audience, subject and claim rules, the identity to map to, TTL);
+  - `POST /v1/auth/oidc` exchanges a verified JWT for a short-lived `sft_` token of that identity, so grants apply
+    unchanged;
+  - JWT verification with a maintained JOSE crate; JWKS discovered, cached and refreshed per issuer, or pinned;
+  - an explicit algorithm allow-list;
+  - replay refused by `jti`;
+  - every exchange audited.
+- Tests:
+  - negative: expired, not yet valid, wrong issuer, wrong audience, `alg: none`, HS256 key confusion, unknown
+    `kid`, a bad signature, replay, malformed input, claim mismatch, a disabled identity;
+  - a CI job exchanges a real GitHub Actions OIDC token and reads a secret.
 
-### M6: Stage C, dynamic credentials
+### M5, 1.6.0: key protection and failure behaviour
 
-- A PostgreSQL provider with leases (create, renew, revoke, expire, crash recovery), tested against a real
-  PostgreSQL in CI.
-- Other providers only with demand and tests.
-- A provider architecture that might justify 3.0.0, decided by ADR.
+- Problem: the master key is a plain file next to an operator's other files. Failure modes (a crash mid-rotation,
+  disk full, concurrent administration) are covered by reasoning about transactions more than by tests.
+- Plan:
+  - master key delivered by systemd credentials (`LoadCredentialEncrypted=`, sealed to the TPM2 or the host key),
+    documented and tested in the `systemd` CI job;
+  - an evaluation of external KMS (envelope with a cloud KMS key) by ADR, implemented only if it can be tested
+    for real;
+  - fault-injection tests: kill -9 during a rotation, a master-key rotation and a backup; a full disk (a small tmpfs
+    in CI); concurrent administration from two processes.
 
-### M7: Stages E, F, G
+### M6, 1.7.0: an external audit witness
 
-- Integrations: a GitHub Actions action and Kubernetes delivery through the agent.
-- Dashboard work for the new capabilities.
-- Scale measurements before any architecture change.
+- Problem: ADR-015 anchors to a file, and the same host often controls both the file and the database.
+- Plan: an ADR comparing a remote witness, such as S3-compatible object storage with object lock (tested against
+  MinIO in CI), with an HTTP witness or a signed checkpoint pushed elsewhere. Implement the simplest one that keeps
+  the rollback guarantee when the host is compromised. Define behaviour during unavailability (fail closed or
+  degraded, explicit) and recovery after anchor loss.
 
-### M8: Maturity release
+### M7: dynamic PostgreSQL credentials (leases)
 
-- A complete security review, the compatibility contract, the support policy, verified artifacts, published packages
-  (crates.io and npm) once the name and ownership are settled.
-- Labelled 4.0.0 only if earlier majors happened for real reasons and this release carries the mature-platform
-  contract. Otherwise the correct version, explained.
+- Problem: static database passwords are the most common secret GuardChange holds. Short-lived, per-workload
+  credentials remove most of their risk.
+- Plan:
+  - a lease model (create, renew, revoke, expire, crash recovery) and a PostgreSQL provider, tested against a real
+    PostgreSQL in CI;
+  - a provider interface only as general as one real provider needs.
+- Whether leases change a stable surface enough to need a major version is decided by its ADR.
+
+### M8: policy model
+
+- Roles or namespaces, access reviews, separation of duties, policy simulation.
+- A major version only if grant or path semantics must change incompatibly. The migration tool and the
+  compatibility tests against real historical data come first.
+
+### M9: maturity release
+
+- Packaging decision (crates.io, npm) after a name and ownership check.
+- Build provenance (GitHub artifact attestations) for archives and images.
+- The compatibility contract and support policy.
+- A full independent security review.
+- The final version number explained: 4.0.0 only if the history above justified majors for real reasons;
+  otherwise the truthful number and why.
 
 ## Rejected or deferred up front
 

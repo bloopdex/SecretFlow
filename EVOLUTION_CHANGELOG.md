@@ -36,3 +36,22 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
 - PR #13 merged: `/v1/ready` and `/v1/metrics` (ADR-017). Independent review: no code issue; documentation overstatements
   (labels, audit of token-less scrapes) fixed before merge. Mutation: readiness without the seal check is caught. Three
   CodeQL log-injection alerts on e2e assertion messages dismissed as test-only (same as #6).
+- Rename follow-up: 10 CodeQL alerts re-opened under the new paths (`crates/guardchange/...`) were each re-read and
+  dismissed with a reason (test-only code, an RFC test vector, typed serde input, CLI messages that print ids, names
+  and paths but never a value or token). 0 open after.
+- PR #14 merged: `server check-config` (ADR-018). Independent review: 2 important findings fixed before merge (a key
+  readable by others failed although `run` accepts it, which would block container secret mounts; no-write tests
+  blind to WAL-only writes), and the minor ones. Mutations caught: an always-passing permission check, a preflight
+  that skips the seal.
+- PR #15 merged: deployment packaging (ADR-019). First runs of the CI jobs: `systemd` exposure 1.1, `container` OK.
+- PR #16 merged: release 1.4.0 preparation with the fixes from the independent pre-release review of `v1.3.0..main`:
+  5 important findings (the anchor not writable under the hardened unit while the server only logged it, so `run`
+  now anchors at startup and refuses; a proxy-variable typo read as true; a non-numeric image user that Kubernetes
+  cannot verify; an image tag the docs used but the release never pushed; `latest` movable by an older patch) and
+  4 low ones, all fixed.
+- **1.4.0 released**: dry run 52213498463, tag `v1.4.0` (annotated, `2f35b0b`), release run 52214934697. Published
+  archives verified against `SHA256SUMS` and an independent hash; both Windows binaries print `guardchange 1.4.0`;
+  walkthrough 62/62 and an upgrade from published 1.3.0 on the published binary. `ghcr.io/bloopdex/guardchange`
+  tags `1.4.0`, `1.4`, `1` and `latest` resolve anonymously to the pushed digest `sha256:40bfa145…c8ac4`.
+- Re-plan after M3 (EVOLUTION_MASTER_PLAN.md): M4 OIDC exchange, M5 key protection and fault injection, M6 external
+  audit witness, M7 PostgreSQL leases, M8 policy model, M9 maturity release.

@@ -53,3 +53,11 @@ Repeated on 2026-12-28 with the release build and again with the published 1.3.0
 published 1.0.0 binary: **62 checks passed, 0 failed** both times, no token or value in the server log. The published
 binary also upgraded an installation made by the published 1.2.0 binary (`scripts/upgrade-from-release.sh`), and
 1.2.0 then refused the schema 7 file.
+
+## 1.4.0 run (operations)
+
+Repeated on 2026-12-28 with the release build (before and after the pre-release review fixes) and the published 1.4.0
+Windows binary, each against the published 1.0.0 binary: **62 checks passed, 0 failed** every time, no token or value
+in the server log. The published binary also upgraded an installation made by the published 1.3.0 binary; 1.3.0 still
+opens the result, since 1.4 changes no schema. The new deployment paths (systemd units, container image) are exercised
+by the CI jobs `systemd` and `container` rather than by this Windows walkthrough.
