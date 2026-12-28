@@ -20,6 +20,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
+use crate::oidc::Trust;
 use guardchange_core::Error;
 use guardchange_core::audit::Anchor;
 use guardchange_core::model::IdentityKind;
@@ -110,7 +111,7 @@ fn ui(body: &'static str, content_type: &'static str) -> Response {
     (headers, body).into_response()
 }
 
-fn router(st: Shared) -> Router {
+fn router(st: Shared, oidc: Option<Arc<Trust>>) -> Router {
     Router::new()
         .route("/ui", get(|| async { axum::response::Redirect::permanent("/ui/") }))
         .route("/ui/", get(|| async { ui(UI_INDEX, "text/html; charset=utf-8") }))
@@ -138,6 +139,10 @@ fn router(st: Shared) -> Router {
         .route("/v1/access/{identity}", get(inspect))
         .route("/v1/audit", get(audit_list))
         .route("/v1/audit/verify", get(audit_verify))
+        .route(
+            "/v1/auth/oidc",
+            post(move |State(st): State<Shared>, body: axum::Json<OidcRequest>| oidc_exchange(st, oidc, body.0)),
+        )
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn(access_log))
         .with_state(st)
@@ -425,6 +430,31 @@ async fn token_post(State(st): State<Shared>, h: HeaderMap, Path(rest): Path<Str
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OidcRequest {
+    token: zeroize::Zeroizing<String>,
+    identity: Option<String>,
+}
+
+/// ADR-020: a verified workload JWT buys a short-lived token of the identity a trust rule maps it to. Verification
+/// (which may fetch issuer keys) runs outside the service lock; why a token was refused goes to the audit log only.
+async fn oidc_exchange(st: Shared, trust: Option<Arc<Trust>>, req: OidcRequest) -> ApiResult {
+    let Some(trust) = trust else {
+        return Err(Error::not_found("operation").into());
+    };
+    let verified = tokio::task::spawn_blocking(move || trust.verify(&req.token, req.identity.as_deref()))
+        .await
+        .map_err(|_| Error::internal("worker task failed"))?;
+    match verified {
+        Ok(x) => ok(call(&st, move |s| s.exchange_oidc(&x)).await?),
+        Err(reason) => {
+            tracing::info!(target: "guardchange::server", reason, "oidc exchange refused");
+            call(&st, move |s| Err(s.refuse_exchange(reason))).await
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct IdentityQuery {
     identity: Option<String>,
 }
@@ -665,6 +695,7 @@ pub async fn serve(
     addr: SocketAddr,
     tls: Option<Arc<ServerConfig>>,
     anchor: Option<(PathBuf, Anchor)>,
+    oidc: Option<Arc<Trust>>,
 ) -> std::io::Result<()> {
     let tcp = TcpListener::bind(addr).await?;
     tracing::info!(target: "guardchange::server", addr = %tcp.local_addr()?, tls = tls.is_some(), "listening");
@@ -675,7 +706,7 @@ pub async fn serve(
     if let Some((p, a)) = &anchor {
         tokio::spawn(keep_anchor(st.clone(), p.clone(), a.clone()));
     }
-    let served = serve_until_shutdown(st.clone(), tcp, tls).await;
+    let served = serve_until_shutdown(st.clone(), tcp, tls, oidc).await;
     if let Some((p, a)) = anchor {
         // A clean shutdown leaves no window: the anchor holds the final head.
         if call(&st, move |svc| {
@@ -691,15 +722,20 @@ pub async fn serve(
     served
 }
 
-async fn serve_until_shutdown(st: Shared, tcp: TcpListener, tls: Option<Arc<ServerConfig>>) -> std::io::Result<()> {
+async fn serve_until_shutdown(
+    st: Shared,
+    tcp: TcpListener,
+    tls: Option<Arc<ServerConfig>>,
+    oidc: Option<Arc<Trust>>,
+) -> std::io::Result<()> {
     match tls {
         Some(cfg) => {
-            axum::serve(TlsListener::new(tcp, cfg)?, router(st))
+            axum::serve(TlsListener::new(tcp, cfg)?, router(st, oidc))
                 .with_graceful_shutdown(shutdown_signal())
                 .await
         }
         None => {
-            axum::serve(tcp, router(st))
+            axum::serve(tcp, router(st, oidc))
                 .with_graceful_shutdown(shutdown_signal())
                 .await
         }

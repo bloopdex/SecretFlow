@@ -58,7 +58,7 @@ Versions are milestones, not promises: a major version is cut only at a real com
   adoption evidence the core differentiator depends on, client-side only
 - ~~SDKs~~ — DONE 2026-12-27: `guardchange-client` (Rust; the CLI is built on it) and `sdk/typescript` (no runtime
   dependencies, tested against the real binary in CI). Not published to registries until the package name is decided
-- OIDC workload identity exchange (GitHub Actions, Kubernetes service-account tokens) for 3.x
+- ~~OIDC workload identity exchange~~ — DONE 2026-12-28 in 1.5.0 (ADR-020)
 
 ## Phase 7 — Dashboard: DONE 2026-12-27
 

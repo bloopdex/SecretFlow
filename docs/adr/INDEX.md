@@ -21,3 +21,4 @@
 | [019](019-deployment-packaging.md) | Tested systemd units with a verified backup timer, a distroless non-root image on GHCR, no native Windows service |
 | [018](018-check-config.md) | `server check-config`: read-only preflight of `run`'s configuration; exit 1 on what `run` refuses or what is unsafe |
 | [017](017-readiness-and-metrics.md) | `/v1/ready` reflects the seal; `/v1/metrics` serves process counters (labels: status code, build version) to any valid token |
+| [020](020-oidc-token-exchange.md) | `POST /v1/auth/oidc`: a verified workload JWT buys a short-lived token of the identity a trust rule maps it to; `jti` replay refused (schema 8) |

@@ -5,6 +5,18 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+Workload identity (evolution milestone M4). Schema 8: the upgrade is automatic, and a 1.4 binary refuses the
+upgraded database, so take a `server backup` first.
+
+### Added
+
+- `POST /v1/auth/oidc` and `guardchange token exchange`: a CI job or workload exchanges the identity token its
+  platform issued (GitHub Actions, GitLab CI, Kubernetes, any OpenID Connect issuer) for a short-lived token of an
+  existing identity, so no long-lived token has to be stored as a CI secret (ADR-020). Issuers and rules come from
+  a trust file given to `server run --oidc-trust-file`; `server check-config` validates it. Every rule must
+  constrain `sub`; asymmetric algorithms only; keys discovered and cached per issuer, or pinned; a JWT is exchanged
+  at most once (`jti`); every exchange and refusal is audited. Tested in CI against real GitHub Actions tokens.
+
 ## 1.4.0 - 2026-12-28
 
 Operations (evolution milestone M3). Drop-in upgrade from 1.3: no schema change, and 1.3 still opens the database
