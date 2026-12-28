@@ -288,7 +288,7 @@ anchor detects that (*Audit anchors*).
 ## Access review and policy simulation
 
 `guardchange access review` is the periodic review (ADR-024): every identity with its last audited activity, live
-tokens, and each grant with the last time it decided an allowed operation. Keep the `--json` output as the dated
+tokens, and each grant with the last time it allowed an audited operation. Keep the `--json` output as the dated
 record; the review is also recorded in the audit log (`access.review`, with the audit head it was built from).
 
 ```bash
@@ -296,14 +296,14 @@ guardchange access review --unused-days 90            # findings: inactive, unus
 guardchange --json access review > access-review-$(date +%F).json
 ```
 
-- `unused` means the grant decided no audited operation in the window. It is reported only for grants made of
+- `unused` means the grant allowed no audited operation in the window. It is reported only for grants made of
   `read`, `write` and `revoke`, whose every use is audited. Grants with `list`, `audit`, `admin` or `rotate` show
-  "not audited" with no `unused` finding (listing, inspecting and reading staged versions leave no attributable
+  their last audited use marked "(partial)", with no `unused` finding (listing, inspecting and reading staged versions leave no attributable
   event), and an identity holding one is never reported `inactive`.
 - The audit chain is checked for consistency, not against your anchor: after an incident, run `server check` first.
 - The review holds the server while it reads the audit log: on a large log, run it off-peak.
-- A grant that another, earlier grant always overrides shows as unused: it never decides. That is usually worth
-  removing too.
+- Overlapping grants are all credited with a use they each allow, so a permanent grant behind a temporary one is not
+  reported unused. Use `access simulate` to see whether one of them is redundant.
 - `same grants:` lists identities that hold identical grants.
 - The review refuses to run on a broken audit chain (`audit_chain_broken`): restore a backup or investigate first.
 

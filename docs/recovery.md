@@ -114,8 +114,8 @@ Evidence: `rotation_steps_survive_a_restart_between_them`,
 1. `guardchange token revoke <id>`. This also revokes the tokens it issued for itself. Or `guardchange identity
    disable <name>`, which stops every token of that identity.
 2. Review what it did: `guardchange audit list --json`, filtered on `actor` (for example with `jq`). Rotate the secrets it could read
-   (`guardchange access inspect <identity>`). `guardchange access review` shows every grant that identity used and
-   when.
+   (`guardchange access inspect <identity>`). `guardchange access review` shows when its grants were last used
+   through audited operations (reads of lists and staged versions are not seen, so absence is not proof).
 
 Evidence: `tokens_expire_revoke_and_follow_their_identity`, `revoking_a_token_revokes_the_tokens_it_issued_for_itself`,
 `grants_expire_and_access_inspect_explains`.

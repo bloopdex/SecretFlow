@@ -9,7 +9,7 @@ Access review and policy simulation (evolution milestone M8). No schema change: 
 database. Grant semantics and existing routes are unchanged; each review adds an `access.review` audit event.
 
 - Access review (ADR-024): `guardchange access review [--unused-days N]` (`GET /v1/access:review`) lists every
-  identity with its last audited activity and live tokens, and each grant with the last time it decided an allowed
+  identity with its last audited activity and live tokens, and each grant with the last time it allowed an audited
   operation, derived from the verified audit log. Findings: `inactive`, `unused`, `expired`, `token_without_expiry`,
   `disabled_with_grants`, `admin_everywhere`; `unused` only for grants made of `read`, `write` and `revoke`, whose every
   use is audited. Identities with identical grants are listed together. Refused on a

@@ -106,3 +106,11 @@ no schema change, so 1.7.0 still opens the file afterwards. The PostgreSQL provi
 passed against PostgreSQL 17 in CI (`postgres` job); there is no PostgreSQL on the Windows machine.
 Repeated with the **published** 1.8.0 Windows binary (from the release archive, verified against `SHA256SUMS`): 62
 passed, 0 failed, no leak; it opened an installation made by the published 1.7.0 binary.
+
+## 1.9.0 run (access review and policy simulation)
+
+Repeated on 2026-12-28 with the release build (after the pre-release review fixes) against the published 1.0.0
+binary, in an empty work directory: **62 checks passed, 0 failed**, no token or value in the server log. The release
+build also opened an installation made by the published 1.8.0 binary (`scripts/upgrade-from-release.sh`); 1.9.0 has
+no schema change, so 1.8.0 still opens the file afterwards. `access review` and `access simulate` are covered by
+`crates/guardchange/tests/e2e.rs` and the core service tests rather than by the walkthrough script.

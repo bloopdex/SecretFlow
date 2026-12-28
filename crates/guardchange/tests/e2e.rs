@@ -430,12 +430,15 @@ fn full_lifecycle_over_http() {
     let proposed = dir.path().join("proposed.json");
     std::fs::write(
         &proposed,
-        r#"[{"identity": "api", "actions": ["read"], "path": "payments/*", "environment": "production"}]"#,
+        r#"[{"identity": "api", "actions": ["read"], "path": "payments/*", "environment": "production", "expires_at": 4102444800}]"#,
     )
     .unwrap();
     let sim = cli.ok(&root, &["access", "simulate", proposed.to_str().unwrap()]);
     assert!(
-        sim.contains("database/production") && sim.contains("lost") && sim.contains("remove: guardchange grant remove"),
+        sim.contains("database/production")
+            && sim.contains("lost")
+            && sim.contains("remove: guardchange grant remove")
+            && sim.contains("--expires-in-seconds "),
         "{sim}"
     );
     assert_eq!(
