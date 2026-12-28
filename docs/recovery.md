@@ -173,8 +173,9 @@ them; that is the point:
 
 If the server refuses to start because the witness is unreachable, fix the network or the storage, then start it
 again. Do not switch to `--anchor-file` to get around it: that drops the protection the witness provides. If the
-witness prefix was emptied, which only a bucket administrator can do, `server anchor --reset --reason ...` writes a
-new first entry.
+witness prefix was emptied (by a bucket administrator, or the configuration was pointed at a new prefix), `server
+anchor --reset --reason ...` writes a new first entry. If nobody on your side did that, treat it as an incident:
+compare the old prefix's newest entry with the live log (operations.md, *Audit witness*, "What it does not stop").
 
 Evidence: `e2e::a_database_rolled_back_behind_its_anchor_is_refused`, `an_anchor_detects_rollback_truncation_and_rewrites`,
 `scripts/test-witness.sh` (CI `witness`).

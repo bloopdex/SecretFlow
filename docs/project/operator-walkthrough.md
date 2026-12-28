@@ -92,3 +92,4 @@ Repeated on 2026-12-28 with the release build against the published 1.0.0 binary
 token or value in the server log. The release build also opened an installation made by the published 1.6.0 binary
 (`scripts/upgrade-from-release.sh`). 1.7.0 has no schema change, so 1.6.0 still opens the file afterwards. The witness
 (`scripts/test-witness.sh`) passed against SeaweedFS 4.59 on Windows locally and on Linux in CI (`witness` job).
+Repeated after the pre-release review fixes: 62 passed, 0 failed, no leak; the 1.6.0 upgrade passed again.

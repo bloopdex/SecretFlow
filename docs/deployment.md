@@ -97,10 +97,11 @@ sudo WITH_KEY=host guardchange-rotate-credential /media/usb-key   # no TPM: the 
 ```
 
 Before it changes anything, it checks that it can encrypt with `WITH_KEY` on this machine and write to the escrow
-directory, and finds the anchor file from the unit's `Environment=` and `guardchange.env` (or `ANCHOR_FILE=`). It
+directory. It finds the anchor file or the witness configuration from the unit's `Environment=` and `guardchange.env`
+(or `ANCHOR_FILE=` / `WITNESS_FILE=`). It
 stops the server, the backup timer and any running backup, then:
 - takes a `pre-rekey-<time>.db` backup;
-- rotates, passing the anchor file from `guardchange.env` if one is set;
+- rotates, passing the anchor file or witness if one is set;
 - encrypts the new key and checks that the credential decrypts back to it;
 - copies the new key to the escrow directory;
 - keeps the previous credential as `guardchange.master.key.<time>.old`, which opens only backups taken before then;
