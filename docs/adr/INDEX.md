@@ -26,3 +26,4 @@
 | [022](022-external-audit-witness.md) | An optional audit witness in S3-compatible storage: one object per anchored head, deletes denied to the server by bucket policy; fails closed at startup, logged and counted while running |
 | [023](023-postgres-alternating-roles.md) | PostgreSQL credentials rotated through two alternating login roles, gated by adoption; provider `generate` and `retire` phases; no lease engine |
 | [024](024-access-review-and-simulation.md) | `access review` (last use derived from the verified audit log, findings, audited) and `access simulate` (decisions a grants file would change); no roles |
+| [025](025-maturity-release.md) | Build provenance attestations for every release file and the image; the TypeScript SDK as an installable release asset, no registry publishing; the compatibility contract extended; 1.10.0, not a major |

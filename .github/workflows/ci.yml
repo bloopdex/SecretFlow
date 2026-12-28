@@ -41,6 +41,9 @@ jobs:
       - run: cargo build --locked -p guardchange
       - working-directory: sdk/typescript
         run: npm ci && npm run typecheck && npm test
+      # The package as released (ADR-025): compiled JavaScript with types, installable from the release asset.
+      - working-directory: sdk/typescript
+        run: npm pack && ../../scripts/test-sdk-package.sh guardchange-client-*.tgz
 
   # Every published release upgrades to this build: real old binaries, so a format change cannot pass (ADR-014).
   upgrade:

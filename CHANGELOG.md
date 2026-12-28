@@ -5,6 +5,13 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- Build provenance (ADR-025): every release file and the container image get a signed SLSA build provenance
+  attestation; verify with `gh attestation verify` (SECURITY.md, *Verifying a release*).
+- The TypeScript SDK is now installable: it was published as TypeScript source, which Node refuses to load from
+  `node_modules`. Releases attach `guardchange-client-X.Y.Z.tgz` (compiled JavaScript with type declarations).
+- docs/compatibility.md covers every surface added since 1.0 (anchor and witness formats, the OIDC trust file, the
+  provider protocol, metrics, the container image, release assets); SECURITY.md states the support policy.
+
 ## 1.9.0 - 2026-12-28
 
 Access review and policy simulation (evolution milestone M8). No schema change: a 1.8 binary still opens a 1.9

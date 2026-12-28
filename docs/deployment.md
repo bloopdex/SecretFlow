@@ -11,6 +11,8 @@ Whatever the method:
 - Run `guardchange server check-config` with the same settings before every start, restart or upgrade.
 - Probe readiness at `/v1/ready`, and liveness at `/v1/health`. Scrape `/v1/metrics` with a grant-less token.
 - Back up daily, verify every backup (`server verify-backup`), and keep backups on other storage.
+- Verify what you install: `SHA256SUMS` and the build provenance attestation of the archive or image (SECURITY.md,
+  *Verifying a release*).
 
 ## Linux with systemd
 

@@ -57,7 +57,7 @@ Versions are milestones, not promises: a major version is cut only at a real com
 - ~~Agent~~ — DONE 2026-12-27: `guardchange agent` (render → reload → acknowledge). First because it strengthens the
   adoption evidence the core differentiator depends on, client-side only
 - ~~SDKs~~ — DONE 2026-12-27: `guardchange-client` (Rust; the CLI is built on it) and `sdk/typescript` (no runtime
-  dependencies, tested against the real binary in CI). Not published to registries until the package name is decided
+  dependencies, tested against the real binary in CI). Not on registries (ADR-025): the TypeScript package is a release asset
 - ~~OIDC workload identity exchange~~ — DONE 2026-12-28 in 1.5.0 (ADR-020)
 - ~~Master key protection and fault injection~~ — DONE 2026-12-28 in 1.6.0 (ADR-021: systemd credentials; kill, full-disk
   and concurrency tests)
@@ -66,6 +66,9 @@ Versions are milestones, not promises: a major version is cut only at a real com
   against until the review's `shared_grant_sets` shows demand
 - ~~External audit witness~~ — DONE 2026-12-28 in 1.7.0 (ADR-022: S3-compatible storage, deletes denied by bucket
   policy)
+- ~~Maturity release~~ — for 1.10.0 (ADR-025): build provenance attestations, the TypeScript SDK as an installable
+  release asset, the compatibility contract for every surface added since 1.0, a full security review. No major
+  version: nothing stable changed incompatibly
 
 ## Phase 7 — Dashboard: DONE 2026-12-27
 
