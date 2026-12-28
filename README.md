@@ -67,10 +67,17 @@ A modular monolith with all the rules in `guardchange-core`. Details:
 
 ## Installation
 
-Release archives are on [GitHub Releases](https://github.com/bloopdex/guardchange/releases). Or build from source (Rust ≥ 1.89):
+Release archives are on [GitHub Releases](https://github.com/bloopdex/guardchange/releases), the image is
+`ghcr.io/bloopdex/guardchange`, and the crate is on crates.io (Rust ≥ 1.89):
 
 ```bash
-git clone https://github.com/bloopdex/guardchange && cd GuardChange
+cargo install guardchange --locked
+```
+
+Or build from source:
+
+```bash
+git clone https://github.com/bloopdex/guardchange && cd guardchange
 cargo build --release -p guardchange      # → target/release/guardchange
 ```
 

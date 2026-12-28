@@ -92,35 +92,26 @@ binaries, not only the test suite.
 
 ## Package distribution
 
-The application ships as attested GitHub release assets (Linux, Windows, macOS archives and `SHA256SUMS`) and as
-`ghcr.io/bloopdex/guardchange`. The TypeScript SDK ships as the attested release asset
-`guardchange-client-X.Y.Z.tgz` (docs/sdk.md). The Rust client is a git dependency pinned to a tag.
+| Channel | What | How it is published |
+|---|---|---|
+| GitHub Releases | archives for Linux, Windows and macOS, `guardchange-client-X.Y.Z.tgz`, `SHA256SUMS`, each attested | `release.yml`, on the tag |
+| GHCR | `ghcr.io/bloopdex/guardchange`, attested | `release.yml`, on the tag |
+| crates.io | `guardchange` (server and CLI, `cargo install guardchange --locked`), `guardchange-client`, `guardchange-core` (internal, pinned exactly) | `release.yml` job `registries`, after the GitHub release |
+| npm | `guardchange-client`: the attested release file, byte for byte | the same job |
 
-**Nothing is on crates.io or npm.** On 2026-12-28 the names `guardchange`, `guardchange-core` and
-`guardchange-client` were unclaimed on both registries. Publishing 1.10.0 was not possible:
-
-- **The v1.10.0 source cannot be published as it is.** Every crate has `publish = false`, the workspace path
-  dependencies carry no version, and `sdk/typescript/package.json` has `"private": true`. Publishing would need a
-  manifest change, so the uploaded "1.10.0" would not be the tagged source.
-- **No secure credentials were available.** No token was provisioned through the environment or a credential manager.
-  Tokens pasted into a conversation are exposed and must be revoked, not used.
-- **The name is cleared for registries only**, not for trademarks (docs/project/naming.md).
-
-If the owner decides to publish, do it as a packaging-only patch release (1.10.1) through the normal release process:
-
-1. Clear the name legally, or accept that risk in writing.
-2. In the release PR, remove `publish = false`, give the workspace path dependencies `version = "=X.Y.Z"`, and remove
-   `"private": true`.
-   Decide whether `guardchange-core` is published as a crate: a published crate makes its API a semver promise
-   (D7). The alternative is to publish only `guardchange` (installable with `cargo install`) and `guardchange-client`.
-3. Prefer **trusted publishing** (crates.io and npm both accept GitHub Actions OIDC) from `release.yml`, with npm
-   provenance. This avoids long-lived tokens altogether. If tokens are used, they must be new and scoped to these
-   packages, stored only as GitHub Actions secrets, and never written to the repository or logs.
-4. Run `cargo publish --dry-run` and `npm publish --dry-run`, and inspect the file lists: no fixtures, keys or
-   development files.
-5. Publish in dependency order (`guardchange-core` if published, then `guardchange-client`, then `guardchange`).
-6. Install each package from the registry into a clean project, run it, and record the registry URLs here and in
-   EVOLUTION_STATUS.md.
+- **Registry ownership:** the npm and crates.io accounts belong to the owner (`bloopdex`). Published versions are
+  permanent: crates.io allows only a yank, and npm allows unpublishing only within 72 hours. Never re-use a version
+  number.
+- **Tokens:** `CARGO_REGISTRY_TOKEN` and `NPM_TOKEN` are secrets of the GitHub environment `registries`, which only
+  runs for `v*` tags can use. Never write them anywhere else. Rotate them in the registry account, then replace them
+  with `gh secret set NAME --env registries`. Moving to trusted publishing (GitHub OIDC, no stored token) is the
+  better setup when the owner configures it on both registries.
+- **A release** bumps the workspace version, the two exact pins in `[workspace.dependencies]`,
+  `sdk/typescript/package.json` and its lockfile. A manual run of `release.yml` does a registry dry run. On the
+  tag, `scripts/publish-registries.sh` publishes `guardchange-core`, `guardchange-client` and `guardchange`, then
+  the SDK file. It skips versions already present, so a failed job can be re-run.
+- **After publishing:** check the registry pages, install each package into a clean project, and compare the npm
+  tarball's SHA-256 with `SHA256SUMS`.
 
 ## Records
 

@@ -15,6 +15,7 @@ them must change incompatibly for a reason stated in an ADR; never to mark progr
 | Configuration | CLI profile file fields, environment variables (`GUARDCHANGE_SERVER`, `GUARDCHANGE_TOKEN`, `GUARDCHANGE_CONFIG`) | — |
 | Legacy name (ADR-014) | through 1.x: the `secretflow` binary in release archives, `SECRETFLOW_*` variables when the `GUARDCHANGE_*` ones are unset, an existing `secretflow.db` and the old profile location | — |
 | SDKs | public types and method signatures of `guardchange-client` and `sdk/typescript`; the TypeScript package's entry point (`import ... from "guardchange-client"`) | — |
+| Registry packages (D9) | the names `guardchange` and `guardchange-client` on crates.io and `guardchange-client` on npm. `guardchange-core` is published only because `guardchange` depends on it: it is internal, with no compatibility promise, and `guardchange` pins its exact version | — |
 | Audit anchor and witness (ADR-015, ADR-022) | the anchor file (`guardchange-audit-anchor/v1` JSON: `seq`, `mac`, `at`); witness object names (`<prefix><seq, 20 digits>-<unix ms, 20 digits>`) and bodies; the witness config file's fields | new optional config fields |
 | OIDC trust file (ADR-020) | its fields and their meaning; unknown fields stay refused | new optional fields |
 | Rotation providers (ADR-008, ADR-023) | the phases appended to the provider's arguments (`apply`, `verify`, `generate`, `retire`), values on stdin and stdout only, `GUARDCHANGE_PATH` and `GUARDCHANGE_VERSION`, exit 0 for success | new optional phases |

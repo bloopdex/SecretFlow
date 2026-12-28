@@ -7,8 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-# Not on crates.io (ADR-025, D8): publishing is an owner decision; see MAINTENANCE.md (Package distribution).
-publish = false
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
