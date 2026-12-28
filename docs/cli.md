@@ -52,8 +52,8 @@ guardchange rotation run PATH [--generate LEN] [--reason T] [--adopt-within-days
 guardchange consumer list PATH | add PATH IDENTITY | remove PATH IDENTITY --reason T
 guardchange identity create NAME --kind user|application|service | list | disable NAME | enable NAME
 guardchange token create IDENTITY [--ttl-seconds N] [--description T] | list IDENTITY | revoke ID
-guardchange token exchange --jwt-file FILE|- [--identity NAME]   
                                        # without admin, only for yourself and never outliving your own token
+guardchange token exchange --jwt-file FILE|- [--identity NAME]    # workload JWT for a short-lived token (ADR-020)
 guardchange grant add IDENTITY --actions read,list --path 'database/*' [--env production] [--expires-in-seconds N]
 guardchange grant list [IDENTITY] | remove ID
 guardchange access inspect IDENTITY [--path PATH]
