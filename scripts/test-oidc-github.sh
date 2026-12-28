@@ -42,7 +42,9 @@ token=$("$bin" token exchange --jwt-file "$work/jwt") || {
   # The reason is only in the server log. Claims are not a credential; the signature is not printed.
   grep 'oidc' "$work/server.log" >&2 || true
   echo "expected sub: $sub; claims:" >&2
-  cut -d. -f2 "$work/jwt" | tr '_-' '/+' | base64 -d 2>/dev/null | jq . >&2 || true
+  p=$(cut -d. -f2 "$work/jwt" | tr '_-' '/+')
+  while [ $((${#p} % 4)) -ne 0 ]; do p="$p="; done
+  printf %s "$p" | base64 -d | jq . >&2 || true
   exit 1
 }
 [ "$(GUARDCHANGE_TOKEN=$token "$bin" secret get ci/value)" = oidc-ci-value ]
