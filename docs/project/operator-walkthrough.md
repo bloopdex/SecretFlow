@@ -46,3 +46,10 @@ failed** (the new check: the 1.x `secretflow.db` is used in place, with no secon
 server log. The first 1.2 run failed 4 checks: the rename had changed the HKDF salt, so the new binary could not open
 the 1.0.0 database (`wrong_master_key`). That was fixed before release; a known-answer test and the CI job `upgrade`
 now guard it (docs/testing.md). Since then the script exits non-zero on any failed check or leak.
+
+## 1.3.0 run (integrity and recovery)
+
+Repeated on 2026-12-28 with the release build and again with the published 1.3.0 Windows binary, each against the
+published 1.0.0 binary: **62 checks passed, 0 failed** both times, no token or value in the server log. The published
+binary also upgraded an installation made by the published 1.2.0 binary (`scripts/upgrade-from-release.sh`), and
+1.2.0 then refused the schema 7 file.

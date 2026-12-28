@@ -27,3 +27,9 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
 - PR #10 merged: lifecycle state sealed (ADR-016, schema 7). Independent review: 1 medium (upgrade path re-triggered
   by truncation) closed with a birth marker for new databases and the anchor for upgraded ones; lows fixed. Measured:
   fetch unchanged, rotation +2 ms. CI upgrade job now covers 1.0.0, 1.1.0 and 1.2.0.
+- PR #11 merged: `server verify-backup` and docs/recovery.md (each procedure linked to the test that exercises it).
+- PR #12 merged: release preparation (version 1.3.0, threat-model row T22 for restoring an unverified backup).
+- **1.3.0 released**: dry run 52195948238 (artifacts verified against `SHA256SUMS` and an independent hash), tag
+  `v1.3.0` (annotated, `ef38de8`), release run 52197225894 with every CI gate. Published archives verified against
+  `SHA256SUMS`; both Windows binaries print `guardchange 1.3.0`; walkthrough 62/62 and an upgrade from the published
+  1.2.0 on the published binary.

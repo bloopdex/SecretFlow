@@ -37,7 +37,7 @@ verified on GitHub.
   - on-disk formats, crypto domain strings, the token prefix and the key-file header are unchanged.
 - Upgrade from the 1.1.0 binary's data passes in the walkthrough.
 
-### M2, 1.3.0: Stage A, integrity and recovery
+### M2, 1.3.0: Stage A, integrity and recovery (released 2026-12-28, `v1.3.0`)
 
 - **External audit anchors (ADR-015).** The audit head is signed into a checkpoint that is written to a place the
   database writer cannot rewrite. The server refuses to start, and `check` fails, when the database is behind the

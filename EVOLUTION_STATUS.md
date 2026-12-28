@@ -4,10 +4,10 @@ Read this first when resuming. Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUT
 
 | Item | Value |
 |---|---|
-| Current release | **1.2.0** (annotated tag `v1.2.0` on `2a62e61`, release run 52185212180, Latest) |
-| Current milestone | M2: Stage A, integrity and recovery, for 1.3.0 |
-| Current objective | Recovery: `server verify-backup`, recovery guide; then threat-model pass and 1.3.0 |
-| Last verified commit | `2a62e61` (main): CI 52183137400, CodeQL and the release run green on Linux, Windows and macOS |
+| Current release | **1.3.0** (annotated tag `v1.3.0` on `ef38de8`, release run 52197225894, Latest) |
+| Current milestone | M3: Stage H, operational maturity, for 1.4.0 |
+| Current objective | Readiness endpoint and Prometheus metrics (no secret-bearing labels); config validation command |
+| Last verified commit | `ef38de8` (main): PR #12 CI and the release run green on Linux, Windows and macOS |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
 | Known defects | none open (F-M1-1 fixed before release: EVOLUTION_CHANGELOG.md) |
 | Security findings | none open; history in POST_1_0_STATUS.md |
@@ -22,8 +22,11 @@ Read this first when resuming. Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUT
   checksums, the published Windows archive downloaded and checked against `SHA256SUMS`, both binaries print
   `guardchange 1.2.0`, operator walkthrough 62/62 on the published binary, upgrades from published 1.0.0 and 1.1.0.
 
-- M2 in progress (unreleased, on main): audit anchor file (ADR-015, PR #9) and lifecycle seal (ADR-016, schema 7,
-  PR #10), each with an independent review whose findings were fixed before merge, and mutation checks.
+- M2, 1.3.0: audit anchor file (ADR-015, PR #9), lifecycle seal (ADR-016, schema 7, PR #10), each with an independent
+  review whose findings were fixed before merge, and mutation checks; `server verify-backup` and docs/recovery.md
+  (PR #11); threat-model row T22. Release verified: dry run 52195948238, checksums (plus an independent hash), the
+  published archives checked against `SHA256SUMS`, both Windows binaries print `guardchange 1.3.0`, walkthrough 62/62
+  and an upgrade from the published 1.2.0 on the published binary; CI upgrades from published 1.0.0, 1.1.0 and 1.2.0.
 
 ## Outstanding
 
@@ -33,10 +36,10 @@ Read this first when resuming. Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUT
 
 ## Next exact action
 
-M2: `server verify-backup` (check a backup file offline without touching live data: open read-only copy, versions,
-chain, seal, optional anchor comparison) and docs/recovery.md covering master-key loss, corrupted storage,
-interrupted migration, failed rotation/upgrade, compromised credentials, lost admin access; each procedure exercised
-by a test or the walkthrough. Then threat-model pass, walkthrough, release 1.3.0.
+M3: measure what operators need first. Today the server has `/v1/health` and `/v1/status` only. Add a readiness
+endpoint (store open, seal and anchor checks passing) and Prometheus metrics whose labels never carry secret paths
+or identities unless decided in an ADR; then `server check-config`. Each with tests, before the Windows service
+decision, systemd hardening in CI and the container image.
 
 ## Resume
 
