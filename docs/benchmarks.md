@@ -1,5 +1,26 @@
 # Benchmarks
 
+## 1.3 revalidation (lifecycle state sealed, ADR-016)
+
+Measured 2026-12-28, same machine and command, back to back: the 1.2 tree, then this change. Single runs; this
+machine was noisier than for 1.1 (compare the two columns, not with the tables below).
+
+| Measurement | Before (1.2) | After |
+|---|---|---|
+| fetch value (service, audited) | 1.00ms | 1.05ms |
+| HTTP fetch, 4 concurrent clients | 1.07ms | 1.10ms |
+| create secret (service) | 1.24ms | 1.36ms |
+| rotation: rotate + adopt + complete | 3.23ms | 5.37ms |
+| authorization change, sealed (create token; ~1,000 token rows) | 1.91ms | 2.36ms |
+| authenticate after a foreign write (full seal re-verification) | 1.13ms | 1.44ms |
+| authenticate, no foreign write (seal cached) | 17.8µs | 19.0µs |
+
+- **Fetches are unchanged** within noise: a repeated fetch only refreshes a timestamp, which does not re-seal.
+- **A rotation costs about 2 ms more**: its steps (rotate, the consumer's first fetch of the new version, complete)
+  each re-seal, and the seal now also reads versions, consumers and rotations. It grows with the number of those
+  rows; at rotation pace this is not a bottleneck.
+- Seal re-verification after a foreign write reads more rows too (about 0.3 ms more here).
+
 ## 1.1 revalidation (sealed authorization state, Windows ACLs)
 
 Measured 2026-12-27, same machine, method and command as below; single run. Durability settings are unchanged

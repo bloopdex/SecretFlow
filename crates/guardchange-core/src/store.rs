@@ -134,6 +134,8 @@ CREATE TABLE authz_seal (
 -- The token that issued this one for its own identity: revoking a token revokes what it issued.
 ALTER TABLE tokens ADD COLUMN parent INTEGER;
 "#,
+    // ADR-016: the seal also covers the lifecycle state. No schema change; the upgrade re-seals in `Service::open`.
+    "",
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

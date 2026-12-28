@@ -230,6 +230,13 @@ fresh anchor after it; its `system.master_key_rotated` event records the previou
 Schema migrations run automatically at startup, in one transaction. A binary refuses a database written by a newer
 version (`schema_too_new`). Take a backup before upgrading.
 
+**1.2 to 1.3.** Stop the server, take a backup with 1.2, replace the binary, run `server check`, start. The first
+open migrates to schema 7 and extends the authorization seal to the lifecycle rows (versions, consumers, rotations,
+secret state; ADR-016) once, only if the existing seal verifies: an `authz.sealed` event with `lifecycle: true`. If
+`server check` reports a broken seal afterwards, it was broken before the upgrade: restore a backup or re-seal after
+review (*Authorization seal*). 1.2 refuses a schema-7 database; going back is restoring the backup. Create an audit
+anchor right after upgrading (*Audit anchors*): it is what detects a log truncated back to the last 1.2 seal.
+
 **1.1 to 1.2 (the GuardChange name, ADR-014).** Replace the binary; nothing else is required. An existing data
 directory keeps its `secretflow.db`, the old profile location keeps working, and `SECRETFLOW_*` variables are read
 whenever the `GUARDCHANGE_*` ones are unset. The archive also contains a `secretflow` binary, so units and scripts
