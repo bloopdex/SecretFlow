@@ -59,6 +59,9 @@ with two additive phases. There is no new server code path and no new dependency
 - `--force` overrides the gate in GuardChange, so with a provider it also retires and cuts off consumers that had not
   adopted. A cancel leaves the staged password on the other role; `secret get PATH | guardchange-postgres retire`
   locks it out. Both are covered in operations.md; the cancel path is in the CI test.
+- The provider checks the database before it changes anything: neither role may be the admin connection's role or a
+  superuser, and `apply` never sets the password of the only role that can log in. Someone who can stage a value
+  still chooses the password the other role gets; GuardChange's write permission on the secret is that authority.
 
 **Consequences.**
 - A minor release (1.8.0). The CLI gains a flag and an optional provider after `rotation complete`, providers gain two

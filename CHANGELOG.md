@@ -3,7 +3,11 @@
 All notable changes are recorded here. The project follows [Semantic Versioning](https://semver.org/); what the
 promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
-## Unreleased
+## 1.8.0 - 2026-12-28
+
+Database credentials rotated without cutting consumers off (evolution milestone M7). No schema change: a 1.7 binary
+still opens a 1.8 database. Existing providers and commands behave as before; the provider script is in
+`deploy/providers/`.
 
 - PostgreSQL credentials rotated through two alternating login roles, gated by adoption (ADR-023): the old credential
   keeps working until every consumer adopted the new one, then its role's login is turned off.

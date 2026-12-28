@@ -207,8 +207,14 @@ guardchange run -e PGPASSWORD=database/admin -- guardchange rotation complete da
   login. Without the provider argument, `--force` changes GuardChange only and the old role keeps working.
 - After `rotation cancel`, the other role keeps the password that was staged. Lock it out with
   `guardchange secret get database/app | guardchange-postgres retire` (same settings and admin connection).
-- The provider refuses a role named twice, the admin role (`PGUSER`) as one of the two, a URI template that does not
-  start `postgresql://{role}:{password}@` or repeats `{password}`, and values it did not generate.
+- The provider refuses a role named twice, a URI template that does not start `postgresql://{role}:{password}@` or
+  repeats `{password}`, and a value that is not the template filled with one of the two roles and 64 hex digits.
+  Before changing anything it asks the database: it refuses when either role is the admin connection's own role or a
+  superuser, and `apply` refuses to set a password on the only role that can log in (the one consumers use). These
+  checks hold against mistakes and against a value staged by someone with write access to the secret; that person can
+  still choose the password of the role not in use, as with any provider (the value staged is the value applied).
+- `guardchange run` removes `GUARDCHANGE_TOKEN` from what it starts, so the commands above need a stored profile
+  (`guardchange login`) for the inner `guardchange`.
 - Tested in CI against PostgreSQL 17 (`postgres` job, `scripts/test-postgres.sh`).
 
 ## Master-key rotation
