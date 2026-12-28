@@ -83,3 +83,5 @@ token or value in the server log. The release build also opened an installation 
 changelog says. The systemd credential setup and its rotation script run on a real systemd in CI (`systemd` job); the
 fault-injection tests run on every OS, and the full-disk test on Linux (`full-disk` job). Repeated after the
 pre-release review fixes: 62 passed, 0 failed, no leak; the 1.5.0 upgrade passed again.
+Repeated with the **published** 1.6.0 Windows binary (from the release archive, verified against `SHA256SUMS`): 62
+passed, 0 failed, no leak; it opened an installation made by the published 1.5.0 binary.

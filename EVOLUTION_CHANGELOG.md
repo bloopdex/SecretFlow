@@ -74,3 +74,23 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   Windows binaries print `guardchange 1.5.0`; walkthrough 62/62 and an upgrade from published 1.4.0 on the published
   binary. `ghcr.io/bloopdex/guardchange` tags `1.5.0`, `1.5`, `1` and `latest` resolve anonymously to the pushed
   digest `sha256:02c81639…0160`.
+- Records for 1.5.0 committed (17d6595).
+- PR #21 merged: master key as an encrypted systemd credential (ADR-021). First CI run failed on a test artifact (two
+  backups in the same second). A review found 2 important issues in the documented rotation: a failed encryption
+  could be followed by deleting the only copy of the new key, and the new key was never escrowed. Rotation became a
+  script the CI job runs.
+- PR #22 merged: fault injection. The backup kill test failed at step 6 before the fix: `VACUUM INTO` wrote to the
+  final name, so a killed backup left a truncated `guardchange-*.db`. Fixed with `.partial` and a rename. Review
+  (low only): directory entries synced for the new key and backups (a power loss could otherwise undo the key file
+  the database depends on), `disk_full` named, tests made strict. A starved offline writer gets a retryable `busy`
+  (documented, not a defect).
+- PR #23 merged: release 1.6.0 preparation. Pre-release review: 4 important (the TPM PCR 7 default and its outage
+  risk, the script's preconditions checked only after the re-key, the anchor parsed in one spelling and success
+  reported without the server staying up, the converted plain key left on disk) and 7 low, all fixed. A server
+  whose key was rotated under it now says `wrong_master_key`, not `authz_tampered`; a first attempt mislabelled
+  tampering and was caught by the existing tamper test.
+- **1.6.0 released**: dry run 52235727684 on `49af48d`, tag `v1.6.0` (annotated), release run 52237174629. Published
+  archives verified against `SHA256SUMS`; an independent hash of the Windows zip (`aa3f5208…1b26`) matches; both
+  Windows binaries print `guardchange 1.6.0`; walkthrough 62/62 and an upgrade from published 1.5.0 on the
+  published binary. `ghcr.io/bloopdex/guardchange` tags `1.6.0`, `1.6`, `1` and `latest` resolve anonymously to the
+  pushed digest `sha256:af2e8cfe…be29`.

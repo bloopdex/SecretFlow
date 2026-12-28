@@ -5,16 +5,16 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
 
 | Item | Value |
 |---|---|
-| Current release | **1.5.0** (annotated tag `v1.5.0` on `5dface8`, release run 52225397366, Latest). Image `ghcr.io/bloopdex/guardchange:1.5.0` = `sha256:02c81639…0160` (also `1.5`, `1`, `latest`), anonymously pullable |
-| Current milestone | M5: key protection and failure behaviour, for 1.6.0 |
-| Current objective | ADR-021 (master key from systemd credentials; external KMS evaluated), then fault-injection tests |
-| Last verified commit | `5dface8` (main): PR #20 CI (15 checks, including the real GitHub OIDC exchange) and the release run green on Linux, Windows and macOS |
+| Current release | **1.6.0** (annotated tag `v1.6.0` on `49af48d`, release run 52237174629, Latest). Image `ghcr.io/bloopdex/guardchange:1.6.0` = `sha256:af2e8cfe…be29` (also `1.6`, `1`, `latest`), anonymously pullable |
+| Current milestone | M6: an external audit witness, for 1.7.0 |
+| Current objective | ADR-022: compare witnesses (S3 object lock against MinIO, an HTTP witness, a signed checkpoint) and implement the simplest that keeps rollback detection when the host is compromised |
+| Last verified commit | `49af48d` (main): PR #23 CI (16 checks, including systemd credentials, full-disk and the real GitHub OIDC exchange) and the release run green on Linux, Windows and macOS |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
 | GitHub state | 0 open CodeQL alerts (10 re-opened by the rename's path change were re-verified and dismissed with reasons, 2026-12-28); 0 Dependabot alerts; rulesets: no force-push or deletion on `main`, immutable release tags; no required status checks (merges are made only on all-green CI) |
 | Known defects | none open |
-| Security findings | none open. M4 had two independent reviews (8 findings, then 5), all fixed before the release; a regression found by the first dry run was fixed in PR #20 (EVOLUTION_CHANGELOG.md) |
+| Security findings | none open. M5: per-PR reviews (#21: 2 important; #22: low only) and a pre-release review (4 important, 7 low), all fixed before the release; the fault tests found a truncated-backup defect, fixed in #22 (EVOLUTION_CHANGELOG.md) |
 | Blockers | none |
-| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange) |
+| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection) |
 
 ## Completed
 
@@ -44,17 +44,30 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
   run 52225397366, published archives against `SHA256SUMS` and an independent hash, both Windows binaries print
   `guardchange 1.5.0`, walkthrough 62/62 and an upgrade from the published 1.4.0 on the published binary (1.4.0 then
   refuses schema 8), every image tag resolves anonymously to the pushed digest.
+- M5, 1.6.0: master key as an encrypted systemd credential with a tested rotation script (ADR-021, PR #21; no KMS
+  client, with reasons); fault injection (PR #22): hard kills during master-key rotation, backup and concurrent
+  writes, two rotations at once, a rotation under a running server, a full disk. The tests found that a killed
+  backup left a truncated copy under its final name (fixed: `.partial` then rename). Review fixes: directory
+  entries synced for the new key and backups, `disk_full` named, `wrong_master_key` for a server whose key was
+  rotated under it, the rotation script checking everything before it changes anything. Release verified: dry run
+  52235727684, release run 52237174629, published archives against `SHA256SUMS` and an independent hash, both
+  Windows binaries print `guardchange 1.6.0`, walkthrough 62/62 and an upgrade from the published 1.5.0 on the
+  published binary (no schema change, so 1.5.0 still opens the file), every image tag resolves anonymously to the
+  pushed digest.
 
 ## Tests last executed
 
-2026-12-28, Windows 11, on `5dface8`: fmt, clippy `-D warnings`, 97 Rust tests (0 failed), TypeScript typecheck and 2
-tests, operator walkthrough 62/62 (release build and published binary), upgrade from published 1.4.0.
-Hosted CI on `5dface8`: lint, tests on Linux, Windows and macOS, TypeScript SDK, upgrade (published 1.0.0–1.4.0),
-systemd, container, oidc (real GitHub Actions tokens), supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
+2026-12-28, Windows 11, on `49af48d`: fmt, clippy `-D warnings`, 102 Rust tests (0 failed), TypeScript typecheck and
+2 tests, operator walkthrough 62/62 (release build and published binary), upgrade from published 1.5.0.
+Hosted CI on `49af48d`: lint, tests on Linux, Windows and macOS (including the fault-injection tests), TypeScript
+SDK, upgrade (published 1.0.0–1.5.0), systemd (with the credential and the rotation script), full-disk, container,
+oidc (real GitHub Actions tokens), supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
 
 ## Outstanding
 
-- M5 to M9 (EVOLUTION_MASTER_PLAN.md, re-planned after M3).
+- M6 to M9 (EVOLUTION_MASTER_PLAN.md, re-planned after M3).
+- Not testable here: the TPM2 path of the credential (CI runners have no TPM; the host key is tested), systemd
+  250 to 252.
 - Deferred: a TypeScript SDK method for the OIDC exchange (no demand evidence yet). The `oidc_exchanges` replay
   marker is not sealed (documented limitation, ADR-020).
 - Publishing crates and the npm package: decided in the packaging milestone (M9).
@@ -63,10 +76,9 @@ systemd, container, oidc (real GitHub Actions tokens), supply-chain (cargo-deny)
 
 ## Next exact action
 
-M5: write ADR-021 (master key delivered by systemd credentials, `LoadCredentialEncrypted=`, read from
-`$CREDENTIALS_DIRECTORY`; external KMS evaluated, implemented only if it can be tested for real). Test it in the
-`systemd` CI job. Then add fault-injection tests: kill -9 during a rotation, a master-key rotation and a backup; a full
-disk; concurrent administration from two processes.
+M6: write ADR-022 (external audit witness). Compare S3-compatible object storage with object lock (MinIO in CI), an
+HTTP witness and a signed checkpoint pushed elsewhere; pick the simplest that keeps the rollback guarantee when the
+host is compromised; define behaviour when the witness is unavailable and recovery after anchor loss.
 
 ## Resume
 

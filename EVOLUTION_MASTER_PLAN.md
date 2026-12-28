@@ -83,6 +83,8 @@ break. The version numbers below are the expected minors, not promises.
 
 ### M5, 1.6.0: key protection and failure behaviour
 
+- **Done, released as 1.6.0** (ADR-021, PRs #21, #22, #23). No KMS client: it could not be tested for real (ADR-021).
+
 - Problem: the master key is a plain file next to an operator's other files. Failure modes (a crash mid-rotation,
   disk full, concurrent administration) are covered by reasoning about transactions more than by tests.
 - Plan:
