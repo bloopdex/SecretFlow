@@ -25,13 +25,19 @@ changed incompatibly.
   - An approval is consumed before its operation runs: a failure between the two could leave an executed request
     pending, approvable again later.
   - Self-issued tokens (200) and approval requests (100) are capped per identity per 24 hours: revoked and decided
-    rows stay in the sealed state, so the live caps alone did not bound what every write re-seals.
+    rows stay in the sealed state, so the live caps alone did not bound what every write re-seals. **Upgrade note:**
+    an identity without system `admin` that issues itself more than 200 tokens a day (tokens an admin issued for it
+    count too) now gets `too_many_tokens`; use OIDC exchange (ADR-020) for per-job tokens, which are not capped by
+    this and are pruned.
   - The CLI and the Rust client never send a plain-HTTP (loopback) request through a proxy set in `HTTP_PROXY`,
     `HTTPS_PROXY` or `ALL_PROXY`: it carried the token and the value to the proxy in clear.
   - The TypeScript SDK parses the server URL as `fetch` does before its plain-HTTP check: `http:10.0.0.1` or a
     leading space passed it.
   - The server closes a connection whose request head does not arrive within 30 seconds, idle keep-alive time
-    included: without hyper's timer, a client that sent nothing held its connection forever.
+    included, and answers `408` to a request body that does not arrive within 30 seconds: before, a client that
+    sent nothing, or announced a body and never sent it, held its connection forever.
+  - A database made to look like schema 6 is refused when its first audit event fails its MAC, instead of having
+    its lifecycle rows sealed as they were.
   - On Windows, an offline `server` command restricts the data directory's ACL only when it holds a database: with
     the default `--data-dir .`, it restricted whatever directory it ran in.
 - docs/compatibility.md covers every surface added since 1.0 (anchor and witness formats, the OIDC trust file, the

@@ -90,7 +90,7 @@ re-checks that the requester is still enabled and still holds the action: otherw
 |---|---|---|---|
 | `POST /v1/approvals` | the operation's action | `{path, operation, version?, reason}`; operation is `secret.revoke`, `version.revoke`, `rotation.force_complete`, `rotation.cancel` or `secret.unprotect` | approval |
 | `GET /v1/approvals` | `list` on the path | — | recent approvals (state `pending`, `executed`, `rejected`, `expired`) |
-| `POST /v1/approvals/<id>:approve` | the operation's action; not the requester | — | approval (`executed`) |
+| `POST /v1/approvals/<id>:approve` | the operation's action; not the requester | — | approval (`executed`). The request is used up before the operation runs: if the operation then fails (its error is returned), the request stays `executed` and must be made again; the audit log shows both events |
 | `POST /v1/approvals/<id>:reject` | the operation's action | — | approval (`rejected`) |
 
 ## Audit and status

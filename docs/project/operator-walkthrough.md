@@ -116,3 +116,10 @@ no schema change, so 1.8.0 still opens the file afterwards. `access review` and 
 `crates/guardchange/tests/e2e.rs` and the core service tests rather than by the walkthrough script.
 Repeated with the **published** 1.9.0 Windows binary (from the release archive, verified against `SHA256SUMS`): 62
 passed, 0 failed, no leak; it opened an installation made by the published 1.8.0 binary.
+
+## 1.10.0 run (maturity release)
+
+Repeated on 2026-12-28 with the release build (after the full security review's fixes) against the published 1.0.0
+binary, in an empty work directory: **62 checks passed, 0 failed**, no token or value in the server log. The release
+build also upgraded installations made by the published 1.0.0 and 1.9.0 binaries, and their audit chains verified
+under the stricter check (an event's `detail` must be stored exactly as GuardChange writes it).

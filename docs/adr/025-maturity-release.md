@@ -60,6 +60,9 @@ workflows. Every finding was fixed with a regression test, or documented with it
   rewritten on the working directory;
 - 7 low.
 
+A third review of the fixes found two gaps, both fixed with tests: request bodies had no read timeout, and a
+database made to look like schema 6 was trusted on an unverified first event.
+
 Documented, not changed:
 - the unsealed OIDC replay records (docs/limitations.md; sealing them needs a sealed-format change);
 - a `--server` override keeping the profile's token (docs/cli.md).

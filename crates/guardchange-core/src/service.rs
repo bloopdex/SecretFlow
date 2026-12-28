@@ -431,7 +431,8 @@ impl Service {
         let prior = store::migrate_in(&tx)?;
         if prior < 6 {
             upgrade_seal(&tx, &keys, prior)?;
-        } else if prior == 6 && !born_with(&tx, "lifecycle_sealed")? && seal_problem(&tx, &keys, true)?.is_none() {
+        } else if prior == 6 && !born_with(&tx, &keys, "lifecycle_sealed")? && seal_problem(&tx, &keys, true)?.is_none()
+        {
             // ADR-016: an intact schema-6 seal is extended to the lifecycle rows as they are. A broken one is not:
             // it stays broken, for `server check` to report and an operator to restore or re-seal. Nor is a database
             // born with the lifecycle seal and made to look like schema 6 (truncated back to an old seal, its
@@ -3074,7 +3075,7 @@ fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
         "SELECT EXISTS (SELECT 1 FROM audit WHERE action = 'system.tokens_sealed')",
         [],
         |r| r.get(0),
-    )? || born_with(tx, "tokens_sealed")?;
+    )? || born_with(tx, keys, "tokens_sealed")?;
     if prior < 5 || !tokens_sealed {
         let n = seal_tokens(tx, keys, None, false)?;
         audit::append(
@@ -3093,18 +3094,9 @@ fn upgrade_seal(tx: &Connection, keys: &Keyring, prior: i64) -> Result<()> {
 
 /// Whether the database's first event, `system.init`, says it was created with this seal (`authz_sealed`,
 /// `lifecycle_sealed`). A file writer can rewrite `user_version` and the tail of the log, but not the first event.
-fn born_with(conn: &Connection, marker: &str) -> Result<bool> {
-    let detail: Option<String> = conn
-        .query_row(
-            "SELECT detail FROM audit WHERE seq = 1 AND action = 'system.init'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(detail
-        .as_deref()
-        .and_then(audit::canonical_detail)
-        .is_some_and(|d| d[marker] == true))
+fn born_with(conn: &Connection, keys: &Keyring, marker: &str) -> Result<bool> {
+    // Checked against its MAC: on the schema-6 path nothing else verifies the first event before this decides.
+    Ok(audit::first_event(conn, keys)?.is_some_and(|(action, d)| action == "system.init" && d[marker] == true))
 }
 
 /// The schema a database at this version must have: computed once by migrating an empty in-memory database.
@@ -3636,6 +3628,23 @@ mod tests {
                 .unwrap();
             assert_eq!(lifecycle == 1, extended, "{case}");
         }
+
+        // The first event rewritten to drop its birth marker, then made to look like schema 6: the open refuses, rather
+        // than sealing whatever lifecycle rows a file writer left (review finding before 1.10).
+        let (_dir, db, mk, mut svc, _) = installation();
+        sealed_as_schema_6(&mut svc);
+        drop(svc);
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "UPDATE audit SET detail = json_remove(detail, '$.lifecycle_sealed') WHERE seq = 1;
+                 UPDATE identities SET kind = 'user' WHERE name = 'app';",
+            )
+            .unwrap();
+        assert_eq!(
+            Service::open(&db, Keyring::new(&mk, &[])).map(|_| ()).unwrap_err().code,
+            "integrity_error"
+        );
 
         // Only `user_version` rewritten on a database sealed over every row: nothing is re-sealed, and its seal holds.
         let (_dir, db, mk, svc, _) = installation();
