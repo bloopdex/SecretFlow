@@ -1514,8 +1514,9 @@ fn review_text(v: &Value) -> String {
                 list(&g["actions"]),
                 s(&g["path"]),
                 g["environment"].as_str().unwrap_or("any").into(),
+                // Some uses of this grant leave no audit event: what is shown is a lower bound.
                 if g["observable"] == false {
-                    "not audited".into()
+                    format!("{} (partial)", ts(&g["last_used"]))
                 } else {
                     ts(&g["last_used"])
                 },
@@ -1565,7 +1566,7 @@ fn simulation_text(v: &Value) -> String {
     }
     for g in v["add"].as_array().into_iter().flatten() {
         o += &format!(
-            "\nadd: guardchange grant add {} --actions {} --path '{}'{}",
+            "\nadd: guardchange grant add {} --actions {} --path '{}'{}{}",
             s(&g["identity"]),
             g["actions"]
                 .as_array()
@@ -1575,7 +1576,14 @@ fn simulation_text(v: &Value) -> String {
             g["environment"]
                 .as_str()
                 .map(|e| format!(" --env {e}"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            // The file's expiry is absolute; the command takes seconds from now.
+            match g["expires_at"].as_i64() {
+                Some(t) if t > guardchange_core::model::now() =>
+                    format!(" --expires-in-seconds {}", t - guardchange_core::model::now()),
+                Some(_) => "   # already expired: nothing to add".into(),
+                None => String::new(),
+            }
         );
     }
     for d in v["disabled"].as_array().into_iter().flatten() {

@@ -1747,17 +1747,17 @@ fn a_database_writer_cannot_change_lifecycle_state() {
     assert_eq!(reopened.authz_problem().unwrap(), None);
 }
 
-/// ADR-024: use is attributed to the grant that decided it; findings for unused grants, idle identities and tokens
+/// ADR-024: use is credited to every grant that allowed it (an overlapping grant behind an expiring one is in use); findings for unused grants, idle identities and tokens
 /// without expiry; a list-only grant is not observable; the review is audited, admin-only, and refused on a broken chain.
 #[test]
-fn access_review_attributes_use_to_the_deciding_grant() {
+fn access_review_credits_every_grant_that_allowed_a_use() {
     const DAY: i64 = 86_400;
     let mut e = Env::new();
     let t0 = model_now();
     e.svc.fixed_now = Some(t0);
     e.create("db/a", VALUE);
     let read = &[Action::Read][..];
-    // db/* decides reads of db/a; the later db/a grant never does; list leaves no audit evidence.
+    // Both read grants allow reads of db/a, so both are in use; list leaves no audit evidence.
     let app = e.identity(
         "app",
         IdentityKind::Service,
@@ -1796,7 +1796,7 @@ fn access_review_attributes_use_to_the_deciding_grant() {
     assert!(a.grants[0].findings.is_empty(), "{:?}", a.grants[0]);
     assert_eq!(
         (a.grants[1].last_used, a.grants[1].findings.as_slice()),
-        (None, &["unused"][..])
+        (Some(t0 + 100 * DAY), &[][..])
     );
     assert!(
         !a.grants[2].observable && a.grants[2].findings.is_empty(),

@@ -32,18 +32,21 @@ sharing one grant set. Nobody has reported that.
 
 - `guardchange access review [--unused-days N]` (`GET /v1/access:review`, admin on `**`), read-only, default 90 days.
   For every identity: kind, disabled, last audited activity, live tokens (and how many have no expiry), and each grant
-  with the last time it decided an allowed operation. Findings:
+  with the last time it allowed an audited operation. Findings:
   - `inactive`: no audited activity within the window, for an identity older than the window whose grants are all
     observable (see the limits);
   - `disabled_with_grants`: a disabled identity still holds grants;
   - `token_without_expiry`: live tokens with no expiry;
-  - `unused`: an observable grant older than the window that decided no audited operation within it;
+  - `unused`: an observable grant older than the window that allowed no audited operation within it;
   - `expired`: a grant past its expiry, still stored;
   - `admin_everywhere`: `admin` on `**`.
   Plus `shared_grant_sets`: identities with identical grants, the evidence a roles feature would need.
 - Last use is derived from the audit log, not recorded anew. For each successful audited event, the operation's
   action and resource are evaluated again with `policy::authorize` against the actor's current grants that had been
-  created by then (as of the event's time, so expired ones do not count); the grant that decides is the one used. No schema or audit-format change. Before deriving anything, the audit chain is
+  created by then (as of the event's time, so expired ones do not count). Every grant that allows the operation is
+  credited, not only the first one the policy function would pick: a grant behind an overlapping one that expires is
+  in use, and reporting it unused would invite removing access that is about to be needed. No schema or audit-format
+  change. Before deriving anything, the audit chain is
   verified; a broken chain refuses the review (`audit_chain_broken`), because a review built from a tampered log would
   mislead. The review itself is audited (`access.review`, with its counts), so it is evidence that the review ran.
 - `guardchange access simulate FILE` (`POST /v1/access:simulate`, admin on `**`), read-only and not audited, like

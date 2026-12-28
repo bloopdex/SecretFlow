@@ -248,7 +248,7 @@ pub struct GrantReview {
     #[serde(flatten)]
     pub grant: Grant,
     pub created_at: Timestamp,
-    /// The last audited operation this grant decided.
+    /// The last audited operation this grant allowed (alone or with another grant that also allowed it).
     pub last_used: Option<Timestamp>,
     /// False when some use of the grant leaves no attributable audit event (it holds list, audit, admin or rotate):
     /// `last_used` is then only what was seen, and no `unused` finding is made.
@@ -1996,7 +1996,7 @@ impl Service {
     }
 
     /// Access review (ADR-024): derived from the verified audit log by evaluating each successful operation again with
-    /// the policy function, so the grant that decided it is the one used. Audited, as evidence the review ran.
+    /// the policy function against each grant; every grant that allows it is used. Audited, as evidence the review ran.
     pub fn access_review(&mut self, p: &Principal, unused_days: i64) -> Result<AccessReview> {
         if !(1..=3650).contains(&unused_days) {
             return Err(Error::invalid("unused_days is 1 to 3650"));
@@ -2039,10 +2039,6 @@ impl Service {
             .into_iter()
             .map(|s| (s.path.as_str().to_owned(), s.environment))
             .collect();
-        let plain: std::collections::HashMap<String, Vec<Grant>> = grants
-            .iter()
-            .map(|(k, v)| (k.clone(), v.iter().map(|(g, _)| g.clone()).collect()))
-            .collect();
         let mut last_activity: std::collections::HashMap<String, Timestamp> = Default::default();
         let mut last_used: std::collections::HashMap<i64, Timestamp> = Default::default();
         {
@@ -2075,16 +2071,12 @@ impl Service {
                         None => continue,
                     }
                 };
-                let Some(held) = grants.get(&actor) else { continue };
-                // Usually every grant predates the event: no copy then.
-                let decision = if held.iter().all(|(_, created)| *created <= at) {
-                    policy::authorize(&plain[&actor], action, resource, at)
-                } else {
-                    let then: Vec<Grant> = held.iter().filter(|(_, c)| *c <= at).map(|(g, _)| g.clone()).collect();
-                    policy::authorize(&then, action, resource, at)
-                };
-                if let Some(id) = decision.grant {
-                    later(&mut last_used, id, at);
+                // Every grant that allowed it is credited, not only the first: a grant behind an expiring one is in
+                // use too, and removing it as unused would cut access when the other expires.
+                for (g, created) in grants.get(&actor).into_iter().flatten() {
+                    if *created <= at && policy::authorize(std::slice::from_ref(g), action, resource, at).allowed {
+                        later(&mut last_used, g.id, at);
+                    }
                 }
             }
         }
@@ -2212,7 +2204,15 @@ impl Service {
                 check(Err(Error::invalid("a grant needs at least one action")))?;
             }
         }
+        if proposed.len() > 1000 {
+            return Err(Error::invalid("at most 1000 grants per simulation"));
+        }
         let names: std::collections::BTreeSet<String> = proposed.iter().map(|g| g.identity.clone()).collect();
+        for name in &names {
+            if store::identity(&self.conn, name)?.is_none() {
+                return Err(Error::invalid(format!("identity {name} does not exist")));
+            }
+        }
         let secrets = store::all_secrets(&self.conn)?;
         let now = self.now();
         let same = |a: &[Action], path: &str, env: &Option<String>, exp: Option<Timestamp>, g: &Grant| {
