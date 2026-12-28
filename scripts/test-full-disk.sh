@@ -32,6 +32,7 @@ for i in $(seq 1000); do
 done
 [ "$code" -ne 0 ] || { echo "the disk never filled"; exit 1; }
 echo "full after $ok secrets: exit $code: $(cat "$keys/err")"
+grep -q disk_full "$keys/err" || { echo "the refused write does not say the disk is full"; exit 1; }
 [ "$ok" -ge 5 ] || { echo "too few writes before the disk filled"; exit 1; }
 kill -0 "$srv" || { echo "the server died on a full disk"; tail -20 "$keys/server.log"; exit 1; }
 if server backup --out "$mnt/backup.db" 2>"$keys/err"; then echo "a backup onto a full disk succeeded"; exit 1; fi

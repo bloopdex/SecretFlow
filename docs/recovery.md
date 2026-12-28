@@ -30,6 +30,23 @@ Evidence: `audit_chain_detects_tampering_and_wrong_keys`, `master_key_rotation_r
 - *Rotation* (killed, power loss): run `guardchange server check --data-dir $D --master-key-file <file>` with the
   old key, then with the new one. Exactly one opens the database. If it is the old one, the rotation did not happen:
   delete the new key file and rotate again. If it is the new one, it did: continue with step 2 of the rotation.
+- *Rotation with `guardchange-rotate-credential`* that stopped with "rotation did not finish": find the working key
+  as above, using the two files in the `/run/guardchange-rekey.*` directory it names. If it is `new.key`, finish by
+  hand, then delete that directory:
+  ```bash
+  sudo systemd-creds encrypt --with-key=tpm2 --name=master.key "$rk/new.key" /etc/credstore.encrypted/guardchange.master.key.new
+  sudo cp "$rk/new.key" /media/usb-key/guardchange-master-$(date -u +%Y%m%dT%H%M%SZ).key   # the escrow copy
+  sudo mv /etc/credstore.encrypted/guardchange.master.key /etc/credstore.encrypted/guardchange.master.key.$(date -u +%Y%m%dT%H%M%SZ).old
+  sudo mv /etc/credstore.encrypted/guardchange.master.key.new /etc/credstore.encrypted/guardchange.master.key
+  sudo systemctl start guardchange guardchange-backup.timer
+  ```
+  If it reported that the server does not stay up after the rotation, read `journalctl -u guardchange`. An anchor
+  refusal means the rotation ran without the anchor: accept the re-keyed log with `server anchor --reset --reason
+  "master key rotation"`, run with the new key (the `systemd-run` form in docs/deployment.md).
+- *The credential no longer decrypts* after a firmware or Secure Boot change (a TPM credential sealed to PCR 7, the
+  default of many systemd versions): the server and backups fail at start. Re-create the credential from the escrowed
+  key (`systemd-creds encrypt --name=master.key <escrowed key> /etc/credstore.encrypted/guardchange.master.key`), then
+  start the server.
 - *Backup*: a backup is renamed to its final name only when complete. A leftover `<name>.partial` is an incomplete
   copy; delete it and take the backup again. The live database is not affected.
 

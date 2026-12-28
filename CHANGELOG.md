@@ -20,6 +20,9 @@ database. Archives and the image are unchanged in layout; the systemd drop-in an
 - Fixed: the new master key file written by `server rotate-master-key`, and a finished backup, now have their
   directory entry synced (Unix), so a power loss right after cannot undo the file the database depends on.
 - A full disk is reported as `disk_full` with a message saying so, instead of an anonymous storage error.
+- A server still running when the master key was rotated under it now refuses with `wrong_master_key` ("restart it
+  with the current key") instead of `authz_tampered`, which sent operators toward a restore or a re-seal.
+- `server rotate-master-key` removes its new key file when writing it fails, not only when the rotation fails.
 - Fault-injection tests (M5): hard kills during master-key rotation, backup and concurrent writes; two rotations at
   once; a rotation under a running server; a full disk (CI job `full-disk`). Operations and recovery docs say how to
   tell which key opens the database after an interrupted rotation.
