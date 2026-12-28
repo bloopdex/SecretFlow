@@ -18,3 +18,12 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   CI gate including `upgrade`. Published Windows archive verified against `SHA256SUMS`; walkthrough 62/62 and upgrades
   from 1.0.0 and 1.1.0 on the published binary. Build checksums differ between the dry run and the release run
   (builds are not reproducible; noted, not a gate).
+
+## 2026-12-28
+
+- PR #9 merged: audit anchor file (ADR-015). Independent review: no acceptance hole; 5 medium + 4 low robustness
+  findings fixed before merge (rotation race, unchecked write, stale temp file, run-time mismatch now stops the
+  server, deployment advice). Mutation checks: one surviving mutant led to a new test case.
+- PR #10 merged: lifecycle state sealed (ADR-016, schema 7). Independent review: 1 medium (upgrade path re-triggered
+  by truncation) closed with a birth marker for new databases and the anchor for upgraded ones; lows fixed. Measured:
+  fetch unchanged, rotation +2 ms. CI upgrade job now covers 1.0.0, 1.1.0 and 1.2.0.
