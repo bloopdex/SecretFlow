@@ -20,15 +20,18 @@ runs under a hardened service manager or in a container, and there was no backup
   - The CI job `systemd` runs `scripts/test-systemd.sh` on a real systemd and requires a `systemd-analyze security`
     exposure of 2.0 or lower.
 - **Container image** (`Dockerfile`):
-  - a multi-stage build onto distroless `cc-debian12:nonroot`;
+  - a multi-stage build onto distroless `cc-debian12:nonroot`, run as the numeric `65532:65532`;
   - `/data` and `/keys` as separate volumes, both owned by `nonroot` with mode 0700;
   - TLS or a declared proxy required, as on any host.
   - The CI job `container` runs `scripts/test-container.sh`. The release workflow runs it again on the exact image
     it then pushes to `ghcr.io/bloopdex/guardchange`, under the repository owner's namespace and with the
-    workflow token.
+    workflow token. `X.Y.Z` is always pushed; `X.Y`, `X` and `latest` only when the release is the newest of
+    that line. The release workflow accepts plain `X.Y.Z` versions only.
   - The archives and the GitHub release wait for the image job.
 - **`GUARDCHANGE_BEHIND_TLS_PROXY`** for `--behind-tls-proxy`, so units and containers configure everything through
-  the environment.
+  the environment. It is parsed strictly as true or false: a typo is a usage error, never read as true.
+- **`server run` writes the anchor at startup** and refuses to start when it cannot: a hardened unit without
+  `ReadWritePaths` for the anchor's directory would otherwise leave rollback detection silently stale.
 - **No native Windows service.** Answering the Service Control Manager needs a Windows-only dependency (the
   `windows-service` crate), a second run path through the service dispatcher, and install and uninstall commands.
   For a single-node server whose operations are crash-safe transactions, the Task Scheduler or an existing service

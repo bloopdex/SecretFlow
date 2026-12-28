@@ -33,6 +33,7 @@ jobs:
           tag="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
           crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "tag $tag, workspace $crate"
+          [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "only X.Y.Z versions are released"; exit 1; }
           test "$tag" = "$crate"
           grep -q "^## $tag\b" CHANGELOG.md || { echo "CHANGELOG.md has no '## $tag' section"; exit 1; }
           echo "version=$tag" >> "$GITHUB_OUTPUT"
@@ -102,7 +103,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: release, path: dist }
 
-  # The container image is built and tested here; a tag push publishes it to GHCR as X.Y.Z, X.Y and latest.
+  # The container image is built and tested here; a tag push publishes it to GHCR as X.Y.Z, and as X.Y, X and latest
+  # only when it is the highest release of that line, so a patch to an older line never moves them back.
   image:
     needs: [check, ci]
     runs-on: ubuntu-24.04
@@ -129,7 +131,15 @@ jobs:
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           repo="ghcr.io/${GITHUB_REPOSITORY_OWNER}/guardchange"
-          for t in "$VERSION" "${VERSION%.*}" latest; do
+          released=$( (git ls-remote --tags origin 'refs/tags/v*' \
+            | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p'; echo "$VERSION") | sort -uV)
+          highest() { printf '%s\n' "$released" | awk -v p="$1" 'index($0, p) == 1' | tail -1; }
+          tags="$VERSION"
+          [ "$(highest "${VERSION%.*}.")" = "$VERSION" ] && tags="$tags ${VERSION%.*}"
+          [ "$(highest "${VERSION%%.*}.")" = "$VERSION" ] && tags="$tags ${VERSION%%.*}"
+          [ "$(highest "")" = "$VERSION" ] && tags="$tags latest"
+          echo "tags: $tags"
+          for t in $tags; do
             docker tag guardchange:release "$repo:$t"
             docker push "$repo:$t"
           done

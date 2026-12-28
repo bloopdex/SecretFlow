@@ -3,3 +3,6 @@ target
 sdk/typescript/node_modules
 **/*.db
 **/*.key
+**/*.pem
+**/*.db-*
+**/.env*

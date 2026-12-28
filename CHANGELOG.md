@@ -5,6 +5,11 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.4.0 - 2026-12-28
+
+Operations (evolution milestone M3). Drop-in upgrade from 1.3: no schema change, and 1.3 still opens the database
+if you go back. Run the new binary's `server check-config` with your settings first.
+
 ### Added
 
 - `GET /v1/ready` (no authentication): 503 when the database cannot be read or the authorization seal does not
@@ -14,10 +19,16 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 - `server check-config` takes `server run`'s options and checks them without serving or writing: listen address and
   TLS, data directory, master key (readable by others warns), database (schema, key), authorization seal, audit
   anchor, legacy variables. Exit 1 on a failure, 0 on warnings alone (ADR-018).
-- `GUARDCHANGE_BEHIND_TLS_PROXY` sets `--behind-tls-proxy` (for containers and unit files).
+- `GUARDCHANGE_BEHIND_TLS_PROXY` sets `--behind-tls-proxy` (for containers and unit files); `true` or `false`, anything
+  else is a usage error. `--behind-tls-proxy` no longer conflicts with the TLS options (TLS wins).
 - Deployment (ADR-019, docs/deployment.md): hardened systemd units with a daily backup timer that verifies each
   backup and applies retention; a distroless, non-root container image published to `ghcr.io/bloopdex/guardchange`;
   both tested in CI (jobs `systemd` and `container`), the image again on the exact build the release pushes.
+
+### Changed
+
+- `server run --anchor-file` writes the anchor at startup and refuses to start when it cannot (a read-only mount,
+  a unit without `ReadWritePaths`), instead of logging a stale anchor every 10 seconds.
 
 ## 1.3.0 - 2026-12-28
 

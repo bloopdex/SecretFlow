@@ -202,15 +202,20 @@ struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:8200", env = "GUARDCHANGE_LISTEN")]
     listen: SocketAddr,
     /// Allow plain HTTP on a non-loopback address because a TLS-terminating proxy is in front.
-    #[arg(long, env = "GUARDCHANGE_BEHIND_TLS_PROXY")]
-    behind_tls_proxy: bool,
-    /// Serve HTTPS with this PEM certificate chain (requires --tls-key).
+    /// As a variable: true or false (also yes/no, on/off, 1/0); anything else is refused, never read as true.
     #[arg(
         long,
-        env = "GUARDCHANGE_TLS_CERT",
-        requires = "tls_key",
-        conflicts_with = "behind_tls_proxy"
+        env = "GUARDCHANGE_BEHIND_TLS_PROXY",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value = "false",
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
     )]
+    behind_tls_proxy: bool,
+    /// Serve HTTPS with this PEM certificate chain (requires --tls-key).
+    #[arg(long, env = "GUARDCHANGE_TLS_CERT", requires = "tls_key")]
     tls_cert: Option<PathBuf>,
     /// PEM private key for --tls-cert.
     #[arg(long, env = "GUARDCHANGE_TLS_KEY", requires = "tls_cert")]
@@ -1595,6 +1600,16 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 "system.start",
                 json!({"listen": listen.to_string(), "tls": tls.is_some(), "version": env!("CARGO_PKG_VERSION")}),
             )?;
+            // Anchored now, not only by the periodic task: an anchor the server cannot update (a read-only mount, a
+            // unit without ReadWritePaths) stops it here instead of leaving rollback detection silently stale.
+            let anchor = match anchor {
+                Some((p, a)) => {
+                    let v = svc.check_anchor(&a, false)?;
+                    let a = anchor::write(&p, &v, false)?;
+                    Some((p, a))
+                }
+                None => None,
+            };
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| CliError::new(exit::FAILED, format!("cannot start runtime: {e}")))?;
             rt.block_on(server::serve(svc, *listen, tls, anchor))
