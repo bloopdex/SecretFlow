@@ -2144,13 +2144,43 @@ impl Service {
         let name = dest
             .to_str()
             .ok_or_else(|| Error::invalid("backup path must be valid UTF-8"))?;
+        // Written under another name and renamed when complete: a backup killed or out of space midway never leaves a
+        // truncated copy where tools that sync backups would take it.
+        let partial = format!("{name}.partial");
         // VACUUM INTO accepts an empty file: create it owner-only first, so the copy is never readable by others.
-        drop(store::create_private(dest).map_err(|e| Error::internal(format!("cannot create the backup file: {e}")))?);
-        if let Err(e) = self.conn.execute("VACUUM INTO ?1", [name]) {
-            let _ = std::fs::remove_file(dest);
-            return Err(e.into());
+        drop(store::create_private(Path::new(&partial)).map_err(|e| {
+            Error::internal(format!(
+                "cannot create {partial}: {e} (a leftover from an interrupted backup can be deleted)"
+            ))
+        })?);
+        let written = self
+            .conn
+            .execute("VACUUM INTO ?1", [&partial])
+            .map_err(Error::from)
+            .and_then(|_| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&partial)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| Error::internal(format!("cannot sync {partial}: {e}")))
+            })
+            // shortcut: exists-then-rename can replace a file created in between by someone else; the name is the
+            // operator's, so that race is theirs. A hard link would not clobber but fails on FAT and some shares.
+            .and_then(|_| {
+                if dest.exists() {
+                    return Err(Error::conflict(
+                        "backup_exists",
+                        "the backup file already exists; refusing to overwrite",
+                    ));
+                }
+                std::fs::rename(&partial, dest)
+                    .and_then(|_| store::sync_parent(dest))
+                    .map_err(|e| Error::internal(format!("cannot rename {partial}: {e}")))
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&partial);
         }
-        Ok(())
+        written
     }
 
     /// Records `rotation.deadline_passed` once for each open rotation whose adoption deadline has passed with

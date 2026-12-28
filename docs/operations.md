@@ -89,7 +89,9 @@ guardchange server backup --data-dir /var/lib/guardchange --master-key-file /etc
 ```
 
 The backup is a consistent `VACUUM INTO` copy taken while the server may be running. Values in it stay sealed; it does
-not contain the master key. Restore:
+not contain the master key. It is written as `<out>.partial` and renamed only when complete and synced, so a backup
+that is killed or runs out of space never leaves a truncated file under its name. A failure removes the `.partial`
+file; after a hard kill it stays and may be deleted. Restore:
 
 ```bash
 systemctl stop guardchange
@@ -173,7 +175,11 @@ systemctl start guardchange
 In one transaction the command verifies the whole audit chain with the old key (and refuses if it is broken), re-wraps
 every data key under the new key, re-seals the token rows and re-chains the audit log; the rotation event records
 the previous chain head. If it fails, nothing changed and the new key file is removed. Afterwards only the new key opens
-the database. Keep the old key offline only as long as you keep backups taken before the rotation.
+the database. If the command is killed or the machine loses power, the transaction either committed or did not, so
+exactly one of the two keys opens the database: `guardchange server check --master-key-file <file>` says which (a
+wrong key is refused without any change). If the old key still opens it, delete the new file and run the rotation
+again. Keep the server stopped: a server still running with the old key refuses every request after the rotation
+and writes nothing, but it is unusable until restarted with the new key. Keep the old key offline only as long as you keep backups taken before the rotation.
 
 Rotating the master key does not rotate the secrets themselves: if the key and the database may both have leaked, rotate
 the secrets (`guardchange secret rotate`). Re-encrypting the stored values under fresh data keys would not help there:
