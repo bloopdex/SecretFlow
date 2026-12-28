@@ -5,9 +5,16 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- The master key can be an encrypted systemd credential (TPM2 or host key): `deploy/systemd/master-key-credential.conf`
+  for both units, and `deploy/systemd/guardchange-rotate-credential` to rotate it safely (backup, anchor, a checked
+  credential, the new key escrowed, earlier credentials kept). Both are tested in CI (ADR-021). No code or format
+  change, and no built-in KMS client (ADR-021 says why).
 - Fixed: `server backup` killed or out of space midway could leave a truncated copy under its final name, which
   `guardchange-backup.service` retention and sync tools treat as a backup. The copy is now written as `<out>.partial`,
   synced and renamed when complete; the unit also removes old `.partial` files.
+- Fixed: the new master key file written by `server rotate-master-key`, and a finished backup, now have their
+  directory entry synced (Unix), so a power loss right after cannot undo the file the database depends on.
+- A full disk is reported as `disk_full` with a message saying so, instead of an anonymous storage error.
 - Fault-injection tests (M5): hard kills during master-key rotation, backup and concurrent writes; two rotations at
   once; a rotation under a running server; a full disk (CI job `full-disk`). Operations and recovery docs say how to
   tell which key opens the database after an interrupted rotation.

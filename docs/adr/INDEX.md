@@ -22,3 +22,4 @@
 | [018](018-check-config.md) | `server check-config`: read-only preflight of `run`'s configuration; exit 1 on what `run` refuses or what is unsafe |
 | [017](017-readiness-and-metrics.md) | `/v1/ready` reflects the seal; `/v1/metrics` serves process counters (labels: status code, build version) to any valid token |
 | [020](020-oidc-token-exchange.md) | `POST /v1/auth/oidc`: a verified workload JWT buys a short-lived token of the identity a trust rule maps it to; `jti` replay refused (schema 8) |
+| [021](021-master-key-protection.md) | The master key as an encrypted systemd credential (TPM2 or host key) through a drop-in, no code change; no built-in KMS client until one can be tested for real |
