@@ -7,7 +7,7 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## 1.7.0 - 2026-12-28
 
-Rollback detection that survives a compromised host (evolution milestone M6). No schema change: a 1.6 binary still
+Rollback detection anchored outside the host (evolution milestone M6). No schema change: a 1.6 binary still
 opens a 1.7 database. Anchor-file installations keep their messages, exit codes and audit details; `server anchor
 --json` adds an `anchor` field.
 
