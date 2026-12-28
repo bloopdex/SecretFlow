@@ -184,11 +184,23 @@ fn a_backup_killed_at_any_moment_leaves_no_partial_copy_under_its_name() {
     inst.seed(200, 60 * 1024);
     let out = |i: u32| dir.path().join(format!("b{i}.db"));
     let full = timed(&mut inst.server(&inst.key, &["backup", "--out", out(100).to_str().unwrap()]));
+    let mut mid_write = 0;
     for step in 0..=12u32 {
         kill_after(
             &mut inst.server(&inst.key, &["backup", "--out", out(step).to_str().unwrap()]),
             full * step / 10,
         );
+        let partial = dir.path().join(format!("b{step}.db.partial"));
+        if partial.exists() && !out(step).exists() {
+            mid_write += 1;
+            // A leftover is never taken for a backup nor silently deleted: the same name is refused until removed.
+            let o = inst
+                .server(&inst.key, &["backup", "--out", out(step).to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(".partial"));
+            assert!(partial.exists() && !out(step).exists());
+        }
         if out(step).exists() {
             let o = inst
                 .server(&inst.key, &["verify-backup", "--backup", out(step).to_str().unwrap()])
@@ -205,6 +217,10 @@ fn a_backup_killed_at_any_moment_leaves_no_partial_copy_under_its_name() {
             "step {step}: the live database was harmed"
         );
     }
+    assert!(
+        mid_write > 0,
+        "no kill landed while the copy was being written (full run {full:?})"
+    );
 }
 
 #[test]
@@ -291,9 +307,10 @@ fn a_server_killed_during_concurrent_writes_loses_nothing_it_acknowledged() {
     let dir = tempfile::tempdir().unwrap();
     let inst = std::sync::Arc::new(Install::new(dir.path()));
     let (mut server, url) = inst.start(&inst.key);
+    let killing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writers: Vec<_> = (0..4)
         .map(|w| {
-            let (inst, url) = (inst.clone(), url.clone());
+            let (inst, url, killing) = (inst.clone(), url.clone(), killing.clone());
             std::thread::spawn(move || {
                 let mut acknowledged = Vec::new();
                 for i in 0..400 {
@@ -305,8 +322,10 @@ fn a_server_killed_during_concurrent_writes_loses_nothing_it_acknowledged() {
                     );
                     if o.status.success() {
                         acknowledged.push(path);
-                    } else if o.status.code() == Some(6) {
-                        break; // the server is gone
+                    } else if killing.load(std::sync::atomic::Ordering::SeqCst) {
+                        break; // the server is going: a request cut off midway may fail any way
+                    } else if String::from_utf8_lossy(&o.stderr).contains("busy") {
+                        continue; // the offline writer holds the lock: refused, nothing written
                     } else {
                         panic!("{path}: {}", String::from_utf8_lossy(&o.stderr));
                     }
@@ -333,6 +352,7 @@ fn a_server_killed_during_concurrent_writes_loses_nothing_it_acknowledged() {
         assert!(err.contains("busy") && tries < 10, "offline issue-token: {err}");
     }
     std::thread::sleep(Duration::from_millis(1500));
+    killing.store(true, std::sync::atomic::Ordering::SeqCst);
     server.0.kill().unwrap();
     server.0.wait().unwrap();
     let acknowledged: Vec<String> = writers.into_iter().flat_map(|w| w.join().unwrap()).collect();

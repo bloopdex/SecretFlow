@@ -77,8 +77,11 @@ impl MasterKey {
                 Error::internal(format!("cannot create master key file: {e}"))
             }
         })?;
+        // The rotation commits right after this: a key whose directory entry a power loss could undo would lose
+        // every secret, so the entry is synced too.
         f.write_all(self.encode().as_bytes())
             .and_then(|_| f.sync_all())
+            .and_then(|_| crate::store::sync_parent(path))
             .map_err(|e| Error::internal(format!("cannot write master key file: {}", e.kind())))
     }
 

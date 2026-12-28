@@ -199,6 +199,22 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Makes the directory entry of `path` durable: after a crash, a file that was synced and then created or renamed is
+/// otherwise only probably there. Unix only; NTFS journals its metadata, and Windows cannot fsync a directory handle.
+pub fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Owner-only access on Unix: the database holds sealed values, token digests and the authorization tables.
 /// shortcut: no ACLs on Windows (docs/limitations.md); add them if Windows servers become a deployment target.
 pub fn restrict(path: &Path, mode: u32) -> Result<()> {

@@ -2173,7 +2173,9 @@ impl Service {
                         "the backup file already exists; refusing to overwrite",
                     ));
                 }
-                std::fs::rename(&partial, dest).map_err(|e| Error::internal(format!("cannot rename {partial}: {e}")))
+                std::fs::rename(&partial, dest)
+                    .and_then(|_| store::sync_parent(dest))
+                    .map_err(|e| Error::internal(format!("cannot rename {partial}: {e}")))
             });
         if written.is_err() {
             let _ = std::fs::remove_file(&partial);
