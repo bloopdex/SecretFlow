@@ -39,7 +39,8 @@ error: adoption_incomplete: 1 of 3 consumers have no evidence for version 2: nig
   acknowledge a version. Consumers that are offline can be registered in advance so a rotation waits for them.
 - **Policy engine.** Access is denied unless a grant allows it. A grant covers whole path segments (`database/*`,
   `team/**`) and can be limited to an environment or expire. Every decision comes with its reason
-  (`guardchange access inspect`). A secret you may not see returns the same 404 as a secret that does not exist.
+  (`guardchange access inspect`). `access review` shows which grants were last used when, and `access simulate`
+  previews a grant change. A secret you may not see returns the same 404 as a secret that does not exist.
 - **Tamper-evident audit.** Every operation and every denial is logged in an HMAC chain. Events never contain values or
   tokens. `audit verify` detects edited, deleted and reordered events ([ADR-007](docs/adr/007-audit-hmac-chain.md)).
 - **Dashboard.** `/ui/` on the server: posture findings, inventory, secret detail with versions and per-consumer

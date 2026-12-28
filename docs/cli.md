@@ -60,6 +60,8 @@ guardchange token exchange --jwt-file FILE|- [--identity NAME]    # workload JWT
 guardchange grant add IDENTITY --actions read,list --path 'database/*' [--env production] [--expires-in-seconds N]
 guardchange grant list [IDENTITY] | remove ID
 guardchange access inspect IDENTITY [--path PATH]
+guardchange access review [--unused-days N]                 # who can do what, last use, findings (ADR-024; audited)
+guardchange access simulate FILE                            # decisions a grants file would change; changes nothing
 guardchange policy validate FILE                            # offline; JSON array of grants
 guardchange audit list [--after SEQ] [--limit N] [--target PATH] | verify [--expect-seq N [--expect-mac M]]
 

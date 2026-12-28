@@ -3,6 +3,16 @@
 All notable changes are recorded here. The project follows [Semantic Versioning](https://semver.org/); what the
 promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
+## Unreleased
+
+- Access review (ADR-024): `guardchange access review [--unused-days N]` (`GET /v1/access:review`) lists every
+  identity with its last audited activity and live tokens, and each grant with the last time it decided an allowed
+  operation, derived from the verified audit log. Findings: `inactive`, `unused`, `expired`, `token_without_expiry`,
+  `disabled_with_grants`, `admin_everywhere`; identities with identical grants are listed together. Refused on a
+  broken audit chain; each review is recorded as an `access.review` audit event.
+- Policy simulation (ADR-024): `guardchange access simulate FILE` (`POST /v1/access:simulate`) shows every decision a
+  grants file would change, and the grants to remove and add. It changes nothing.
+
 ## 1.8.0 - 2026-12-28
 
 Database credentials rotated without cutting consumers off (evolution milestone M7). No schema change: a 1.7 binary

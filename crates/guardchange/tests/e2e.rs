@@ -415,6 +415,35 @@ fn full_lifecycle_over_http() {
         inspect.contains("read    allow") && inspect.contains("write   deny"),
         "{inspect}"
     );
+    // Access review and simulation (ADR-024).
+    let review: serde_json::Value =
+        serde_json::from_str(&cli.ok(&root, &["--json", "access", "review", "--unused-days", "30"])).unwrap();
+    let api_review = review["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["identity"]["name"] == "api")
+        .unwrap();
+    assert!(api_review["grants"][0]["last_used"].is_i64(), "{api_review}");
+    assert!(cli.ok(&root, &["access", "review"]).contains("admin_everywhere"));
+    assert_eq!(cli.code(&api, &["access", "review"]), 3);
+    let proposed = dir.path().join("proposed.json");
+    std::fs::write(
+        &proposed,
+        r#"[{"identity": "api", "actions": ["read"], "path": "payments/*", "environment": "production"}]"#,
+    )
+    .unwrap();
+    let sim = cli.ok(&root, &["access", "simulate", proposed.to_str().unwrap()]);
+    assert!(
+        sim.contains("database/production") && sim.contains("lost") && sim.contains("remove: guardchange grant remove"),
+        "{sim}"
+    );
+    assert_eq!(
+        cli.code(&api, &["secret", "get", "database/production"]),
+        0,
+        "a simulation changed a grant"
+    );
+    assert_eq!(cli.code(&api, &["access", "simulate", proposed.to_str().unwrap()]), 3);
     let audit = cli.ok(&root, &["audit", "list", "--limit", "1000"]);
     assert!(audit.contains("rotation.complete") && audit.contains("denied"));
     assert!(cli.ok(&root, &["audit", "verify"]).contains("audit chain intact"));

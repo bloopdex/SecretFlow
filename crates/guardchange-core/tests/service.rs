@@ -1746,3 +1746,226 @@ fn a_database_writer_cannot_change_lifecycle_state() {
     let reopened = Service::open(&e.db, e.keyring()).unwrap();
     assert_eq!(reopened.authz_problem().unwrap(), None);
 }
+
+/// ADR-024: use is attributed to the grant that decided it; findings for unused grants, idle identities and tokens
+/// without expiry; a list-only grant is not observable; the review is audited, admin-only, and refused on a broken chain.
+#[test]
+fn access_review_attributes_use_to_the_deciding_grant() {
+    const DAY: i64 = 86_400;
+    let mut e = Env::new();
+    let t0 = model_now();
+    e.svc.fixed_now = Some(t0);
+    e.create("db/a", VALUE);
+    let read = &[Action::Read][..];
+    // db/* decides reads of db/a; the later db/a grant never does; list leaves no audit evidence.
+    let app = e.identity(
+        "app",
+        IdentityKind::Service,
+        &[
+            (read, "db/*", None),
+            (read, "db/a", None),
+            (&[Action::List], "other/*", None),
+        ],
+    );
+    e.identity("idle", IdentityKind::User, &[(read, "db/*", None)]);
+    e.svc.fixed_now = Some(t0 + 100 * DAY);
+    e.svc.fetch_value(&app, "db/a", None).unwrap();
+    // A grant created after an event cannot have decided it, even when it covers it.
+    let early = e.identity("early", IdentityKind::Service, &[(read, "db/*", None)]);
+    e.svc.fetch_value(&early, "db/a", None).unwrap();
+    let first = e.svc.list_grants(&e.admin, Some("early")).unwrap()[0].id;
+    e.svc.remove_grant(&e.admin, first).unwrap();
+    e.svc.fixed_now = Some(t0 + 100 * DAY + 1);
+    e.svc
+        .add_grant(
+            &e.admin,
+            NewGrant {
+                identity: "early".into(),
+                actions: vec![Action::Read],
+                path: "db/*".into(),
+                environment: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+
+    let r = e.svc.access_review(&e.admin, 90).unwrap();
+    let of = |n: &str| r.identities.iter().find(|i| i.identity.name == n).unwrap();
+    let a = of("app");
+    assert_eq!(a.grants[0].last_used, Some(t0 + 100 * DAY));
+    assert!(a.grants[0].findings.is_empty(), "{:?}", a.grants[0]);
+    assert_eq!(
+        (a.grants[1].last_used, a.grants[1].findings.as_slice()),
+        (None, &["unused"][..])
+    );
+    assert!(
+        !a.grants[2].observable && a.grants[2].findings.is_empty(),
+        "{:?}",
+        a.grants[2]
+    );
+    assert!(!a.findings.contains(&"inactive"), "{:?}", a.findings);
+    let idle = of("idle");
+    assert!(idle.findings.contains(&"inactive"), "{:?}", idle.findings);
+    assert_eq!(idle.grants[0].findings, ["unused"]);
+    assert!(of("root").grants[0].findings.contains(&"admin_everywhere"));
+    assert_eq!(of("early").grants[0].last_used, None);
+    assert_eq!(of("early").last_activity, Some(t0 + 100 * DAY));
+    assert_eq!(r.shared_grant_sets, [vec!["early".to_string(), "idle".to_string()]]);
+    assert_eq!(
+        r.findings,
+        r.identities
+            .iter()
+            .map(|i| i.findings.len() + i.grants.iter().map(|g| g.findings.len()).sum::<usize>())
+            .sum::<usize>()
+    );
+
+    // Identical grants are reported together: the evidence a roles feature would need.
+    e.identity("idle2", IdentityKind::User, &[(read, "db/*", None)]);
+    let r = e.svc.access_review(&e.admin, 90).unwrap();
+    assert_eq!(
+        r.shared_grant_sets,
+        [vec!["early".to_string(), "idle".to_string(), "idle2".to_string()]]
+    );
+
+    let events = e.svc.audit_list(&e.admin, 0, 1000, None).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| ev.action == "access.review" && ev.outcome == "ok")
+            .count(),
+        2
+    );
+    assert_eq!(e.svc.access_review(&app, 90).unwrap_err().code, "forbidden");
+    assert_eq!(e.svc.access_review(&e.admin, 0).unwrap_err().code, "invalid_request");
+
+    let conn = rusqlite::Connection::open(&e.db).unwrap();
+    conn.execute("UPDATE audit SET actor = 'mallory' WHERE seq = 2", [])
+        .unwrap();
+    assert_eq!(
+        e.svc.access_review(&e.admin, 90).unwrap_err().code,
+        "audit_chain_broken"
+    );
+}
+
+/// ADR-024: a simulation lists every decision a grants file would change and the grants to remove and add, changes
+/// nothing, and refuses invalid grants, unknown identities and non-admins.
+#[test]
+fn access_simulation_lists_changed_decisions_and_the_grant_diff() {
+    let mut e = Env::new();
+    e.create("db/a", VALUE);
+    e.create("web/b", VALUE);
+    let app = e.identity("app", IdentityKind::Service, &[(&[Action::Read][..], "db/*", None)]);
+    let g = |actions: &[Action], path: &str| NewGrant {
+        identity: "app".into(),
+        actions: actions.to_vec(),
+        path: path.into(),
+        environment: None,
+        expires_at: None,
+    };
+
+    let sim = e.svc.simulate(&e.admin, vec![g(&[Action::Read], "web/*")]).unwrap();
+    assert_eq!(sim.changes.len(), 2, "{:?}", sim.changes);
+    let lost = sim.changes.iter().find(|c| !c.allowed).unwrap();
+    assert_eq!(
+        (lost.path.as_deref(), lost.action, lost.file_grant),
+        (Some("db/a"), Action::Read, None)
+    );
+    assert!(lost.current_grant.is_some());
+    let gained = sim.changes.iter().find(|c| c.allowed).unwrap();
+    assert_eq!(
+        (gained.path.as_deref(), gained.action, gained.file_grant),
+        (Some("web/b"), Action::Read, Some(0))
+    );
+    assert_eq!((sim.remove.len(), sim.add.len()), (1, 1));
+
+    let same = e.svc.simulate(&e.admin, vec![g(&[Action::Read], "db/*")]).unwrap();
+    assert!(
+        same.changes.is_empty() && same.remove.is_empty() && same.add.is_empty(),
+        "{same:?}"
+    );
+    let admin = e.svc.simulate(&e.admin, vec![g(&[Action::Admin], "**")]).unwrap();
+    assert!(
+        admin
+            .changes
+            .iter()
+            .any(|c| c.path.is_none() && c.action == Action::Admin && c.allowed)
+    );
+
+    assert!(
+        e.svc.fetch_value(&app, "db/a", None).is_ok(),
+        "a simulation changed a grant"
+    );
+    assert!(e.svc.fetch_value(&app, "web/b", None).is_err());
+    assert_eq!(
+        e.svc.simulate(&e.admin, vec![g(&[], "db/*")]).unwrap_err().code,
+        "invalid_request"
+    );
+    let nobody = NewGrant {
+        identity: "nobody".into(),
+        ..g(&[Action::Read], "x")
+    };
+    assert_eq!(
+        e.svc.simulate(&e.admin, vec![nobody]).unwrap_err().code,
+        "invalid_request"
+    );
+    assert_eq!(
+        e.svc
+            .simulate(&app, vec![g(&[Action::Read], "web/*")])
+            .unwrap_err()
+            .code,
+        "forbidden"
+    );
+}
+
+/// ADR-024 review findings: uses that leave no attributable audit event never produce `unused` or `inactive`; an
+/// approval request is attributed to the grant that allowed it.
+#[test]
+fn access_review_makes_no_unused_finding_it_cannot_back() {
+    const DAY: i64 = 86_400;
+    let mut e = Env::new();
+    let t0 = model_now();
+    e.svc.fixed_now = Some(t0);
+    e.create("db/main", VALUE);
+    e.svc.protect(&e.admin, "db/main").unwrap();
+    // An auditor that only lists grants (not audited on success) and a poller that only lists secrets.
+    let auditor = e.identity("auditor", IdentityKind::User, &[(&[Action::Admin][..], "**", None)]);
+    let poller = e.identity("poller", IdentityKind::Service, &[(&[Action::List][..], "db/*", None)]);
+    // A requester whose revoke grant is used only to ask for a second identity's approval.
+    let requester = e.identity(
+        "requester",
+        IdentityKind::User,
+        &[(&[Action::Revoke][..], "db/*", None)],
+    );
+    e.svc.fixed_now = Some(t0 + 100 * DAY);
+    e.svc.list_grants(&auditor, None).unwrap();
+    assert_eq!(e.svc.list_secrets(&poller).unwrap().len(), 1);
+    let req = NewApproval {
+        path: "db/main".into(),
+        operation: "secret.revoke".into(),
+        version: None,
+        reason: "leaked".into(),
+    };
+    e.svc.request_approval(&requester, req).unwrap();
+
+    let r = e.svc.access_review(&e.admin, 90).unwrap();
+    let of = |n: &str| r.identities.iter().find(|i| i.identity.name == n).unwrap();
+    for name in ["auditor", "poller"] {
+        let i = of(name);
+        assert!(!i.findings.contains(&"inactive"), "{name}: {:?}", i.findings);
+        assert!(
+            !i.grants[0].observable && !i.grants[0].findings.contains(&"unused"),
+            "{name}: {:?}",
+            i.grants[0]
+        );
+    }
+    let q = of("requester");
+    assert_eq!(q.grants[0].last_used, Some(t0 + 100 * DAY), "{:?}", q.grants[0]);
+    assert!(
+        q.grants[0].findings.is_empty() && q.findings.iter().all(|f| *f != "inactive"),
+        "{q:?}"
+    );
+    assert_eq!(
+        e.svc.simulate(&e.admin, Vec::new()).unwrap_err().code,
+        "invalid_request"
+    );
+}

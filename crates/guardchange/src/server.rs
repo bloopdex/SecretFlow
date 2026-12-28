@@ -137,6 +137,9 @@ fn router(st: Shared, oidc: Option<Arc<Trust>>) -> Router {
         .route("/v1/grants", get(list_grants).post(create_grant))
         .route("/v1/grants/{id}", axum::routing::delete(delete_grant))
         .route("/v1/access/{identity}", get(inspect))
+        // ADR-024. Not under /v1/access/, where any name is an identity.
+        .route("/v1/access:review", get(access_review))
+        .route("/v1/access:simulate", post(access_simulate))
         .route("/v1/audit", get(audit_list))
         .route("/v1/audit/verify", get(audit_verify))
         .route(
@@ -484,6 +487,24 @@ async fn inspect(
     Query(q): Query<PathQuery>,
 ) -> ApiResult {
     ok(with_principal(&st, &h, move |s, p| s.inspect(p, &identity, q.path.as_deref())).await?)
+}
+
+#[derive(Deserialize)]
+struct ReviewQuery {
+    unused_days: Option<i64>,
+}
+
+async fn access_review(State(st): State<Shared>, h: HeaderMap, Query(q): Query<ReviewQuery>) -> ApiResult {
+    ok(with_principal(&st, &h, move |s, p| s.access_review(p, q.unused_days.unwrap_or(90))).await?)
+}
+
+#[derive(Deserialize)]
+struct SimulateRequest {
+    grants: Vec<NewGrant>,
+}
+
+async fn access_simulate(State(st): State<Shared>, h: HeaderMap, body: axum::Json<SimulateRequest>) -> ApiResult {
+    ok(with_principal(&st, &h, move |s, p| s.simulate(p, body.0.grants)).await?)
 }
 
 #[derive(Deserialize)]
