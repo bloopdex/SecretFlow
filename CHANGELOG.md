@@ -9,7 +9,9 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 - Audit anchor file (ADR-015): `server anchor` records the audit head outside the database; `server run
   --anchor-file` (or `GUARDCHANGE_ANCHOR_FILE`) refuses a database rolled back behind it and keeps it current;
-  `server check` and `server rotate-master-key` take it too. A deliberate restore is accepted with `server anchor
+  `server check` and `server rotate-master-key` take it too.
+- `server verify-backup` checks a backup file without changing it or the live data. docs/recovery.md: what to do
+  after each kind of incident, with the test that exercises each procedure. A deliberate restore is accepted with `server anchor
   --reset --reason`, audited as `system.anchor_reset`.
 
 ### Changed

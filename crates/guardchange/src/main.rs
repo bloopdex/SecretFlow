@@ -174,6 +174,14 @@ enum ServerCmd {
         #[arg(long, requires = "reset")]
         reason: Option<String>,
     },
+    /// Check a backup file without changing it or the live data: a private temporary copy is opened with the master
+    /// key (and migrated, as a restore would be) and checked like `server check`. Run it on every new backup.
+    VerifyBackup {
+        #[command(flatten)]
+        loc: DataLoc,
+        #[arg(long)]
+        backup: PathBuf,
+    },
     /// Offline recovery (server stopped): issue a token for an existing identity using the master key and the
     /// database directly. Audited. For a lost admin token or after `server check` reports failed tokens.
     IssueToken {
@@ -1602,35 +1610,31 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 }),
                 None => None,
             };
-            let ok = r.ok && anchored.as_ref().is_none_or(Option::is_none);
-            let mut v = serde_json::to_value(&r).expect("JSON");
-            v["ok"] = json!(ok);
-            if let Some(a) = &anchored {
-                v["anchor"] = json!({"ok": a.is_none(), "problem": a});
-            }
-            out.show(&v, |_| {
-                format!(
-                    "{}: {} versions opened, {} failed; audit chain {} ({} events); {} token rows failed their \
-                     integrity check; authorization seal {}{}",
-                    if ok { "OK" } else { "FAILED" },
-                    r.versions_checked,
-                    r.versions_failed.len(),
-                    if r.audit.ok { "intact" } else { "BROKEN" },
-                    r.audit.events,
-                    r.tokens_failed.len(),
-                    r.authz.map_or("intact".to_owned(), |p| format!("BROKEN ({p})")),
-                    match &anchored {
-                        None => String::new(),
-                        Some(None) => "; audit anchor extended".to_owned(),
-                        Some(Some(p)) => format!("; audit anchor NOT extended ({p})"),
-                    }
-                )
-            });
-            if ok {
-                Ok(())
-            } else {
-                Err(CliError::new(exit::FAILED, "integrity check failed"))
-            }
+            report_integrity(out, &r, anchored)
+        }
+        ServerCmd::VerifyBackup { loc, backup } => {
+            let key = MasterKey::read(&loc.key())?;
+            // A private copy is opened (and migrated, as a restore would be): the backup itself is never written.
+            let dir = std::env::temp_dir().join(format!(
+                "guardchange-verify-{}",
+                guardchange_core::crypto::hex(&guardchange_core::crypto::random_bytes::<8>())
+            ));
+            let io =
+                |e: std::io::Error| CliError::new(exit::FAILED, format!("cannot verify {}: {e}", backup.display()));
+            std::fs::create_dir(&dir).map_err(io)?;
+            let checked = (|| -> Result<_, CliError> {
+                guardchange_core::store::restrict(&dir, 0o700)?;
+                let copy = dir.join("backup.db");
+                let mut src = std::fs::File::open(backup).map_err(io)?;
+                let mut dst = guardchange_core::store::create_private(&copy).map_err(io)?;
+                std::io::copy(&mut src, &mut dst).map_err(io)?;
+                drop(dst);
+                let svc = Service::open(&copy, Keyring::new(&key, &[]))?;
+                Ok(svc.check_integrity()?)
+            })();
+            // The copy holds sealed values only, but it is removed whatever happened.
+            let _ = std::fs::remove_dir_all(&dir);
+            report_integrity(out, &checked?, None)
         }
         ServerCmd::IssueToken {
             loc,
@@ -1770,6 +1774,43 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             });
             Ok(())
         }
+    }
+}
+
+/// Prints a `server check` style report; fails when anything, including the anchor comparison, failed.
+fn report_integrity(
+    out: &Out,
+    r: &guardchange_core::service::IntegrityReport,
+    anchored: Option<Option<String>>,
+) -> Result<(), CliError> {
+    let ok = r.ok && anchored.as_ref().is_none_or(Option::is_none);
+    let mut v = serde_json::to_value(r).expect("JSON");
+    v["ok"] = json!(ok);
+    if let Some(a) = &anchored {
+        v["anchor"] = json!({"ok": a.is_none(), "problem": a});
+    }
+    out.show(&v, |_| {
+        format!(
+            "{}: {} versions opened, {} failed; audit chain {} ({} events); {} token rows failed their \
+             integrity check; authorization seal {}{}",
+            if ok { "OK" } else { "FAILED" },
+            r.versions_checked,
+            r.versions_failed.len(),
+            if r.audit.ok { "intact" } else { "BROKEN" },
+            r.audit.events,
+            r.tokens_failed.len(),
+            r.authz.map_or("intact".to_owned(), |p| format!("BROKEN ({p})")),
+            match &anchored {
+                None => String::new(),
+                Some(None) => "; audit anchor extended".to_owned(),
+                Some(Some(p)) => format!("; audit anchor NOT extended ({p})"),
+            }
+        )
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::new(exit::FAILED, "integrity check failed"))
     }
 }
 

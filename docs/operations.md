@@ -60,6 +60,8 @@ too, because every operation is one SQLite transaction.
 
 ## Backup and restore
 
+What to do after an incident, procedure by procedure: [recovery.md](recovery.md).
+
 ```bash
 guardchange server backup --data-dir /var/lib/guardchange --master-key-file /etc/guardchange/master.key --out /backups/sf-$(date +%F).db
 ```
@@ -74,6 +76,10 @@ rm -f /var/lib/guardchange/guardchange.db-wal /var/lib/guardchange/guardchange.d
 guardchange server check --data-dir /var/lib/guardchange --master-key-file /etc/guardchange/master.key
 systemctl start guardchange
 ```
+
+`guardchange server verify-backup --backup /backups/sf-2027-01-01.db --data-dir /var/lib/guardchange --master-key-file
+/etc/guardchange/master.key` checks a backup the same way without changing it or the live data (it opens a private
+temporary copy, migrated as a restore would be): run it on every new backup.
 
 `server check` opens every stored version, verifies the whole audit chain, every token row's MAC and the authorization
 seal; it exits non-zero on any failure. With an audit anchor (*Audit anchors*), a restored backup is older than the
