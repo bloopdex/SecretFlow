@@ -5,6 +5,13 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- Fixed: `server backup` killed or out of space midway could leave a truncated copy under its final name, which
+  `guardchange-backup.service` retention and sync tools treat as a backup. The copy is now written as `<out>.partial`,
+  synced and renamed when complete; the unit also removes old `.partial` files.
+- Fault-injection tests (M5): hard kills during master-key rotation, backup and concurrent writes; two rotations at
+  once; a rotation under a running server; a full disk (CI job `full-disk`). Operations and recovery docs say how to
+  tell which key opens the database after an interrupted rotation.
+
 ## 1.5.0 - 2026-12-28
 
 Workload identity (evolution milestone M4). Schema 8: the upgrade is automatic, and a 1.4 binary refuses the
