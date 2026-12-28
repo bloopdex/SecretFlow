@@ -100,7 +100,7 @@ re-checks that the requester is still enabled and still holds the action: otherw
 | `GET /v1/status` | any | — → identity, version, visible secrets, open rotations, expiring versions, posture findings (`stale_secret` ≥ 90 days, `stuck_rotation` open ≥ 7 days, `overdue_rotation` past its adoption deadline, `inactive_consumer` silent ≥ 30 days or never fetched), all limited to secrets the caller can list |
 | `GET /v1/health` | none | — → `{status, version}` (liveness) |
 | `GET /v1/ready` | none | — → `200 {status: "ready"}` when the database answers and the seal verifies, else `503 {status: "not_ready"}` (reason in the server log) |
-| `GET /v1/metrics` | any | — → Prometheus text format: `guardchange_build_info`, `guardchange_start_time_seconds`, `guardchange_http_responses_total{code}`, `guardchange_http_request_duration_seconds` (histogram); the only labels are `code` and the build `version` (ADR-017) |
+| `GET /v1/metrics` | any | — → Prometheus text format: `guardchange_build_info`, `guardchange_start_time_seconds`, `guardchange_http_responses_total{code}`, `guardchange_http_request_duration_seconds` (histogram), `guardchange_witness_failures_total` (ADR-022); the only labels are `code` and the build `version` (ADR-017) |
 
 ## Example
 

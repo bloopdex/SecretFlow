@@ -12,10 +12,15 @@ static LATENCY: [AtomicU64; BUCKETS.len()] = [const { AtomicU64::new(0) }; BUCKE
 static LATENCY_COUNT: AtomicU64 = AtomicU64::new(0);
 static LATENCY_SUM_US: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicU64 = AtomicU64::new(0);
+static WITNESS_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 pub fn started() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     STARTED.store(now.as_secs(), Relaxed);
+}
+
+pub fn witness_failed() {
+    WITNESS_FAILURES.fetch_add(1, Relaxed);
 }
 
 pub fn record(status: u16, took: Duration) {
@@ -44,6 +49,12 @@ pub fn render() -> String {
     let _ = writeln!(o, "# HELP guardchange_start_time_seconds Server start, Unix time.");
     let _ = writeln!(o, "# TYPE guardchange_start_time_seconds gauge");
     let _ = writeln!(o, "guardchange_start_time_seconds {}", STARTED.load(Relaxed));
+    let _ = writeln!(
+        o,
+        "# HELP guardchange_witness_failures_total Audit witness writes that failed (ADR-022).\n\
+         # TYPE guardchange_witness_failures_total counter\nguardchange_witness_failures_total {}",
+        WITNESS_FAILURES.load(Relaxed)
+    );
     let _ = writeln!(
         o,
         "# HELP guardchange_http_responses_total HTTP responses by status code."

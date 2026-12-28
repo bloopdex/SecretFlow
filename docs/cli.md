@@ -22,7 +22,7 @@ revoked · `5` conflict (rotation in progress, adoption incomplete, file exists)
 
 ```text
 guardchange server init    [--data-dir D] [--master-key-file K] [--admin NAME]   # prints the admin token once
-guardchange server run     [--data-dir D] [--listen ADDR] [--tls-cert C --tls-key K | --behind-tls-proxy] [--anchor-file A] [--oidc-trust-file T]
+guardchange server run     [--data-dir D] [--listen ADDR] [--tls-cert C --tls-key K | --behind-tls-proxy] [--anchor-file A | --witness-file W] [--oidc-trust-file T]
 guardchange server backup  [--data-dir D] --out FILE        # sealed copy, no key
 guardchange server check-config [same options as run]      # read-only preflight: exit 1 if run would refuse or a setting is unsafe (ADR-018)
 guardchange server check   [--data-dir D]                   # open every version, verify the audit chain, token MACs and authorization seal

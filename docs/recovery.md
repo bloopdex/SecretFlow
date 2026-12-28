@@ -164,4 +164,17 @@ An older copy of the database replaced the current one. Possible causes:
 If the anchor file itself was lost or damaged, the server refuses to start. Recreate the anchor with
 `server anchor --reset --reason ...`.
 
-Evidence: `e2e::a_database_rolled_back_behind_its_anchor_is_refused`, `an_anchor_detects_rollback_truncation_and_rewrites`.
+**With an audit witness (ADR-022)** the reset in step 2 refuses while the witness holds entries newer than the
+database. The refusal names those entries and records nothing in the audit log. The server's credential cannot remove
+them; that is the point:
+1. A bucket administrator confirms the restore was intended, then removes (or moves to an archive prefix) the entries
+   whose sequence number is above the head the refusal names.
+2. Run `server anchor --reset --reason ...` again. It is audited, and the server starts.
+
+If the server refuses to start because the witness is unreachable, fix the network or the storage, then start it
+again. Do not switch to `--anchor-file` to get around it: that drops the protection the witness provides. If the
+witness prefix was emptied, which only a bucket administrator can do, `server anchor --reset --reason ...` writes a
+new first entry.
+
+Evidence: `e2e::a_database_rolled_back_behind_its_anchor_is_refused`, `an_anchor_detects_rollback_truncation_and_rewrites`,
+`scripts/test-witness.sh` (CI `witness`).

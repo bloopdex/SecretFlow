@@ -2243,6 +2243,18 @@ impl Service {
         audit::check_anchor(&self.conn, &self.keys, a, full)
     }
 
+    /// The newest audit sequence number, unverified: where to look for the witness entry to check (ADR-022).
+    pub fn audit_head(&self) -> Result<i64> {
+        audit::head_seq(&self.conn)
+    }
+
+    /// `audit_head` of a database file, opened read-only (`check-config`).
+    pub fn audit_head_of(db: &Path) -> Result<i64> {
+        let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        audit::head_seq(&conn)
+    }
+
     pub fn record_system_event(&mut self, action: &str, detail: Value) -> Result<()> {
         let now = self.now();
         let tx = begin(&mut self.conn, &self.keys, &mut self.authz)?;

@@ -288,6 +288,53 @@ guardchange server run ... --anchor-file /var/lib/guardchange-anchor/anchor.json
   administrator, a volume snapshot), or copy each new anchor to write-once storage. Someone
   holding the server account itself can rewrite both files; that is outside the threat model.
 
+### Audit witness
+
+**Witness in object storage (ADR-022).** Use this when the host itself must not be trusted to keep the anchor. It
+replaces the anchor file: `--witness-file` (or `GUARDCHANGE_WITNESS_FILE`) is accepted wherever `--anchor-file` is,
+and the two cannot be combined. Each anchored head becomes a new object in S3-compatible storage (AWS S3, Ceph,
+SeaweedFS, Garage, R2 and others that support `If-None-Match: *` on PUT). The storage, not GuardChange, refuses to
+delete entries:
+
+```json
+{"endpoint": "https://s3.eu-west-1.amazonaws.com", "region": "eu-west-1", "bucket": "acme-guardchange-witness",
+ "prefix": "prod/", "path_style": false,
+ "access_key_id": "AKIA...", "secret_access_key": "..."}
+```
+
+```bash
+guardchange server anchor --data-dir /var/lib/guardchange --witness-file /etc/guardchange/witness.json
+guardchange server run ... --witness-file /etc/guardchange/witness.json
+```
+
+- **The bucket policy is the security boundary.** The server's credential needs `s3:PutObject`, `s3:GetObject` and
+  `s3:ListBucket` on the prefix, and must be **denied** `s3:DeleteObject` and `s3:DeleteObjectVersion`. It must also
+  be unable to change the bucket policy. Deny deletes explicitly, so that a broad allow added later cannot re-grant
+  them:
+
+  ```json
+  {"Version": "2012-10-17", "Statement": [{"Effect": "Deny",
+    "Principal": {"AWS": ["arn:aws:iam::123456789012:user/guardchange"]},
+    "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+    "Resource": ["arn:aws:s3:::acme-guardchange-witness/*"]}]}
+  ```
+
+  With S3 Object Lock (compliance mode), not even the bucket's administrators can remove entries before retention
+  ends. Then a reset after a rollback has to wait for that retention to end, so choose its length with that in mind.
+- Keep the configuration file owner-only (`check-config` warns otherwise). The secret is never logged. `https://` is
+  required except on a loopback address.
+- The server refuses to start when the witness is unreachable, empty, or holds a newer head than the database. While
+  running, it adds an entry every 10 seconds when the log grew, and at a clean shutdown. The write happens outside the
+  service lock and times out after 10 seconds. A failed write is logged with `code=witness_unavailable` and counted in
+  `guardchange_witness_failures_total`, and the server keeps serving. The next successful write catches up.
+  **Alert on that counter:** a rollback during a witness outage is not detected.
+- **After a deliberate restore**, `server anchor --reset --reason ...` refuses while the witness holds entries newer
+  than the restored database. It names them, and records nothing in the audit log. A bucket administrator, a
+  different authority from the database host, removes those entries (or moves them to an archive prefix). The reset
+  then succeeds and is audited.
+- An entry's name is `<prefix><audit seq, 20 digits>-<unix ms, 20 digits>`. The newest entry is the one the database
+  must extend. Entries can be inspected with any S3 client. The object body is the anchor JSON, and it holds no secret.
+
 **Exported heads.** Independently of the file, `guardchange audit verify` prints the head (`seq`, `mac`). Store it outside the server (a ticket, a log system) regularly;
 later, `guardchange audit verify --expect-seq <seq> --expect-mac <mac>` detects a truncated tail, and a log truncated
 and regrown (or rolled back to an old copy) past the anchor. `server rotate-master-key` re-chains the log, so export a
