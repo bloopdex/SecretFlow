@@ -61,3 +61,11 @@ Windows binary, each against the published 1.0.0 binary: **62 checks passed, 0 f
 in the server log. The published binary also upgraded an installation made by the published 1.3.0 binary; 1.3.0 still
 opens the result, since 1.4 changes no schema. The new deployment paths (systemd units, container image) are exercised
 by the CI jobs `systemd` and `container` rather than by this Windows walkthrough.
+
+## 1.5.0 run (workload identity)
+
+Repeated on 2026-12-28 with the release build against the published 1.0.0 binary: **62 checks passed, 0 failed**, no
+token or value in the server log. A first attempt with a relative binary path ran nothing (exit 127 everywhere) and
+reported empty-token "leaks"; the script now resolves its binary paths. The release build also upgraded an
+installation made by the published 1.4.0 binary (`scripts/upgrade-from-release.sh`), and 1.4.0 then refused the
+schema 8 file. The OIDC exchange itself is exercised against real GitHub Actions tokens by the CI job `oidc`.

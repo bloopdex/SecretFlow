@@ -5,6 +5,8 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.5.0 - 2026-12-28
+
 Workload identity (evolution milestone M4). Schema 8: the upgrade is automatic, and a 1.4 binary refuses the
 upgraded database, so take a `server backup` first.
 

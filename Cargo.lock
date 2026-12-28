@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "guardchange"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "axum",
  "base64",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "guardchange-client"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "serde_json",
  "ureq",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "guardchange-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64",
  "chacha20poly1305",

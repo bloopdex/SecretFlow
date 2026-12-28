@@ -3,8 +3,8 @@
 # tokens and values are captured into variables and never printed. Needs node >= 22 (node:sqlite) for the tamper step.
 # Usage: scripts/operator-walkthrough.sh NEW_BINARY SECRETFLOW_1_0_0_BINARY EMPTY_WORK_DIR
 set -u
-NEW="$1"      # release build of the current tree
-OLD="$2"      # published 1.0.0 binary
+NEW=$(realpath "$1")     # release build of the current tree
+OLD=$(realpath "$2")     # published 1.0.0 binary
 W="$3"        # empty work dir
 BASH_EXE="$(command -v bash)"; command -v cygpath >/dev/null && BASH_EXE="$(cygpath -w "$BASH_EXE")"
 perms() { if command -v icacls >/dev/null; then icacls "$1" | head -2; else ls -ld "$1"; fi; }   # owner-only check, by eye
