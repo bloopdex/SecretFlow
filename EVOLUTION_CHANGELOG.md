@@ -127,3 +127,16 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   Windows binaries print `guardchange 1.8.0`; walkthrough 62/62 and an upgrade from published 1.7.0 on the published
   binary. `ghcr.io/bloopdex/guardchange` tags `1.8.0`, `1.8`, `1` and `latest` resolve anonymously to the pushed
   digest `sha256:1c7ddbc3…a098`. 0 open CodeQL and Dependabot alerts.
+- PR #29 merged: access review and policy simulation (ADR-024). Two independent reviews; findings fixed before merge
+  (no `unused` or `inactive` finding for grants whose uses are not all audited; approvals attributed to the
+  action they request). A unit test checks the audit-to-action map against every authorization in the service.
+  Mutation checks 7/7 and 5/5 killed.
+- PR #30 merged: release 1.9.0 preparation. Pre-release review: 2 important (a grant behind an overlapping temporary
+  grant was reported unused, inviting removal of access about to be needed; a simulated `grant add` dropped the
+  file's expiry), fixed with tests: every allowing grant is credited, the add line carries `--expires-in-seconds`.
+  Also: a simulation is capped at 1000 grants and checks identities first; the text view marks partial last-use.
+- **1.9.0 released**: dry run 52312507018 on `17f587f`, tag `v1.9.0` (annotated), release run 52315455634.
+  Published archives verified against `SHA256SUMS`; an independent hash of the Windows zip (`2849e2ce…07fc`)
+  matches; the Windows binary prints `guardchange 1.9.0`; walkthrough 62/62 and an upgrade from published 1.8.0
+  on the published binary. `ghcr.io/bloopdex/guardchange` tags `1.9.0`, `1.9`, `1` and `latest` resolve
+  anonymously to the pushed digest `sha256:e5360658…997f`. 0 open CodeQL and Dependabot alerts.

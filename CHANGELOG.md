@@ -3,6 +3,8 @@
 All notable changes are recorded here. The project follows [Semantic Versioning](https://semver.org/); what the
 promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
+## Unreleased
+
 ## 1.9.0 - 2026-12-28
 
 Access review and policy simulation (evolution milestone M8). No schema change: a 1.8 binary still opens a 1.9

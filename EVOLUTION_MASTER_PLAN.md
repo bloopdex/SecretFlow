@@ -119,7 +119,12 @@ Original plan:
   - a provider interface only as general as one real provider needs.
 - Whether leases change a stable surface enough to need a major version is decided by its ADR.
 
-### M8: policy model
+### M8: policy model: DONE in 1.9.0, re-scoped by ADR-024
+
+- Done as an access review and a policy simulation over the existing grants; no roles, namespaces or new grant
+  semantics (ADR-024 and D6). No stable surface changed, so a minor release.
+
+Original plan:
 
 - Roles or namespaces, access reviews, separation of duties, policy simulation.
 - A major version only if grant or path semantics must change incompatibly. The migration tool and the

@@ -70,3 +70,12 @@ approved the project on the condition that it does not become another Vault, and
 credentials outside the adoption gate, which is the product. M7 instead rotates a database credential through two
 alternating login roles: the old credential keeps working until every consumer adopted the new one. Revisit only
 with evidence that consumers need credentials per workload rather than per application.
+
+## D6 (2026-12-28): M8 without roles (ADR-024)
+
+The plan listed roles or namespaces, access reviews, separation of duties and policy simulation. Path prefixes
+already act as namespaces, protected secrets already need a second identity's approval, and there is no evidence
+that operators need roles: a role would be a new sealed entity and would change how grants are evaluated. M8 adds
+what an operator cannot do today, see which access is unused and what a change to grants would do, without changing
+grant semantics. The review reports `shared_grant_sets` (identities with identical grants), which is the evidence
+to revisit roles on.

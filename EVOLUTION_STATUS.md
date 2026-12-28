@@ -5,16 +5,16 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
 
 | Item | Value |
 |---|---|
-| Current release | **1.8.0** (annotated tag `v1.8.0` on `21bdf18`, release run 52258805639, Latest). Image `ghcr.io/bloopdex/guardchange:1.8.0` = `sha256:1c7ddbc3…a098` (also `1.8`, `1`, `latest`), anonymously pullable |
-| Current milestone | M8: policy model, for the next release |
-| Current objective | ADR-024: decide from evidence which of roles or namespaces, access reviews, separation of duties and policy simulation GuardChange needs, and whether any of it changes grant or path semantics (a major version only if it must) |
-| Last verified commit | `21bdf18` (main): PR #28 CI (18 checks, including the new `postgres` job against PostgreSQL 17) and the release run green on Linux, Windows and macOS |
+| Current release | **1.9.0** (annotated tag `v1.9.0` on `17f587f`, release run 52315455634, Latest). Image `ghcr.io/bloopdex/guardchange:1.9.0` = `sha256:e5360658…997f` (also `1.9`, `1`, `latest`), anonymously pullable |
+| Current milestone | M9: maturity release |
+| Current objective | Packaging decision (crates.io, npm) after a name and ownership check; build provenance for archives and images; the compatibility contract and support policy; a full independent security review; the final version number, explained |
+| Last verified commit | `17f587f` (main): PR #30 CI (18 checks) and the release run green on Linux, Windows and macOS |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
 | GitHub state | 0 open CodeQL alerts (10 re-opened by the rename's path change were re-verified and dismissed with reasons, 2026-12-28); 0 Dependabot alerts; rulesets: no force-push or deletion on `main`, immutable release tags; no required status checks (merges are made only on all-green CI) |
 | Known defects | none open |
-| Security findings | none open. M7: the PR #27 review found 10 low items (fixed: duplicate roles, unvalidated verify input, repeated `{password}`, vacuous test steps; documented: cancel and `--force`); the pre-release review found 2 important (a staged value could set the password of the role in use; the admin-role check trusted `PGUSER`), both fixed with database-side checks and regression cases before the release |
+| Security findings | none open. M8: two reviews of PR #29 (findings fixed: unused or inactive findings the audit log could not back, approval attribution) and a pre-release review (2 important: a grant behind an overlapping temporary one was reported unused; a simulated `grant add` dropped the expiry; both fixed with tests before the release). M7: the PR #27 review found 10 low items (fixed: duplicate roles, unvalidated verify input, repeated `{password}`, vacuous test steps; documented: cancel and `--force`); the pre-release review found 2 important (a staged value could set the password of the role in use; the admin-role check trusted `PGUSER`), both fixed with database-side checks and regression cases before the release |
 | Blockers | none |
-| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection), 022 (audit witness), 023 (PostgreSQL alternating roles) |
+| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection), 022 (audit witness), 023 (PostgreSQL alternating roles), 024 (access review and policy simulation) |
 
 ## Completed
 
@@ -72,19 +72,29 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
   verified: dry run 52257444796, release run 52258805639, published archives against `SHA256SUMS` and an independent
   hash (`6c5b1296…8a9e`), both Windows binaries print `guardchange 1.8.0`, walkthrough 62/62 and an upgrade from
   the published 1.7.0 on the published binary; every image tag resolves anonymously to the pushed digest.
+- M8, 1.9.0: access review and policy simulation over the existing grant model; no roles (ADR-024, PR #29; D6).
+  `access review` derives each grant's last use from the verified audit log, with findings (`unused` only where
+  every use is audited); `access simulate FILE` lists every decision a grants file would change and the grant
+  diff, changing nothing. No schema change. Reviews: PR #29 (two independent reviews, mutation checks 7/7 and 5/5)
+  and pre-release (2 important, fixed in PR #30). Release verified: dry run 52312507018, release run 52315455634,
+  published archives against `SHA256SUMS` and an independent hash (`2849e2ce…07fc`), the Windows binary prints
+  `guardchange 1.9.0`, walkthrough 62/62 and an upgrade from the published 1.8.0 on the published binary; every
+  image tag resolves anonymously to the pushed digest.
 
 ## Tests last executed
 
-2026-12-28, Windows 11, on `21bdf18`: fmt, clippy `-D warnings`, 104 Rust tests (0 failed), TypeScript 2 tests,
-cargo-deny, operator walkthrough 62/62 (release build and published binary), upgrade from published 1.7.0. The
-PostgreSQL provider's refusals checked locally against a stub `psql`; there is no PostgreSQL on this machine.
-Hosted CI on `21bdf18`: lint, tests on Linux, Windows and macOS, TypeScript SDK, upgrade (published 1.0.0–1.7.0),
+2026-12-28, Windows 11, on `6f5de02` (= `17f587f` content): fmt, clippy `-D warnings`, 108 Rust tests (0 failed),
+TypeScript 2 tests, cargo-deny, operator walkthrough 62/62 (release build and published binary), upgrade from
+published 1.8.0.
+Hosted CI on `17f587f`: lint, tests on Linux, Windows and macOS, TypeScript SDK, upgrade (published 1.0.0–1.8.0),
 systemd, full-disk, witness (SeaweedFS), postgres (PostgreSQL 17), container, oidc (real GitHub Actions tokens),
 supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
 
 ## Outstanding
 
-- M8 and M9 (EVOLUTION_MASTER_PLAN.md, re-planned after M3).
+- M9 (EVOLUTION_MASTER_PLAN.md).
+- Access review limits (ADR-024): listing, describing, audit reads and admin reads leave no success event, so
+  grants with `list`, `audit`, `admin` or `rotate` get no `unused` finding.
 - Not tested: the PostgreSQL provider against PostgreSQL other than 17, and with an admin connection using a service
   file or `.pgpass` (the role check asks the database, so it does not depend on them).
 - Not tested: the witness path of `guardchange-rotate-credential` (the systemd job covers the anchor file); the
@@ -100,10 +110,13 @@ supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
 
 ## Next exact action
 
-M8: write ADR-024 (policy model). Start from what exists (grants on path patterns per environment, protected secrets
-with approvals, break-glass, `access inspect`); list the problems an operator cannot solve with it today, with
-evidence; choose the smallest addition (for example a read-only policy simulation or an access review export) before
-any change to grant semantics; decide in the ADR whether a stable surface changes.
+M9: write ADR-025 (maturity release). In it: (1) packaging: a fresh name and ownership check for `guardchange` on
+crates.io and npm, publishing only under a namespace the project controls, else documented as not published;
+(2) build provenance with `actions/attest-build-provenance` for the archives and the image, verified with
+`gh attestation verify` after the release; (3) the compatibility contract (frozen formats, schema, CLI exit codes,
+API routes, `SECRETFLOW_*` fallback) and a support policy; (4) a full independent security review of the tree;
+(5) the version number: no stable surface has changed incompatibly since 1.0, so the truthful number is a minor
+(2.0 or 4.0 would be manufactured).
 
 ## Resume
 
