@@ -285,6 +285,37 @@ To recover:
 A writer who also truncates the whole audit tail can roll the database back undetected by the seal. An exported audit
 anchor detects that (*Audit anchors*).
 
+## Access review and policy simulation
+
+`guardchange access review` is the periodic review (ADR-024): every identity with its last audited activity, live
+tokens, and each grant with the last time it decided an allowed operation. Keep the `--json` output as the dated
+record; the review is also recorded in the audit log (`access.review`, with the audit head it was built from).
+
+```bash
+guardchange access review --unused-days 90            # findings: inactive, unused, expired, token_without_expiry ...
+guardchange --json access review > access-review-$(date +%F).json
+```
+
+- `unused` means the grant decided no audited operation in the window. Listing, describing and reading the audit log
+  are not audited on success, so a grant with only `list` or `audit` shows "not audited" instead of a date.
+- A grant that another, earlier grant always overrides shows as unused: it never decides. That is usually worth
+  removing too.
+- `same grants:` lists identities that hold identical grants.
+- The review refuses to run on a broken audit chain (`audit_chain_broken`): restore a backup or investigate first.
+
+Before replacing an identity's grants, simulate the change:
+
+```bash
+cat > app-grants.json <<'JSON'
+[{"identity": "app", "actions": ["read"], "path": "database/app", "environment": "production"}]
+JSON
+guardchange policy validate app-grants.json
+guardchange access simulate app-grants.json    # every decision gained or lost, and the grant commands to get there
+```
+
+Each identity named in the file gets exactly the file's grants; identities not named are unchanged. Nothing is
+changed: apply the listed `grant remove` and `grant add` yourself.
+
 ## Workload identity (OIDC)
 
 CI jobs and workloads can exchange the identity token their platform gives them for a short-lived GuardChange token,
@@ -436,7 +467,8 @@ pace:
 **1.0 to 1.1.** Stop the server, take a backup with 1.0, replace the binary, run `server check`, start. The first
 open migrates to schema 6 and seals the existing authorization rows once (an `authz.sealed` event with
 `initial: true`). It does so only after the whole audit chain verifies with the master key. Rows that were already
-in the file at that moment are trusted as they are, so review `grant list` and `token list` around the upgrade. On
+in the file at that moment are trusted as they are, so review `grant list` and `token list` around the upgrade (with 1.9 or later,
+`guardchange access review`). On
 Windows the first open also makes the data directory and database owner-only. A master key file kept outside the
 data directory keeps its old ACL: restrict it yourself (`icacls master.key /inheritance:r /grant:r "%USERNAME%:F"`)
 or rotate the master key, which writes the new key owner-only. To go back to 1.0, restore the pre-upgrade backup:

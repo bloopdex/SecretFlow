@@ -552,6 +552,16 @@ enum AccessCmd {
         #[arg(long)]
         path: Option<String>,
     },
+    /// Every identity, its tokens and grants, with when the audit log last shows them used; findings for idle
+    /// identities, unused or expired grants, tokens without expiry (ADR-024). Recorded in the audit log.
+    Review {
+        /// Access unused for this many days is reported.
+        #[arg(long, default_value_t = 90)]
+        unused_days: i64,
+    },
+    /// Show what would change if the identities in a grants file (the format `policy validate` reads) held exactly
+    /// those grants: every decision gained or lost, and the grants to remove and add. Changes nothing.
+    Simulate { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -917,6 +927,18 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 out.show(&json!({"deleted": true}), |_| format!("grant {id} removed"));
             }
         },
+        Cmd::Access(AccessCmd::Review { unused_days }) => {
+            let v = c.get(&format!("/v1/access:review?unused_days={unused_days}"))?;
+            out.show(&v, review_text);
+        }
+        Cmd::Access(AccessCmd::Simulate { file }) => {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|e| CliError::new(exit::USAGE, format!("cannot read {}: {e}", file.display())))?;
+            let grants: Value = serde_json::from_str(&text)
+                .map_err(|e| CliError::new(exit::USAGE, format!("{}: {e}", file.display())))?;
+            let v = c.post("/v1/access:simulate", &json!({ "grants": grants }))?;
+            out.show(&v, simulation_text);
+        }
         Cmd::Access(AccessCmd::Inspect { identity, path }) => {
             let url = match &path {
                 Some(p) => format!("/v1/access/{}?path={}", q(&identity), q(p)),
@@ -1445,6 +1467,121 @@ fn consumers_table(v: &Value) -> String {
             ]
         },
     )
+}
+
+fn review_text(v: &Value) -> String {
+    let list = |f: &Value| {
+        f.as_array()
+            .map(|a| a.iter().map(s).collect::<Vec<_>>().join(","))
+            .unwrap_or_default()
+    };
+    let ids = &v["identities"];
+    let mut o = format!(
+        "access review {} (unused: {} days, audit head {}): {} findings\n\nidentities:\n{}",
+        ts(&v["at"]),
+        v["unused_days"],
+        v["audit_head_seq"],
+        v["findings"],
+        table(&["IDENTITY", "KIND", "LAST ACTIVITY", "TOKENS", "FINDINGS"], ids, |i| {
+            vec![
+                s(&i["identity"]["name"])
+                    + if i["identity"]["disabled"] == true {
+                        " (disabled)"
+                    } else {
+                        ""
+                    },
+                s(&i["identity"]["kind"]),
+                ts(&i["last_activity"]),
+                i["live_tokens"].to_string(),
+                list(&i["findings"]),
+            ]
+        })
+    );
+    let grants: Vec<Value> = ids
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|i| i["grants"].as_array().cloned().unwrap_or_default())
+        .collect();
+    o += "\n\ngrants:\n";
+    o += &table(
+        &["ID", "IDENTITY", "ACTIONS", "PATH", "ENV", "LAST USED", "FINDINGS"],
+        &Value::from(grants),
+        |g| {
+            vec![
+                g["id"].to_string(),
+                s(&g["identity"]),
+                list(&g["actions"]),
+                s(&g["path"]),
+                g["environment"].as_str().unwrap_or("any").into(),
+                if g["observable"] == false {
+                    "not audited".into()
+                } else {
+                    ts(&g["last_used"])
+                },
+                list(&g["findings"]),
+            ]
+        },
+    );
+    for set in v["shared_grant_sets"].as_array().into_iter().flatten() {
+        o += &format!("\nsame grants: {}", list(set).replace(',', ", "));
+    }
+    o
+}
+
+fn simulation_text(v: &Value) -> String {
+    let mut o = table(
+        &["IDENTITY", "PATH", "ENV", "ACTION", "CHANGE", "BY"],
+        &v["changes"],
+        |c| {
+            vec![
+                s(&c["identity"]),
+                c["path"].as_str().unwrap_or("(system)").into(),
+                c["environment"].as_str().unwrap_or("-").into(),
+                s(&c["action"]),
+                if c["allowed"] == true { "gained" } else { "lost" }.into(),
+                match (c["file_grant"].as_u64(), c["current_grant"].as_i64()) {
+                    (Some(i), _) => format!("file grant {i}"),
+                    (None, Some(id)) => format!("grant {id} removed"),
+                    _ => "-".into(),
+                },
+            ]
+        },
+    );
+    if o == "(none)" {
+        o = "no decision changes".into();
+    }
+    for g in v["remove"].as_array().into_iter().flatten() {
+        o += &format!(
+            "\nremove: guardchange grant remove {}   # {} {} on {}",
+            g["id"],
+            s(&g["identity"]),
+            g["actions"]
+                .as_array()
+                .map(|a| a.iter().map(s).collect::<Vec<_>>().join(","))
+                .unwrap_or_default(),
+            s(&g["path"])
+        );
+    }
+    for g in v["add"].as_array().into_iter().flatten() {
+        o += &format!(
+            "\nadd: {} {} on {}{}",
+            s(&g["identity"]),
+            g["actions"]
+                .as_array()
+                .map(|a| a.iter().map(s).collect::<Vec<_>>().join(","))
+                .unwrap_or_default(),
+            s(&g["path"]),
+            g["environment"]
+                .as_str()
+                .map(|e| format!(" (env {e})"))
+                .unwrap_or_default()
+        );
+    }
+    for d in v["disabled"].as_array().into_iter().flatten() {
+        o += &format!("\n{} is disabled: every decision stays denied", s(d));
+    }
+    o
 }
 
 fn grants_table(v: &Value) -> String {

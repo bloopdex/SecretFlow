@@ -121,7 +121,7 @@ pub struct RotateRequest {
     pub adopt_within_days: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewGrant {
     pub identity: String,
     pub actions: Vec<Action>,
@@ -217,6 +217,94 @@ pub struct AccessReport {
     pub path: Option<String>,
     pub environment: Option<String>,
     pub decisions: Vec<(Action, Decision)>,
+}
+
+/// `access review` (ADR-024): every identity, its tokens and grants, with what the audit log shows about their use.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessReview {
+    pub at: Timestamp,
+    pub unused_days: i64,
+    /// The verified audit head the review was derived from.
+    pub audit_head_seq: i64,
+    pub identities: Vec<IdentityReview>,
+    /// Identities holding identical grants (two or more each): the evidence a roles feature would need.
+    pub shared_grant_sets: Vec<Vec<String>>,
+    pub findings: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IdentityReview {
+    pub identity: Identity,
+    /// The last successful audited operation by this identity.
+    pub last_activity: Option<Timestamp>,
+    pub live_tokens: i64,
+    pub tokens_without_expiry: i64,
+    pub grants: Vec<GrantReview>,
+    pub findings: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrantReview {
+    #[serde(flatten)]
+    pub grant: Grant,
+    pub created_at: Timestamp,
+    /// The last audited operation this grant decided.
+    pub last_used: Option<Timestamp>,
+    /// False when every action of the grant is one whose successful use is not audited (list, audit).
+    pub observable: bool,
+    pub findings: Vec<&'static str>,
+}
+
+/// `access simulate` (ADR-024): what would change if the identities in a grants file held exactly those grants.
+#[derive(Debug, Clone, Serialize)]
+pub struct Simulation {
+    pub identities: Vec<String>,
+    /// Named identities that are disabled: every decision stays denied.
+    pub disabled: Vec<String>,
+    pub changes: Vec<DecisionChange>,
+    /// Current grants the file does not contain.
+    pub remove: Vec<Grant>,
+    /// Grants of the file not held now.
+    pub add: Vec<NewGrant>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DecisionChange {
+    pub identity: String,
+    /// `None`: system-wide operations (identities, grants, the audit log).
+    pub path: Option<String>,
+    pub environment: Option<String>,
+    pub action: Action,
+    /// The decision after the change; before, it was the opposite.
+    pub allowed: bool,
+    /// The current grant that allows it now (when access is lost).
+    pub current_grant: Option<i64>,
+    /// The index in the file of the grant that would allow it (when access is gained), as `policy validate` counts.
+    pub file_grant: Option<usize>,
+}
+
+/// The action an audited operation is authorized with, and whether it is system-wide. Approvals take the action of the
+/// operation they approve, so they are not listed and not attributed to a grant (ADR-024).
+fn op_action(op: &str) -> Option<(Action, bool)> {
+    use Action::*;
+    Some(match op {
+        "secret.read" | "consumer.acknowledge" => (Read, false),
+        "secret.describe" | "rotation.status" => (List, false),
+        "secret.create" | "consumer.register" | "consumer.deregister" => (Write, false),
+        "rotation.initiate" | "rotation.promote" | "rotation.cancel" => (Rotate, false),
+        "rotation.complete" | "rotation.force_complete" | "secret.revoke" | "version.revoke" => (Revoke, false),
+        "secret.protect" | "secret.unprotect" => (Admin, false),
+        "audit.list" | "audit.verify" => (Audit, true),
+        "identity.create" | "identity.disable" | "identity.enable" | "identity.list" | "grant.create"
+        | "grant.delete" | "grant.list" | "token.create" | "token.revoke" | "token.list" | "access.inspect"
+        | "access.review" | "access.simulate" | "approval.bypass" => (Admin, true),
+        _ => return None,
+    })
+}
+
+/// Actions whose successful use leaves an audit event.
+fn observable(a: Action) -> bool {
+    !matches!(a, Action::List | Action::Audit)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1889,6 +1977,297 @@ impl Service {
         })
     }
 
+    /// Access review (ADR-024): derived from the verified audit log by evaluating each successful operation again with
+    /// the policy function, so the grant that decided it is the one used. Audited, as evidence the review ran.
+    pub fn access_review(&mut self, p: &Principal, unused_days: i64) -> Result<AccessReview> {
+        if !(1..=3650).contains(&unused_days) {
+            return Err(Error::invalid("unused_days is 1 to 3650"));
+        }
+        self.require_system(p, Action::Admin, "access.review", "-")?;
+        let v = audit::verify(&self.conn, &self.keys, None, None)?;
+        if !v.ok {
+            // A review built from a tampered log would mislead: refuse, as the server refuses to run on one.
+            return Err(Error::conflict(
+                "audit_chain_broken",
+                format!(
+                    "the audit chain fails at event {}: {}; no review is built from it",
+                    v.first_failure.unwrap_or_default(),
+                    v.problem.unwrap_or_default()
+                ),
+            ));
+        }
+        let now = self.now();
+        let since = now - unused_days * 86_400;
+        let identities: Vec<Identity> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT name, kind, disabled, created_at FROM identities ORDER BY name")?;
+            let rows = st.query_map([], store::map_identity)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        // Grants in id order with their creation time: an event is attributed only to grants that existed then.
+        let mut grants: std::collections::HashMap<String, Vec<(Grant, Timestamp)>> = Default::default();
+        {
+            let mut st = self.conn.prepare(
+                "SELECT id, identity, actions, path, environment, expires_at, created_at FROM grants ORDER BY id",
+            )?;
+            let rows = st.query_map([], |r| Ok((store::map_grant(r)?, r.get::<_, Timestamp>(6)?)))?;
+            for row in rows {
+                let (g, at) = row?;
+                grants.entry(g.identity.clone()).or_default().push((g, at));
+            }
+        }
+        let environments: std::collections::HashMap<String, String> = store::all_secrets(&self.conn)?
+            .into_iter()
+            .map(|s| (s.path.as_str().to_owned(), s.environment))
+            .collect();
+        let mut last_activity: std::collections::HashMap<String, Timestamp> = Default::default();
+        let mut last_used: std::collections::HashMap<i64, Timestamp> = Default::default();
+        {
+            let mut st = self.conn.prepare(
+                "SELECT at, actor, action, target FROM audit WHERE outcome = 'ok' AND seq <= ?1 ORDER BY seq",
+            )?;
+            let mut rows = st.query([v.head_seq])?;
+            while let Some(r) = rows.next()? {
+                let (at, actor, op, target): (Timestamp, String, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                last_activity.insert(actor.clone(), at);
+                let Some((action, system)) = op_action(&op) else {
+                    continue;
+                };
+                // Tokens an identity issues, lists or revokes for itself need no grant.
+                if op.starts_with("token.") && target == actor {
+                    continue;
+                }
+                let resource = if system {
+                    Resource {
+                        path: None,
+                        environment: None,
+                    }
+                } else {
+                    match environments.get(&target) {
+                        Some(e) => Resource {
+                            path: Some(&target),
+                            environment: Some(e),
+                        },
+                        None => continue,
+                    }
+                };
+                let held: Vec<Grant> = grants
+                    .get(&actor)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, created)| *created <= at)
+                    .map(|(g, _)| g.clone())
+                    .collect();
+                if let Some(id) = policy::authorize(&held, action, resource, at).grant {
+                    last_used.insert(id, at);
+                }
+            }
+        }
+        let mut tokens: std::collections::HashMap<String, (i64, i64)> = Default::default();
+        {
+            let mut st = self.conn.prepare(
+                "SELECT identity, count(*), coalesce(sum(expires_at IS NULL), 0) FROM tokens
+                 WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?1) GROUP BY identity",
+            )?;
+            let rows = st.query_map([now], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
+            for row in rows {
+                let (name, counts) = row?;
+                tokens.insert(name, counts);
+            }
+        }
+        let mut sets: std::collections::BTreeMap<Vec<String>, Vec<String>> = Default::default();
+        let mut findings = 0;
+        let mut out = Vec::new();
+        for identity in identities {
+            let held = grants.remove(&identity.name).unwrap_or_default();
+            let mut key: Vec<String> = held
+                .iter()
+                .map(|(g, _)| {
+                    let actions: Vec<&str> = g.actions.iter().map(|a| a.as_str()).collect();
+                    format!(
+                        "{} {} {:?} {:?}",
+                        actions.join(","),
+                        g.path,
+                        g.environment,
+                        g.expires_at
+                    )
+                })
+                .collect();
+            key.sort();
+            if !key.is_empty() {
+                sets.entry(key).or_default().push(identity.name.clone());
+            }
+            let reviews: Vec<GrantReview> = held
+                .into_iter()
+                .map(|(grant, created_at)| {
+                    let used = last_used.get(&grant.id).copied();
+                    let observable = grant.actions.iter().any(|a| observable(*a));
+                    let expired = grant.expires_at.is_some_and(|e| e <= now);
+                    let mut f = Vec::new();
+                    if expired {
+                        f.push("expired");
+                    } else if observable && created_at < since && used.is_none_or(|u| u < since) {
+                        f.push("unused");
+                    }
+                    if grant.actions.contains(&Action::Admin) && grant.path == "**" {
+                        f.push("admin_everywhere");
+                    }
+                    GrantReview {
+                        grant,
+                        created_at,
+                        last_used: used,
+                        observable,
+                        findings: f,
+                    }
+                })
+                .collect();
+            let activity = last_activity.get(&identity.name).copied();
+            let (live, open_ended) = tokens.get(&identity.name).copied().unwrap_or_default();
+            let mut f = Vec::new();
+            if !identity.disabled && identity.created_at < since && activity.is_none_or(|a| a < since) {
+                f.push("inactive");
+            }
+            if identity.disabled && !reviews.is_empty() {
+                f.push("disabled_with_grants");
+            }
+            if open_ended > 0 {
+                f.push("token_without_expiry");
+            }
+            findings += f.len() + reviews.iter().map(|g| g.findings.len()).sum::<usize>();
+            out.push(IdentityReview {
+                identity,
+                last_activity: activity,
+                live_tokens: live,
+                tokens_without_expiry: open_ended,
+                grants: reviews,
+                findings: f,
+            });
+        }
+        let review = AccessReview {
+            at: now,
+            unused_days,
+            audit_head_seq: v.head_seq,
+            shared_grant_sets: sets.into_values().filter(|n| n.len() > 1).collect(),
+            findings,
+            identities: out,
+        };
+        let actor = p.name.clone();
+        let detail = json!({"identities": review.identities.len(), "findings": findings, "unused_days": unused_days,
+            "audit_head_seq": v.head_seq});
+        self.write(p, "access.review", "-", |tx, keys, now| {
+            audit::append(tx, keys, now, &actor, "access.review", "-", "ok", detail)?;
+            Ok(())
+        })?;
+        Ok(review)
+    }
+
+    /// Policy simulation (ADR-024): each identity named in `proposed` gets exactly those grants; every decision that
+    /// changes, on every secret and on system-wide operations. Read-only, like `inspect`.
+    pub fn simulate(&mut self, p: &Principal, proposed: Vec<NewGrant>) -> Result<Simulation> {
+        self.require_system(p, Action::Admin, "access.simulate", "-")?;
+        for (i, g) in proposed.iter().enumerate() {
+            let check =
+                |r: Result<()>| r.map_err(|e| Error::invalid(format!("grant {i} ({}): {}", g.identity, e.message)));
+            check(validate_name("identity", &g.identity))?;
+            check(policy::validate_pattern(&g.path))?;
+            if let Some(e) = &g.environment {
+                check(validate_name("environment", e))?;
+            }
+            if g.actions.is_empty() {
+                check(Err(Error::invalid("a grant needs at least one action")))?;
+            }
+        }
+        let names: std::collections::BTreeSet<String> = proposed.iter().map(|g| g.identity.clone()).collect();
+        let secrets = store::all_secrets(&self.conn)?;
+        let now = self.now();
+        let same = |a: &[Action], path: &str, env: &Option<String>, exp: Option<Timestamp>, g: &Grant| {
+            let (mut x, mut y) = (a.to_vec(), g.actions.clone());
+            x.sort();
+            x.dedup();
+            y.sort();
+            y.dedup();
+            x == y && path == g.path && *env == g.environment && exp == g.expires_at
+        };
+        let mut sim = Simulation {
+            identities: names.iter().cloned().collect(),
+            disabled: Vec::new(),
+            changes: Vec::new(),
+            remove: Vec::new(),
+            add: Vec::new(),
+        };
+        for name in &names {
+            let ident = store::identity(&self.conn, name)?
+                .ok_or_else(|| Error::invalid(format!("identity {name} does not exist")))?;
+            let before = store::grants_of(&self.conn, name)?;
+            // Proposed grants get negative ids, so a decision names the file index it came from.
+            let after: Vec<Grant> = proposed
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| &g.identity == name)
+                .map(|(i, g)| Grant {
+                    id: -(i as i64) - 1,
+                    identity: g.identity.clone(),
+                    actions: g.actions.clone(),
+                    path: g.path.clone(),
+                    environment: g.environment.clone(),
+                    expires_at: g.expires_at,
+                })
+                .collect();
+            sim.remove.extend(
+                before
+                    .iter()
+                    .filter(|b| {
+                        !after
+                            .iter()
+                            .any(|a| same(&a.actions, &a.path, &a.environment, a.expires_at, b))
+                    })
+                    .cloned(),
+            );
+            sim.add.extend(
+                after
+                    .iter()
+                    .filter(|a| {
+                        !before
+                            .iter()
+                            .any(|b| same(&a.actions, &a.path, &a.environment, a.expires_at, b))
+                    })
+                    .map(|a| proposed[(-a.id - 1) as usize].clone()),
+            );
+            if ident.disabled {
+                sim.disabled.push(name.clone());
+                continue;
+            }
+            let scopes = std::iter::once((None, None)).chain(
+                secrets
+                    .iter()
+                    .map(|s| (Some(s.path.as_str()), Some(s.environment.as_str()))),
+            );
+            for (path, environment) in scopes {
+                let res = Resource { path, environment };
+                for action in Action::ALL {
+                    let (b, a) = (
+                        policy::authorize(&before, *action, res, now),
+                        policy::authorize(&after, *action, res, now),
+                    );
+                    if b.allowed != a.allowed {
+                        sim.changes.push(DecisionChange {
+                            identity: name.clone(),
+                            path: path.map(str::to_owned),
+                            environment: environment.map(str::to_owned),
+                            action: *action,
+                            allowed: a.allowed,
+                            current_grant: b.grant,
+                            file_grant: a.grant.map(|id| (-id - 1) as usize),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(sim)
+    }
+
     // ----- audit and status -------------------------------------------------------------------------------------
 
     pub fn audit_list(
@@ -2822,6 +3201,30 @@ fn validate_max_age(d: Option<i64>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::crypto::MasterKey;
+
+    /// The access review attributes each audited operation through `op_action` (ADR-024): every operation this file
+    /// authorizes with a literal action must be listed there with that action.
+    #[test]
+    fn op_action_matches_every_authorization_in_this_file() {
+        let src = include_str!("service.rs");
+        let mut seen = 0;
+        for (i, _) in src.match_indices("Action::") {
+            let rest = &src[i + 8..];
+            let Some((name, tail)) = rest.split_once(", \"") else {
+                continue;
+            };
+            let Some((op, _)) = tail.split_once('"') else { continue };
+            let Ok(action) = Action::parse(&name.to_lowercase()) else {
+                continue;
+            };
+            if !op.contains('.') || op.contains(' ') {
+                continue;
+            }
+            seen += 1;
+            assert_eq!(op_action(op).map(|(a, _)| a), Some(action), "{op}");
+        }
+        assert!(seen > 20, "the scan found only {seen} authorizations");
+    }
 
     fn installation() -> (tempfile::TempDir, std::path::PathBuf, MasterKey, Service, Principal) {
         let dir = tempfile::tempdir().unwrap();

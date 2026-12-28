@@ -62,6 +62,8 @@ environment. Any identity may create, list and revoke its own tokens and inspect
 | `POST /v1/grants` | `admin` | `{identity, actions: [...], path, environment?, expires_at?}` |
 | `DELETE /v1/grants/<id>` | `admin` | — |
 | `GET /v1/access/<identity>` | `admin` or self | `?path=` → grants and a decision with reason for every action |
+| `GET /v1/access:review` | `admin` on `**` | `?unused_days=` (1–3650, default 90) → every identity with last activity, live tokens and grants with `last_used`, `observable` and findings; `shared_grant_sets`; `409 audit_chain_broken` if the chain fails. Audited as `access.review` |
+| `POST /v1/access:simulate` | `admin` on `**` | `{grants: [...]}` (the `policy validate` format) → `changes` (identity, path or `null` for system-wide, action, `allowed`, `current_grant` or `file_grant`), `remove`, `add`, `disabled`. Changes nothing |
 
 ## Workload identity (ADR-020)
 
