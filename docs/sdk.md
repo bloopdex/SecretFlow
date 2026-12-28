@@ -1,12 +1,12 @@
 # SDKs
 
 Both clients wrap the HTTP API (docs/api.md), refuse to send a token over plain HTTP to a non-loopback host, and
-expose the server's stable error codes. Neither is on a package registry yet: the package name is an open decision.
+expose the server's stable error codes. Neither is on a package registry (ADR-025): install them from a release.
 
 ## Rust: `crates/guardchange-client`
 
 ```toml
-guardchange-client = { git = "https://github.com/bloopdex/guardchange" }
+guardchange-client = { git = "https://github.com/bloopdex/guardchange", tag = "v1.10.0" }
 ```
 
 ```rust
@@ -22,7 +22,13 @@ endpoint.
 
 ## TypeScript: `sdk/typescript`
 
-No runtime dependencies; runs as-is on Node ≥ 22.18, Deno and Bun.
+No runtime dependencies; Node ≥ 22.18, Deno and Bun. Each release (from 1.10.0) attaches the compiled package:
+
+```bash
+npm install https://github.com/bloopdex/guardchange/releases/download/v1.10.0/guardchange-client-1.10.0.tgz
+```
+
+Check it against the release's `SHA256SUMS` and its attestation first (SECURITY.md, *Verifying a release*).
 
 ```ts
 import { GuardChangeClient, GuardChangeError } from "guardchange-client";

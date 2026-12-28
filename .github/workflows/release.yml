@@ -3,8 +3,9 @@ name: release
 # - the tag matches the workspace version;
 # - the changelog has a section for that version;
 # - every CI gate passes.
-# The release publishes archives for Linux, Windows and macOS with SHA-256 checksums, and the container image on
-# GHCR (ghcr.io/bloopdex/guardchange), each tested before it is published.
+# The release publishes archives for Linux, Windows and macOS and the TypeScript SDK package with SHA-256
+# checksums, and the container image on GHCR (ghcr.io/bloopdex/guardchange), each tested before it is published.
+# Each file and the image get a signed build provenance attestation (ADR-025): `gh attestation verify`.
 #
 # A manual run (workflow_dispatch) is a release candidate: same checks and builds, uploaded as workflow artifacts only.
 on:
@@ -35,6 +36,7 @@ jobs:
           echo "tag $tag, workspace $crate"
           [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "only X.Y.Z versions are released"; exit 1; }
           test "$tag" = "$crate"
+          test "$tag" = "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' sdk/typescript/package.json)"
           grep -q "^## $tag\b" CHANGELOG.md || { echo "CHANGELOG.md has no '## $tag' section"; exit 1; }
           echo "version=$tag" >> "$GITHUB_OUTPUT"
       - name: Release notes from the changelog
@@ -91,9 +93,35 @@ jobs:
           name: archive-${{ matrix.target }}
           path: guardchange-*.*z*
 
-  checksums:
-    needs: [check, build]
+  # Packed here, not in the attesting job: npm runs third-party code (the TypeScript compiler), which must not hold
+  # the permission to sign attestations.
+  sdk-package:
+    needs: [check, ci]
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Pack and test
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm pack
+          ../../scripts/test-sdk-package.sh "guardchange-client-${{ needs.check.outputs.version }}.tgz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-sdk-typescript
+          path: sdk/typescript/guardchange-client-*.tgz
+
+  checksums:
+    needs: [check, build, sdk-package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/download-artifact@v8
         with: { path: dist, pattern: archive-*, merge-multiple: true }
@@ -104,6 +132,10 @@ jobs:
         run: |
           sha256sum guardchange-* > SHA256SUMS
           cat SHA256SUMS
+      # Release candidates are attested too: an attestation names the workflow, commit and run that built the file.
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
       - uses: actions/upload-artifact@v7
         with: { name: release, path: dist }
 
@@ -115,6 +147,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
       - name: Build and test the image
@@ -128,6 +163,7 @@ jobs:
             --label "org.opencontainers.image.licenses=Apache-2.0" .
           scripts/test-container.sh guardchange:release
       - name: Publish to GHCR
+        id: publish
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,7 +183,15 @@ jobs:
             docker tag guardchange:release "$repo:$t"
             docker push "$repo:$t"
           done
-          docker inspect --format '{{index .RepoDigests 0}}' "$repo:$VERSION"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$repo:$VERSION")
+          echo "$ref"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@v4
+        if: github.event_name == 'push'
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/guardchange
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
 
   github-release:
     if: github.event_name == 'push'

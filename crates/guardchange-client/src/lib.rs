@@ -62,7 +62,8 @@ impl Client {
     /// Refuses to send a token over plain HTTP to a non-loopback server.
     pub fn new(server: String, token: Option<String>, ca_cert: Option<&std::path::Path>) -> Result<Self, Error> {
         // Schemes and hosts are case-insensitive: `HTTP://Example.com` is plain HTTP too.
-        if token.is_some() && server.to_ascii_lowercase().starts_with("http://") && !is_loopback_url(&server) {
+        let plain = server.to_ascii_lowercase().starts_with("http://");
+        if token.is_some() && plain && !is_loopback_url(&server) {
             return Err(config_error(
                 "refusing to send a token over plain HTTP to a non-loopback server; use https://",
             ));
@@ -84,6 +85,9 @@ impl Client {
             tls = tls.root_certs(ureq::tls::RootCerts::Specific(std::sync::Arc::new(certs)));
         }
         let agent = ureq::Agent::config_builder()
+            // A proxy from HTTP_PROXY, HTTPS_PROXY or ALL_PROXY would receive a plain-HTTP request whole, token and
+            // value included; plain HTTP is only for loopback, which never needs one (review finding before 1.10).
+            .proxy(if plain { None } else { ureq::Proxy::try_from_env() })
             .http_status_as_error(false)
             .timeout_global(Some(std::time::Duration::from_secs(30)))
             .tls_config(tls.build())

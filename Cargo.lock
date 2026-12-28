@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "guardchange"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "axum",
  "base64",
@@ -661,6 +661,9 @@ dependencies = [
  "clap_complete",
  "guardchange-client",
  "guardchange-core",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "rcgen",
  "rusqlite",
@@ -679,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "guardchange-client"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde_json",
  "ureq",
@@ -688,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "guardchange-core"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "base64",
  "chacha20poly1305",

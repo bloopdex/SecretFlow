@@ -393,6 +393,37 @@ fn concurrent_rotations_admit_exactly_one() {
     assert!(s.check_integrity().unwrap().ok);
 }
 
+/// The MAC covers the parsed detail, so another spelling of the same JSON must not verify: SQL reads it differently
+/// (with a duplicate key SQLite takes the first, serde the last), which let a forged birth marker re-seal planted
+/// token rows on upgrade (review finding H1 before 1.10).
+#[test]
+fn audit_chain_refuses_another_spelling_of_the_same_detail() {
+    let mut e = Env::new();
+    let conn = rusqlite::Connection::open(&e.db).unwrap();
+    let detail: String = conn
+        .query_row("SELECT detail FROM audit WHERE seq = 1", [], |r| r.get(0))
+        .unwrap();
+    assert!(detail.contains(r#""tokens_sealed":true"#), "{detail}");
+    let forged = detail.replacen('{', r#"{"tokens_sealed":false,"#, 1);
+    let parsed: serde_json::Value = serde_json::from_str(&forged).unwrap();
+    assert_eq!(parsed.to_string(), detail, "the forged text parses to the same value");
+    let sqlite_sees_sealed: bool = conn
+        .query_row("SELECT json_extract(?1, '$.tokens_sealed') = 1", [&forged], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!sqlite_sees_sealed, "SQLite reads the first duplicate");
+    for spelling in [forged, format!(" {detail}")] {
+        conn.execute("UPDATE audit SET detail = ?1 WHERE seq = 1", [&spelling])
+            .unwrap();
+        let v = e.svc.audit_verify(&e.admin, None, None).unwrap();
+        assert_eq!((v.ok, v.first_failure), (false, Some(1)), "{spelling}");
+    }
+    conn.execute("UPDATE audit SET detail = ?1 WHERE seq = 1", [&detail])
+        .unwrap();
+    assert!(e.svc.audit_verify(&e.admin, None, None).unwrap().ok);
+}
+
 #[test]
 fn audit_chain_detects_tampering_and_wrong_keys() {
     let mut e = Env::new();
@@ -763,6 +794,35 @@ fn protected_secrets_need_a_second_identity_or_audited_break_glass() {
         assert!(actions.iter().any(|a| a == want), "missing {want}");
     }
     assert!(e.svc.audit_verify(&e.admin, None, None).unwrap().ok);
+}
+
+/// An approval is consumed before its operation runs: if the operation fails, the request cannot be approved again
+/// and replayed later; the requester asks again (review L2 before 1.10).
+#[test]
+fn an_approval_is_used_once_even_when_its_operation_fails() {
+    let mut e = Env::new();
+    e.create("db/main", VALUE);
+    e.svc.protect(&e.admin, "db/main").unwrap();
+    let grants: &[(&[Action], &str, Option<&str>)] = &[(&[Action::Revoke, Action::List], "db/**", None)];
+    let alice = e.identity("alice", IdentityKind::User, grants);
+    let bob = e.identity("bob", IdentityKind::User, grants);
+    e.rotate_to("db/main", "second-value");
+    let a = e
+        .svc
+        .request_approval(
+            &alice,
+            NewApproval {
+                path: "db/main".into(),
+                operation: "version.revoke".into(),
+                version: Some(1),
+                reason: "leaked in CI logs".into(),
+            },
+        )
+        .unwrap();
+    // Version 1 belongs to the open rotation, so the revocation itself is refused.
+    assert_eq!(e.svc.approve(&bob, a.id).unwrap_err().code, "rotation_in_progress");
+    assert_eq!(e.svc.approve(&bob, a.id).unwrap_err().code, "approval_decided");
+    assert_eq!(e.svc.list_approvals(&bob).unwrap()[0].state, "executed");
 }
 
 #[test]
@@ -1258,6 +1318,49 @@ fn revoking_a_token_revokes_the_tokens_it_issued_for_itself() {
         last = e.svc.create_token(&ci2, "ci", None, "loop").map(|_| ());
     }
     assert_eq!(last.unwrap_err().code, "too_many_tokens");
+}
+
+/// Revoked, expired and decided rows stay in the sealed state, so the live caps alone do not bound how much one
+/// identity makes every write re-seal: creation is capped per 24 hours as well (review L1 before 1.10).
+#[test]
+fn self_issued_tokens_and_approval_requests_are_capped_per_day() {
+    use guardchange_core::service::{MAX_APPROVAL_REQUESTS_PER_DAY, MAX_SELF_ISSUED_TOKENS_PER_DAY};
+    let mut e = Env::new();
+    e.create("db/main", VALUE);
+    e.svc.protect(&e.admin, "db/main").unwrap();
+    let alice = e.identity(
+        "alice",
+        IdentityKind::User,
+        &[(&[Action::Revoke, Action::List], "db/**", None)],
+    );
+    let start = model_now();
+    // Short-lived tokens, each expired before the next: never more than one live, yet each leaves a row. Alice's
+    // first token, issued by the admin, counts too.
+    for i in 0..MAX_SELF_ISSUED_TOKENS_PER_DAY - 1 {
+        e.svc.fixed_now = Some(start + 2 * i);
+        e.svc.create_token(&alice, "alice", Some(1), "loop").unwrap();
+    }
+    e.svc.fixed_now = Some(start + 2 * MAX_SELF_ISSUED_TOKENS_PER_DAY);
+    let err = e.svc.create_token(&alice, "alice", Some(1), "loop").unwrap_err();
+    assert_eq!(err.code, "too_many_tokens", "{}", err.message);
+    assert!(err.message.contains("24 hours"), "{}", err.message);
+    e.svc.fixed_now = Some(start + 2 * MAX_SELF_ISSUED_TOKENS_PER_DAY + 86_400);
+    e.svc.create_token(&alice, "alice", Some(1), "loop").unwrap();
+
+    let req = || NewApproval {
+        path: "db/main".into(),
+        operation: "secret.revoke".into(),
+        version: None,
+        reason: "leaked in CI logs".into(),
+    };
+    // Requested and withdrawn: never more than one open, yet each leaves a row.
+    for _ in 0..MAX_APPROVAL_REQUESTS_PER_DAY {
+        let a = e.svc.request_approval(&alice, req()).unwrap();
+        e.svc.reject(&alice, a.id).unwrap();
+    }
+    let err = e.svc.request_approval(&alice, req()).unwrap_err();
+    assert_eq!(err.code, "too_many_approvals", "{}", err.message);
+    assert!(err.message.contains("24 hours"), "{}", err.message);
 }
 
 #[test]

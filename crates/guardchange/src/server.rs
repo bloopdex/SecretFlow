@@ -146,9 +146,39 @@ fn router(st: Shared, oidc: Option<Arc<Trust>>) -> Router {
             "/v1/auth/oidc",
             post(move |State(st): State<Shared>, body: axum::Json<OidcRequest>| oidc_exchange(st, oidc, body.0)),
         )
-        .layer(DefaultBodyLimit::max(128 * 1024))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn(|req, next| {
+            read_body_in_time(req, next, BODY_TIMEOUT)
+        }))
         .layer(middleware::from_fn(access_log))
         .with_state(st)
+}
+
+const BODY_LIMIT: usize = 128 * 1024;
+/// How long a client has to send its whole request body.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The body is read before any handler runs, and only for so long: handlers read it before they check the token, and
+/// hyper has no body timeout, so a client that announces a body and never sends it would hold its connection (and
+/// delay a graceful shutdown) forever (review finding before 1.10).
+async fn read_body_in_time(req: Request, next: Next, timeout: Duration) -> Response {
+    let (parts, body) = req.into_parts();
+    match tokio::time::timeout(
+        timeout,
+        http_body_util::BodyExt::collect(http_body_util::Limited::new(body, BODY_LIMIT)),
+    )
+    .await
+    {
+        Ok(Ok(body)) => {
+            next.run(Request::from_parts(parts, axum::body::Body::from(body.to_bytes())))
+                .await
+        }
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response()
+        }
+        Ok(Err(_)) => (StatusCode::BAD_REQUEST, "request body could not be read").into_response(),
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "request body not received in time").into_response(),
+    }
 }
 
 async fn access_log(req: Request, next: Next) -> Response {
@@ -773,21 +803,113 @@ async fn serve_until_shutdown(
 ) -> std::io::Result<()> {
     match tls {
         Some(cfg) => {
-            axum::serve(TlsListener::new(tcp, cfg)?, router(st, oidc))
-                .with_graceful_shutdown(shutdown_signal())
-                .await
+            serve_connections(
+                TlsListener::new(tcp, cfg)?,
+                router(st, oidc),
+                HEADER_TIMEOUT,
+                shutdown_signal(),
+            )
+            .await
         }
-        None => {
-            axum::serve(tcp, router(st, oidc))
-                .with_graceful_shutdown(shutdown_signal())
-                .await
-        }
+        None => serve_connections(tcp, router(st, oidc), HEADER_TIMEOUT, shutdown_signal()).await,
     }
+    Ok(())
+}
+
+/// A client must finish each request head this soon after the server starts waiting for it, idle keep-alive time
+/// included.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What `axum::serve` does, plus hyper's timer: without one hyper drops its header-read timeout, and a client that
+/// never finishes a request head (or sends nothing) holds its connection forever, so a few hundred of them exhaust
+/// the server's file descriptors (review finding before 1.10).
+async fn serve_connections<L: axum::serve::Listener>(
+    mut listener: L,
+    app: Router,
+    header_timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        let (io, _) = tokio::select! {
+            c = listener.accept() => c,
+            _ = &mut shutdown => break,
+        };
+        let svc = hyper_util::service::TowerToHyperService::new(app.clone());
+        let mut stopped = stopped.clone();
+        conns.spawn(async move {
+            let mut conn = std::pin::pin!(
+                hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_timeout)
+                    .serve_connection(TokioIo::new(io), svc)
+            );
+            tokio::select! {
+                _ = conn.as_mut() => return,
+                _ = stopped.changed() => conn.as_mut().graceful_shutdown(),
+            }
+            let _ = conn.await;
+        });
+        while conns.try_join_next().is_some() {}
+    }
+    drop(listener);
+    // Open requests finish; idle connections close.
+    drop(stop);
+    while conns.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_client_that_never_finishes_its_request_head_is_disconnected() {
+        use std::io::{Read, Write};
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { "ok" }).post(|b: axum::body::Bytes| async move { b.len().to_string() }),
+            )
+            .layer(middleware::from_fn(|req, next| {
+                read_body_in_time(req, next, Duration::from_millis(300))
+            }));
+        tokio::spawn(serve_connections(
+            tcp,
+            app,
+            Duration::from_millis(300),
+            std::future::pending(),
+        ));
+        tokio::task::spawn_blocking(move || {
+            let send = |bytes: &[u8]| {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.write_all(bytes).unwrap();
+                let mut rest = Vec::new();
+                // A read that times out is an error here: the server kept the connection open.
+                s.read_to_end(&mut rest).expect("the server closes the connection");
+                String::from_utf8_lossy(&rest).into_owned()
+            };
+            assert!(send(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").starts_with("HTTP/1.1 200"));
+            // Half a request head, then nothing; and a connection that sends nothing at all.
+            send(b"GET / HTTP/1.1\r\nhost:");
+            send(b"");
+            // A body announced and never sent, a body over the limit, and one that arrives.
+            let post = |len: usize, body: &[u8]| {
+                let head = format!("POST / HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: {len}\r\n\r\n");
+                send(&[head.as_bytes(), body].concat())
+            };
+            assert!(post(10, b"").starts_with("HTTP/1.1 408"));
+            assert!(post(BODY_LIMIT + 1, &vec![b'a'; BODY_LIMIT + 1]).starts_with("HTTP/1.1 413"));
+            assert!(post(3, b"abc").ends_with("\r\n\r\n3"));
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn the_dashboard_never_requests_values_or_writes_html() {

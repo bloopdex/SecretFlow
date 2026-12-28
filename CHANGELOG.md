@@ -5,6 +5,44 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+## 1.10.0 - 2026-12-28
+
+The maturity release (evolution milestone M9, ADR-025): build provenance for every release file and the image, an
+installable TypeScript SDK, the compatibility contract for every surface added since 1.0, and the fixes from a full
+security review. No schema change: a 1.9 binary still opens a 1.10 database. Not a major version: no stable surface
+changed incompatibly.
+
+- Build provenance (ADR-025): every release file and the container image get a signed SLSA build provenance
+  attestation; verify with `gh attestation verify` (SECURITY.md, *Verifying a release*).
+- The TypeScript SDK is now installable: it was published as TypeScript source, which Node refuses to load from
+  `node_modules`. Releases attach `guardchange-client-X.Y.Z.tgz` (compiled JavaScript with type declarations).
+- **Security** (full review before 1.10, ADR-025; each with a regression test):
+  - Audit verification refuses an event whose `detail` is not stored exactly as GuardChange writes it, and the
+    upgrade reads its markers through the same parse the MAC covers. Before, a database writer could rewrite a
+    1.0.0 database's first event with a duplicate key that SQLite and the MAC read differently, so the upgrade to
+    a later 1.x re-sealed planted token rows without checking them. Only databases still at the 1.0.0 schema were
+    exposed.
+  - An approval is consumed before its operation runs: a failure between the two could leave an executed request
+    pending, approvable again later.
+  - Self-issued tokens (200) and approval requests (100) are capped per identity per 24 hours: revoked and decided
+    rows stay in the sealed state, so the live caps alone did not bound what every write re-seals. **Upgrade note:**
+    an identity without system `admin` that issues itself more than 200 tokens a day (tokens an admin issued for it
+    count too) now gets `too_many_tokens`; use OIDC exchange (ADR-020) for per-job tokens, which are not capped by
+    this and are pruned.
+  - The CLI and the Rust client never send a plain-HTTP (loopback) request through a proxy set in `HTTP_PROXY`,
+    `HTTPS_PROXY` or `ALL_PROXY`: it carried the token and the value to the proxy in clear.
+  - The TypeScript SDK parses the server URL as `fetch` does before its plain-HTTP check: `http:10.0.0.1` or a
+    leading space passed it.
+  - The server closes a connection whose request head does not arrive within 30 seconds, idle keep-alive time
+    included, and answers `408` to a request body that does not arrive within 30 seconds: before, a client that
+    sent nothing, or announced a body and never sent it, held its connection forever.
+  - A database made to look like schema 6 is refused when its first audit event fails its MAC, instead of having
+    its lifecycle rows sealed as they were.
+  - On Windows, an offline `server` command restricts the data directory's ACL only when it holds a database: with
+    the default `--data-dir .`, it restricted whatever directory it ran in.
+- docs/compatibility.md covers every surface added since 1.0 (anchor and witness formats, the OIDC trust file, the
+  provider protocol, metrics, the container image, release assets); SECURITY.md states the support policy.
+
 ## 1.9.0 - 2026-12-28
 
 Access review and policy simulation (evolution milestone M8). No schema change: a 1.8 binary still opens a 1.9

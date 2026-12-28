@@ -14,7 +14,13 @@ them must change incompatibly for a reason stated in an ADR; never to mark progr
 | Ciphertext and audit chain | values sealed and events chained by any 1.x release stay readable and verifiable by later 1.x releases | — |
 | Configuration | CLI profile file fields, environment variables (`GUARDCHANGE_SERVER`, `GUARDCHANGE_TOKEN`, `GUARDCHANGE_CONFIG`) | — |
 | Legacy name (ADR-014) | through 1.x: the `secretflow` binary in release archives, `SECRETFLOW_*` variables when the `GUARDCHANGE_*` ones are unset, an existing `secretflow.db` and the old profile location | — |
-| SDKs | public types and method signatures of `guardchange-client` and `sdk/typescript` | — |
+| SDKs | public types and method signatures of `guardchange-client` and `sdk/typescript`; the TypeScript package's entry point (`import ... from "guardchange-client"`) | — |
+| Audit anchor and witness (ADR-015, ADR-022) | the anchor file (`guardchange-audit-anchor/v1` JSON: `seq`, `mac`, `at`); witness object names (`<prefix><seq, 20 digits>-<unix ms, 20 digits>`) and bodies; the witness config file's fields | new optional config fields |
+| OIDC trust file (ADR-020) | its fields and their meaning; unknown fields stay refused | new optional fields |
+| Rotation providers (ADR-008, ADR-023) | the phases appended to the provider's arguments (`apply`, `verify`, `generate`, `retire`), values on stdin and stdout only, `GUARDCHANGE_PATH` and `GUARDCHANGE_VERSION`, exit 0 for success | new optional phases |
+| Metrics (ADR-017) | metric names and label names at `/v1/metrics` | new metrics and labels |
+| Container image (ADR-019) | `/data`, `/keys/master.key`, `/backups`, the non-root user `65532`; the tags `X.Y.Z`, `X.Y`, `X` and `latest`, each pointing at the newest release of its line | the base image |
+| Release assets (ADR-025) | archive names `guardchange-X.Y.Z-<target>`, `SHA256SUMS`, `guardchange-client-X.Y.Z.tgz`, and a build provenance attestation for each of them and for the image | new targets |
 
 ## Not stable
 

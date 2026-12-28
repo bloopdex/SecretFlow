@@ -14,6 +14,47 @@ fn message(seq: i64, at: Timestamp, actor: &str, action: &str, target: &str, out
     serde_json::to_vec(&json!([seq, at, actor, action, target, outcome, detail])).expect("JSON values serialize")
 }
 
+/// A stored `detail`, parsed, only if it is spelled exactly as `append` writes it. The MAC covers the parsed value,
+/// so another spelling of the same value (a duplicate key, other key order, spaces) would verify while SQL's JSON
+/// functions read something else. Read event fields through this, never with `json_extract`.
+pub fn canonical_detail(text: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(|v| serde_json::to_string(v).is_ok_and(|s| s == text))
+}
+
+/// The first event (`system.init`: how the database was created), checked against its MAC. `None` for an empty log.
+pub fn first_event(conn: &Connection, keys: &Keyring) -> Result<Option<(String, Value)>> {
+    let row: Option<(Timestamp, [String; 6], Vec<u8>)> = conn
+        .query_row(
+            "SELECT at, actor, action, target, outcome, detail, key_id, mac FROM audit WHERE seq = 1",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((at, [actor, action, target, outcome, detail, key_id], mac)) = row else {
+        return Ok(None);
+    };
+    let genuine = canonical_detail(&detail).filter(|d| {
+        keys.audit_mac_matches(
+            &key_id,
+            &[],
+            &message(1, at, &actor, &action, &target, &outcome, d),
+            &mac,
+        )
+    });
+    match genuine {
+        Some(d) => Ok(Some((action, d))),
+        None => Err(Error::integrity("the first audit event was modified")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn append(
     conn: &Connection,
@@ -160,12 +201,12 @@ fn verify_range(
             failure = fail(expected, "missing or reordered event");
             break;
         }
-        let detail: Value = match serde_json::from_str(&detail) {
-            Ok(v) => v,
-            Err(_) => {
-                failure = fail(seq, "detail is not valid JSON");
-                break;
-            }
+        let Some(detail) = canonical_detail(&detail) else {
+            failure = fail(
+                seq,
+                "detail is not stored as GuardChange writes it: the event was modified",
+            );
+            break;
         };
         let msg = message(
             seq,

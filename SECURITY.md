@@ -17,8 +17,25 @@ available.
 
 | Version | Supported |
 |---|---|
-| 1.x | the latest 1.x minor release gets security fixes; upgrade within 1.x is in place (docs/compatibility.md) |
+| 1.x | the latest 1.x minor release gets security fixes, as a patch release of that minor. Every 1.x installation upgrades to it in place: CI upgrades databases made by every published release (docs/compatibility.md) |
 | 0.x (pre-release) | not supported |
+
+A new major version, if one is ever needed, gets a migration guide, and its ADR states how long the last 1.x minor
+keeps receiving security fixes.
+
+## Verifying a release
+
+Each release file and the container image carry a signed build provenance attestation (ADR-025). Always pass
+`--source-ref`: release candidates and runs on other branches are attested by the same workflow, and only the tag
+says the file is the release.
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify guardchange-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo bloopdex/guardchange \
+  --signer-workflow bloopdex/guardchange/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+gh attestation verify oci://ghcr.io/bloopdex/guardchange:X.Y.Z --repo bloopdex/guardchange \
+  --signer-workflow bloopdex/guardchange/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+```
 
 ## Scope
 
