@@ -1,16 +1,16 @@
-# Proposed change to the BloopLab Source of Truth: bring GuardChange (formerly SecretFlow) to 1.6.0
+# Proposed change to the BloopLab Source of Truth: bring GuardChange (formerly SecretFlow) to 1.7.0
 
 Status: **proposal.** `A:\BloopLab\BloopLab-SOURCE-OF-TRUTH.md` was not edited: another session rebuilt it as
 version 2.0.0 (last change seen 2026-12-28 00:34), and that version already registers GuardChange, as of 1.2.0.
-This file now lists only the delta from that version to the state on 2026-12-28 after the 1.6.0 release. Every
+This file now lists only the delta from that version to the state on 2026-12-28 after the 1.7.0 release. Every
 fact below is checked against the repository and GitHub (evidence: `EVOLUTION_STATUS.md`).
 
 The earlier proposal (a new §6.15 and §8 row for the 1.0.x layout) is superseded; it is in git history.
 
 ## 1. Project row (SOT line ≈ 245, "Active projects" table)
 
-- Phase column: "Evolution (1.6.0 released; milestone M6 / 1.7.0, external audit witness, next)".
-- Version column: **v1.6.0** (2026-12-28).
+- Phase column: "Evolution (1.7.0 released; milestone M7, dynamic PostgreSQL credentials, next)".
+- Version column: **v1.7.0** (2026-12-28).
 
 ## 2. Decisions list (SOT line ≈ 1589)
 
@@ -22,7 +22,8 @@ Replace "015 … `[PLANNED]`, implementation in progress" with:
 - 018 `server check-config` read-only preflight (1.4.0);
 - 019 deployment packaging: hardened systemd units and a distroless container image (1.4.0);
 - 020 OIDC token exchange: workload JWTs traded for short-lived tokens, replay refused (1.5.0, schema 8);
-- 021 master key as an encrypted systemd credential with a tested rotation script; no KMS client (1.6.0).
+- 021 master key as an encrypted systemd credential with a tested rotation script; no KMS client (1.6.0);
+- 022 audit witness in S3-compatible storage, deletes denied by bucket policy (1.7.0).
 
 ## 3. Release table (SOT line ≈ 1662)
 
@@ -32,13 +33,14 @@ Replace "015 … `[PLANNED]`, implementation in progress" with:
 | **1.4.0** | `2f35b0b` | "GuardChange 1.4.0"; Latest; release run 52214934697; assets `guardchange-1.4.0-*` plus `SHA256SUMS` `[VERIFIED]`; container image `ghcr.io/bloopdex/guardchange:1.4.0` (also `1.4`, `1`, `latest`), digest `sha256:40bfa145…c8ac4`, pullable anonymously `[VERIFIED]` |
 | **1.5.0** | `5dface8` | "GuardChange 1.5.0"; Latest; release run 52225397366; OIDC token exchange; assets `guardchange-1.5.0-*` plus `SHA256SUMS` `[VERIFIED]`; image `ghcr.io/bloopdex/guardchange:1.5.0` (also `1.5`, `1`, `latest`), digest `sha256:02c81639…0160` `[VERIFIED]` |
 | **1.6.0** | `49af48d` | "GuardChange 1.6.0"; Latest; release run 52237174629; key protection (ADR-021), fault injection; assets `guardchange-1.6.0-*` plus `SHA256SUMS` `[VERIFIED]`; image `ghcr.io/bloopdex/guardchange:1.6.0` (also `1.6`, `1`, `latest`), digest `sha256:af2e8cfe…be29` `[VERIFIED]` |
+| **1.7.0** | `42916bc` | "GuardChange 1.7.0"; Latest; release run 52249806245; audit witness (ADR-022); assets `guardchange-1.7.0-*` plus `SHA256SUMS` `[VERIFIED]`; image `ghcr.io/bloopdex/guardchange:1.7.0` (also `1.7`, `1`, `latest`), digest `sha256:f6e789b2…7e9c` `[VERIFIED]` |
 
 ## 4. Status row (SOT line ≈ 2486)
 
 | Project | State | Version | Release | Repo / branch | HEAD | CI | Tests | Phase | Activity | Open issues |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **SecretFlow** (GuardChange) | Released | 1.6.0 | v1.6.0 (2026-12-28) | `bloopdex/guardchange` / `main` | `49af48d` plus record commits | **Passing** (ci incl. systemd, full-disk, container and oidc jobs, codeql) | 102 Rust + 2 TypeScript; operator walkthrough 62/62 on the published binary; CI upgrades from published 1.0.0–1.5.0 | **Evolution** (M6 / 1.7.0 next) | Active development | CodeQL: 0 open (all triaged with documented reasons); M6–M9 plan in `EVOLUTION_MASTER_PLAN.md` |
+| **SecretFlow** (GuardChange) | Released | 1.7.0 | v1.7.0 (2026-12-28) | `bloopdex/guardchange` / `main` | `42916bc` plus record commits | **Passing** (ci incl. systemd, full-disk, witness, container and oidc jobs, codeql) | 104 Rust + 2 TypeScript; operator walkthrough 62/62 on the published binary; CI upgrades from published 1.0.0–1.6.0 | **Evolution** (M7 next) | Active development | CodeQL: 0 open (all triaged with documented reasons); M7–M9 plan in `EVOLUTION_MASTER_PLAN.md` |
 
 ## 5. Changelog line (Appendix C)
 
-`2.0.N (2026-12-28): GuardChange to v1.6.0 (project row, decisions 015–021, release table, status row).`
+`2.0.N (2026-12-28): GuardChange to v1.7.0 (project row, decisions 015–022, release table, status row).`

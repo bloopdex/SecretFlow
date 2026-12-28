@@ -93,3 +93,6 @@ token or value in the server log. The release build also opened an installation 
 (`scripts/upgrade-from-release.sh`). 1.7.0 has no schema change, so 1.6.0 still opens the file afterwards. The witness
 (`scripts/test-witness.sh`) passed against SeaweedFS 4.59 on Windows locally and on Linux in CI (`witness` job).
 Repeated after the pre-release review fixes: 62 passed, 0 failed, no leak; the 1.6.0 upgrade passed again.
+Repeated with the **published** 1.7.0 Windows binary (from the release archive, verified against `SHA256SUMS`): 62
+passed, 0 failed, no leak; it opened an installation made by the published 1.6.0 binary, and passed
+`scripts/test-witness.sh` against SeaweedFS 4.59.

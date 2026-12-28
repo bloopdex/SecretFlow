@@ -95,7 +95,7 @@ break. The version numbers below are the expected minors, not promises.
   - fault-injection tests: kill -9 during a rotation, a master-key rotation and a backup; a full disk (a small tmpfs
     in CI); concurrent administration from two processes.
 
-### M6, 1.7.0: an external audit witness
+### M6, 1.7.0: an external audit witness — DONE 2026-12-28 (ADR-022; CI against SeaweedFS, MinIO having stopped publishing)
 
 - Problem: ADR-015 anchors to a file, and the same host often controls both the file and the database.
 - Plan: an ADR comparing a remote witness, such as S3-compatible object storage with object lock (tested against

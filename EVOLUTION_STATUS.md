@@ -5,16 +5,16 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
 
 | Item | Value |
 |---|---|
-| Current release | **1.6.0** (annotated tag `v1.6.0` on `49af48d`, release run 52237174629, Latest). Image `ghcr.io/bloopdex/guardchange:1.6.0` = `sha256:af2e8cfe…be29` (also `1.6`, `1`, `latest`), anonymously pullable |
-| Current milestone | M6: an external audit witness, for 1.7.0 |
-| Current objective | ADR-022: compare witnesses (S3 object lock against MinIO, an HTTP witness, a signed checkpoint) and implement the simplest that keeps rollback detection when the host is compromised |
-| Last verified commit | `49af48d` (main): PR #23 CI (16 checks, including systemd credentials, full-disk and the real GitHub OIDC exchange) and the release run green on Linux, Windows and macOS |
+| Current release | **1.7.0** (annotated tag `v1.7.0` on `42916bc`, release run 52249806245, Latest). Image `ghcr.io/bloopdex/guardchange:1.7.0` = `sha256:f6e789b2…7e9c` (also `1.7`, `1`, `latest`), anonymously pullable |
+| Current milestone | M7: dynamic PostgreSQL credentials (leases), for the next release |
+| Current objective | ADR-023: a lease model (create, renew, revoke, expire, crash recovery) and a PostgreSQL provider tested against a real PostgreSQL in CI; decide in the ADR whether it changes a stable surface |
+| Last verified commit | `42916bc` (main): PR #26 CI (17 checks, including the new `witness` job against SeaweedFS) and the release run green on Linux, Windows and macOS |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
 | GitHub state | 0 open CodeQL alerts (10 re-opened by the rename's path change were re-verified and dismissed with reasons, 2026-12-28); 0 Dependabot alerts; rulesets: no force-push or deletion on `main`, immutable release tags; no required status checks (merges are made only on all-green CI) |
 | Known defects | none open |
-| Security findings | none open. M5: per-PR reviews (#21: 2 important; #22: low only) and a pre-release review (4 important, 7 low), all fixed before the release; the fault tests found a truncated-backup defect, fixed in #22 (EVOLUTION_CHANGELOG.md) |
+| Security findings | none open. M6: the PR #24 review found 1 important issue (out-of-scheme entry names could be planted to choose the checked entry; fixed with strict names and a decoy test) and 3 low; the pre-release review found 2 important documentation issues (the witness claim overstated protection against root on the host; check-config warned on the recommended file mode) and low items, all fixed before the release |
 | Blockers | none |
-| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection) |
+| Relevant ADRs | 012, 013, 014, 015, 016, 017 (readiness, metrics), 018 (check-config), 019 (deployment packaging), 020 (OIDC token exchange), 021 (master key protection), 022 (audit witness) |
 
 ## Completed
 
@@ -54,18 +54,33 @@ Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUTION_DECISIONS.md. Per-step evid
   Windows binaries print `guardchange 1.6.0`, walkthrough 62/62 and an upgrade from the published 1.5.0 on the
   published binary (no schema change, so 1.5.0 still opens the file), every image tag resolves anonymously to the
   pushed digest.
+- M6, 1.7.0: audit witness in S3-compatible storage (ADR-022, PR #24): one object per anchored head with
+  `If-None-Match: *`, deletes denied to the server's credential by bucket policy, fail closed at startup, logged and
+  counted while running, a reset that cannot move the witness back without a bucket administrator. MinIO no longer
+  publishes images or binaries, so CI uses SeaweedFS (checked by hand first: conditional writes, a delete-denying
+  bucket policy). Reviews: PR #24 (1 important: planted short names; fixed) and pre-release (the root-on-host limit
+  documented; check-config's permission rule matched to the documented mode; listing capped; an e2e test for refusing
+  an anchor file with a witness). PR #26 corrected the release-notes summary line after the first dry run. Release
+  verified: dry runs 52245931883 and 52248247808, release run 52249806245, published archives against `SHA256SUMS`
+  and an independent hash (`aa2fbdfc…fa9a`), both Windows binaries print `guardchange 1.7.0`, walkthrough 62/62, an
+  upgrade from the published 1.6.0 and the witness test on the published binary; every image tag resolves anonymously
+  to the pushed digest.
 
 ## Tests last executed
 
-2026-12-28, Windows 11, on `49af48d`: fmt, clippy `-D warnings`, 102 Rust tests (0 failed), TypeScript typecheck and
-2 tests, operator walkthrough 62/62 (release build and published binary), upgrade from published 1.5.0.
-Hosted CI on `49af48d`: lint, tests on Linux, Windows and macOS (including the fault-injection tests), TypeScript
-SDK, upgrade (published 1.0.0–1.5.0), systemd (with the credential and the rotation script), full-disk, container,
-oidc (real GitHub Actions tokens), supply-chain (cargo-deny), secrets scan (gitleaks), CodeQL.
+2026-12-28, Windows 11, on `42916bc`: fmt, clippy `-D warnings`, 104 Rust tests (0 failed), TypeScript 2 tests,
+operator walkthrough 62/62 (release build and published binary), upgrade from published 1.6.0, `scripts/test-witness.sh`
+against SeaweedFS 4.59 (release build and published binary).
+Hosted CI on `42916bc`: lint, tests on Linux, Windows and macOS, TypeScript SDK, upgrade (published 1.0.0–1.6.0),
+systemd, full-disk, witness (SeaweedFS), container, oidc (real GitHub Actions tokens), supply-chain (cargo-deny),
+secrets scan (gitleaks), CodeQL.
 
 ## Outstanding
 
-- M6 to M9 (EVOLUTION_MASTER_PLAN.md, re-planned after M3).
+- M7 to M9 (EVOLUTION_MASTER_PLAN.md, re-planned after M3).
+- Not tested: the witness path of `guardchange-rotate-credential` (the systemd job covers the anchor file); the
+  same-name 412 branch of a witness write; witnesses other than SeaweedFS (AWS S3 needs credentials the project does
+  not hold). The rotation script misreads `Environment=` values containing spaces (pre-existing).
 - Not testable here: the TPM2 path of the credential (CI runners have no TPM; the host key is tested), systemd
   250 to 252.
 - Deferred: a TypeScript SDK method for the OIDC exchange (no demand evidence yet). The `oidc_exchanges` replay
@@ -76,9 +91,10 @@ oidc (real GitHub Actions tokens), supply-chain (cargo-deny), secrets scan (gitl
 
 ## Next exact action
 
-M6: write ADR-022 (external audit witness). Compare S3-compatible object storage with object lock (MinIO in CI), an
-HTTP witness and a signed checkpoint pushed elsewhere; pick the simplest that keeps the rollback guarantee when the
-host is compromised; define behaviour when the witness is unavailable and recovery after anchor loss.
+M7: write ADR-023 (dynamic PostgreSQL credentials). Define the lease model (create, renew, revoke, expiry, recovery
+after a crash between creating a role and recording the lease), the provider boundary (only as general as one real
+provider needs) and how leases relate to grants and the audit log; test against a real PostgreSQL service container
+in CI; decide in the ADR whether any stable surface changes.
 
 ## Resume
 

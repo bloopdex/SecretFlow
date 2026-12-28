@@ -45,3 +45,20 @@ alternatives:
 
 Large or cross-cutting changes go through a pull request, so that hosted CI runs on all three OSes before they reach
 `main`. Small documentation fixes may go straight to `main`, as before.
+
+## D3 (2026-12-28): SeaweedFS instead of MinIO for the witness tests (ADR-022)
+
+MinIO, planned for M6's CI, stopped publishing community images and binaries in 2026 (`dl.min.io` answers 410,
+`minio/minio` is gone from Docker Hub). SeaweedFS 4.59 was tested by hand before adoption: it honours
+`If-None-Match: *`, and a bucket policy denies the server's user single and multi-object deletes and policy changes,
+while the administrator can still delete. The CI job pins its image by digest. The witness code has no SeaweedFS
+specifics; it uses only PutObject, GetObject and ListObjectsV2.
+
+## D4 (2026-12-28): the witness's guarantee is stated against root, not past it
+
+The pre-release review showed that root on the database host can repoint the witness configuration and re-anchor a
+rolled-back database; nothing on that host can stop it. The release states the guarantee as: refused for anyone who
+cannot change the configuration (the service account, snapshots, backup tooling); provable for root, because the
+original witness keeps the newer entries, found by an off-host `audit verify --expect-seq --expect-mac`. Pinning the
+witness identity in the database was considered and rejected: root can also run the reset that would accept a new
+one.

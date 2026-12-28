@@ -94,3 +94,20 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   Windows binaries print `guardchange 1.6.0`; walkthrough 62/62 and an upgrade from published 1.5.0 on the
   published binary. `ghcr.io/bloopdex/guardchange` tags `1.6.0`, `1.6`, `1` and `latest` resolve anonymously to the
   pushed digest `sha256:af2e8cfe…be29`.
+- PR #24 merged: audit witness (ADR-022). MinIO's images and binaries were withdrawn (410 Gone, Docker Hub 404), so
+  SeaweedFS 4.59 was checked by hand (`If-None-Match: *` gives 412; a bucket policy denies the server's user single
+  and multi-object deletes and policy changes; the administrator can still delete) and adopted for CI. Review: 1
+  important (a name like `5-x` sorts after every real entry and was accepted, so the server's credential could plant
+  a copy of the rolled-back head's entry and make `server check` pass; fixed with strict names; the CI script plants
+  that decoy and the old parser fails it), 3 low (a distinct `witness_newer_entries` log code taken; the other two
+  documented).
+- PR #25 merged: release 1.7.0 preparation. Pre-release review: the docs overstated the witness against root on the
+  host, who can repoint its configuration (now stated, with an off-host `audit verify` check); check-config warned on
+  the recommended 0640 mode (rule matched); listings capped at 1000 pages; an e2e test that an anchor file and a
+  witness are refused together from flags or variables.
+- PR #26 merged: the first dry run's notes began "survives a compromised host"; corrected before tagging.
+- **1.7.0 released**: dry run 52248247808 on `42916bc`, tag `v1.7.0` (annotated), release run 52249806245. Published
+  archives verified against `SHA256SUMS`; an independent hash of the Windows zip (`aa2fbdfc…fa9a`) matches; both
+  Windows binaries print `guardchange 1.7.0`; walkthrough 62/62, an upgrade from published 1.6.0 and the witness test
+  on the published binary. `ghcr.io/bloopdex/guardchange` tags `1.7.0`, `1.7`, `1` and `latest` resolve anonymously
+  to the pushed digest `sha256:f6e789b2…7e9c`. 0 open CodeQL and Dependabot alerts.
