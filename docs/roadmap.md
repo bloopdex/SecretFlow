@@ -49,9 +49,9 @@ Versions are milestones, not promises: a major version is cut only at a real com
 ## Phase 6 — Advanced capabilities: DONE 2026-12-27
 
 - ~~Native TLS listener~~ — DONE 2026-12-27 (ADR-009)
-- Deferred: PostgreSQL dynamic credentials with leases. No database is available on the development machine to build
-  and test against, and building it untested is not acceptable. Rotating static PostgreSQL passwords is covered now by
-  `rotation run` with a provider (docs/operations.md). Revisit for 2.x with a CI service container
+- ~~PostgreSQL credentials without cutting consumers off~~ — DONE 2026-12-28 for 1.8.0 (ADR-023): two alternating
+  login roles behind the adoption gate, tested in CI against PostgreSQL 17. A lease engine (per-workload dynamic
+  credentials) was decided against: it is Vault's core and bypasses the adoption gate; revisit only with user demand
 - ~~Approval workflow~~ — DONE 2026-12-27 (ADR-011): protected secrets, two-person approval for revoke, forced
   completion and unprotect; audited break-glass. Approvals for grant changes not built (no requester yet)
 - ~~Agent~~ — DONE 2026-12-27: `guardchange agent` (render → reload → acknowledge). First because it strengthens the
@@ -106,6 +106,6 @@ Evolution, in 1.x minor releases. All three candidates are additive, so none jus
 
 1. an external audit anchor;
 2. OIDC workload identity;
-3. dynamic PostgreSQL credentials (needs a CI service container).
+3. dynamic PostgreSQL credentials (needs a CI service container). Done differently in 1.8.0 (ADR-023).
 
 Signatures on grants are not recommended: ADR-012 covers what they were meant for.

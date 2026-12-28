@@ -140,16 +140,18 @@ with `apply` and then `verify` appended to its arguments, the new value on stdin
 `GUARDCHANGE_VERSION` in its environment (`GUARDCHANGE_TOKEN` is removed). Exit 0 means success.
 
 ```bash
-# provider for a PostgreSQL role (sketch): apply sets the password, verify logs in with it
-case "$1" in
-  apply)  pw=$(cat); psql -v ON_ERROR_STOP=1 -c "ALTER ROLE app PASSWORD '$pw'" ;;   # quote properly in real use
-  verify) PGPASSWORD=$(cat) psql -h db -U app -c 'select 1' >/dev/null ;;
-esac
+guardchange rotation run database/production --adopt-within-days 7 -- /usr/local/lib/guardchange/my-provider
 ```
 
-```bash
-guardchange rotation run database/production --adopt-within-days 7 -- /usr/local/lib/guardchange/pg-provider.sh
-```
+Never put the value on a command line inside the provider (`psql -c "... '$pw'"`): other local users can read
+command lines. Pass it on stdin or in the environment of the one child that needs it.
+
+Two optional phases (ADR-023):
+- `rotation run --value-from-provider` runs `PROVIDER generate` first, with the current value on stdin. The
+  provider prints the new value, which is staged as is.
+- `rotation complete PATH -- PROVIDER` runs `PROVIDER retire` after the rotation completed, with the current value
+  on stdin, so the target stops accepting the old credential. Run it again on a completed rotation to repeat only
+  the retire step, for example after it failed.
 
 Providers must be idempotent: after a failure the version stays staged, and rerunning the same command resumes with
 the same value, so `apply` may run twice. GuardChange never cancels on its own, because a failed `apply` may already
@@ -158,6 +160,50 @@ the usual adoption gate applies: `rotation complete` once consumers have the new
 
 For scheduled rotation, run the same command from cron, a systemd timer or CI, with a token that has `rotate` on the
 path.
+
+### PostgreSQL: two alternating roles
+
+`deploy/providers/guardchange-postgres` rotates a database credential without cutting anyone off. Two login roles
+share the privileges of a group role. Each rotation sets a new password on the role consumers are *not* using. The
+old credential keeps working until every consumer has adopted the new one, and only then does `rotation complete`
+turn the old role's login off. The secret's value is a connection URI naming one of the two roles; consumers use it
+as is.
+
+Setup, once, as a role with CREATEROLE:
+
+```sql
+CREATE ROLE app NOLOGIN;                         -- owns the privileges and the objects
+GRANT CONNECT ON DATABASE appdb TO app;          -- and whatever the application needs
+CREATE ROLE app_blue NOLOGIN IN ROLE app;
+CREATE ROLE app_green NOLOGIN IN ROLE app;
+ALTER ROLE app_blue SET role = 'app';            -- objects they create belong to app, not to a login role
+ALTER ROLE app_green SET role = 'app';
+```
+
+```bash
+export GUARDCHANGE_PG_ROLES="app_blue app_green"
+export GUARDCHANGE_PG_URI="postgresql://{role}:{password}@db.internal:5432/appdb?sslmode=verify-full"
+export PGHOST=db.internal PGDATABASE=appdb PGUSER=guardchange_admin PGSSLMODE=verify-full   # the admin connection
+# The first credential: create the secret from a URI for app_blue whose password the provider set
+first="postgresql://app_blue:$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')@db.internal:5432/appdb?sslmode=verify-full"
+printf '%s' "$first" | guardchange run -e PGPASSWORD=database/admin -- guardchange-postgres apply
+printf '%s' "$first" | guardchange secret create database/app --env production --value-stdin
+# Each rotation, then completion once consumers adopted
+guardchange run -e PGPASSWORD=database/admin -- \
+  guardchange rotation run database/app --value-from-provider --adopt-within-days 7 -- guardchange-postgres
+guardchange run -e PGPASSWORD=database/admin -- guardchange rotation complete database/app -- guardchange-postgres
+```
+
+- The admin password can itself be a GuardChange secret, passed with `guardchange run`. The provider uses libpq's
+  variables (`PGHOST`, `PGUSER`, `PGPASSWORD` or `PGPASSFILE`...), so no password is ever an argument.
+- `ALTER ROLE ... PASSWORD` carries the password in the statement. Keep `log_statement` below `ddl` for the admin
+  role, or it lands in the server log. PostgreSQL stores only the SCRAM verifier when
+  `password_encryption = scram-sha-256` (the default since 14).
+- `NOLOGIN` stops new connections only. Set `GUARDCHANGE_PG_TERMINATE=1` to also end the old role's open sessions
+  at retire; the admin role then needs `pg_signal_backend`.
+- If retire fails, GuardChange has already revoked the old version, but the database still accepts it. That is
+  the safe side: every consumer adopted. Rerun `rotation complete ... -- guardchange-postgres`.
+- Tested in CI against PostgreSQL 17 (`postgres` job, `scripts/test-postgres.sh`).
 
 ## Master-key rotation
 

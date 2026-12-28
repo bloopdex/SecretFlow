@@ -5,6 +5,14 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- PostgreSQL credentials rotated through two alternating login roles, gated by adoption (ADR-023): the old credential
+  keeps working until every consumer adopted the new one, then its role's login is turned off.
+  `deploy/providers/guardchange-postgres` (bash over `psql`), tested in CI against PostgreSQL 17.
+- Providers can compose the new value (`rotation run --value-from-provider`, a `generate` phase) and retire the old
+  credential at the target (`rotation complete PATH -- PROVIDER`, a `retire` phase, rerunnable). Existing providers
+  are unaffected.
+- No lease engine (per-workload dynamic credentials): ADR-023 explains why.
+
 ## 1.7.0 - 2026-12-28
 
 Rollback detection anchored outside the host (evolution milestone M6). No schema change: a 1.6 binary still
