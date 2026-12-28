@@ -10,7 +10,6 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,6 +19,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
+use crate::anchor::Place;
 use crate::oidc::Trust;
 use guardchange_core::Error;
 use guardchange_core::audit::Anchor;
@@ -646,12 +646,36 @@ async fn sweep_deadlines(st: Shared) {
 }
 
 /// Re-anchors the audit head when it moved (ADR-015), checking only the events since the last anchor. A database that
-/// no longer extends the anchor stops the server, as it would refuse to start: it never anchors over it.
-fn reanchor(svc: &Service, path: &std::path::Path, last: &Mutex<Anchor>) {
+/// no longer extends the anchor stops the server, as it would refuse to start: it never anchors over it. Blocking: the
+/// check holds the service lock, the write (a network call for a witness) does not.
+fn reanchor(st: &Shared, place: &Place, last: &Mutex<Anchor>) {
     let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match svc.check_anchor(&last, false) {
-        Ok(v) if v.ok && v.head_seq > last.seq => match crate::anchor::write(path, &v, false) {
+    let checked = match st.lock() {
+        Ok(svc) => svc.check_anchor(&last, false),
+        Err(_) => Err(Error::internal("service lock poisoned")),
+    };
+    match checked {
+        Ok(v) if v.ok && v.head_seq > last.seq => match place.write(&v, false) {
             Ok(a) => *last = a,
+            Err(e) if place.is_witness() && e.code == crate::client::exit::CONFLICT => {
+                crate::metrics::witness_failed();
+                tracing::error!(
+                    target: "guardchange::server",
+                    code = "witness_newer_entries",
+                    error = %e.message,
+                    "the audit witness holds entries newer than this database (a rollback under the server, or \
+                     entries added by whoever holds its credential); serving on"
+                )
+            }
+            Err(e) if place.is_witness() => {
+                crate::metrics::witness_failed();
+                tracing::error!(
+                    target: "guardchange::server",
+                    code = "witness_unavailable",
+                    error = %e.message,
+                    "cannot write to the audit witness; serving on, retrying at the next interval"
+                )
+            }
             Err(e) => {
                 tracing::error!(target: "guardchange::server", error = %e.message, "cannot write the audit anchor")
             }
@@ -670,17 +694,14 @@ fn reanchor(svc: &Service, path: &std::path::Path, last: &Mutex<Anchor>) {
     }
 }
 
-async fn keep_anchor(st: Shared, path: PathBuf, last: Arc<Mutex<Anchor>>) {
+async fn keep_anchor(st: Shared, place: Arc<Place>, last: Arc<Mutex<Anchor>>) {
     let mut tick = tokio::time::interval(ANCHOR_INTERVAL);
     loop {
         tick.tick().await;
-        let (path, last) = (path.clone(), last.clone());
-        if call(&st, move |svc| {
-            reanchor(svc, &path, &last);
-            Ok(())
-        })
-        .await
-        .is_err()
+        let (st, place, last) = (st.clone(), place.clone(), last.clone());
+        if tokio::task::spawn_blocking(move || reanchor(&st, &place, &last))
+            .await
+            .is_err()
         {
             tracing::error!(target: "guardchange::server", "audit anchor task failed");
         }
@@ -694,7 +715,7 @@ pub async fn serve(
     svc: Service,
     addr: SocketAddr,
     tls: Option<Arc<ServerConfig>>,
-    anchor: Option<(PathBuf, Anchor)>,
+    anchor: Option<(Place, Anchor)>,
     oidc: Option<Arc<Trust>>,
 ) -> std::io::Result<()> {
     let tcp = TcpListener::bind(addr).await?;
@@ -705,19 +726,17 @@ pub async fn serve(
         tokio::task::spawn_blocking(move || t.prefetch());
     }
     tokio::spawn(sweep_deadlines(st.clone()));
-    let anchor = anchor.map(|(p, a)| (p, Arc::new(Mutex::new(a))));
+    let anchor = anchor.map(|(p, a)| (Arc::new(p), Arc::new(Mutex::new(a))));
     if let Some((p, a)) = &anchor {
         tokio::spawn(keep_anchor(st.clone(), p.clone(), a.clone()));
     }
     let served = serve_until_shutdown(st.clone(), tcp, tls, oidc).await;
     if let Some((p, a)) = anchor {
         // A clean shutdown leaves no window: the anchor holds the final head.
-        if call(&st, move |svc| {
-            reanchor(svc, &p, &a);
-            Ok(())
-        })
-        .await
-        .is_err()
+        let st = st.clone();
+        if tokio::task::spawn_blocking(move || reanchor(&st, &p, &a))
+            .await
+            .is_err()
         {
             tracing::error!(target: "guardchange::server", "final audit anchor failed");
         }

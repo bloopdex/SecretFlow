@@ -77,6 +77,36 @@ jobs:
       - run: cargo build --locked -p guardchange
       - run: sudo scripts/test-full-disk.sh target/debug/guardchange
 
+  # ADR-022 against real S3-compatible storage (SeaweedFS; MinIO no longer publishes images). The server's user may add
+  # and read entries but a bucket policy denies it deletes.
+  witness:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked -p guardchange
+      - name: Start SeaweedFS with an administrator and the server's user (disposable credentials)
+        run: |
+          admin="admin$(openssl rand -hex 6):$(openssl rand -hex 16)"
+          user="gc$(openssl rand -hex 6):$(openssl rand -hex 16)"
+          echo "::add-mask::${admin#*:}"
+          echo "::add-mask::${user#*:}"
+          cfg=$(mktemp -d)
+          printf '{"identities":[{"name":"admin","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","Write","List","Tagging"]},{"name":"gc","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Read:witness","Write:witness","List:witness"]}]}' \
+            "${admin%%:*}" "${admin#*:}" "${user%%:*}" "${user#*:}" >"$cfg/s3.json"
+          chmod 644 "$cfg/s3.json"
+          docker run -d --name s3 --network host -v "$cfg:/etc/witness:ro" --entrypoint weed \
+            chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef \
+            mini -dir=/data -ip=127.0.0.1 -s3.config=/etc/witness/s3.json -admin.ui=false
+          for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333/ && break; sleep 1; done
+          { echo "WITNESS_ADMIN=$admin"; echo "WITNESS_USER=$user"; } >>"$GITHUB_ENV"
+      - run: scripts/test-witness.sh target/debug/guardchange
+        env:
+          WITNESS_ENDPOINT: http://127.0.0.1:8333
+          WITNESS_BUCKET: witness
+          WITNESS_USER_ARN: arn:aws:iam::000000000000:user/gc
+      - if: failure()
+        run: docker logs s3 2>&1 | tail -50
+
   # ADR-020 against the real GitHub Actions issuer: a job token exchanged once, replay and wrong audience refused.
   oidc:
     runs-on: ubuntu-24.04

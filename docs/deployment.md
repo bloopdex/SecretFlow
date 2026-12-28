@@ -42,6 +42,9 @@ directory:
 - TLS files must be readable by the `guardchange` user.
 - An anchor file's directory must be writable: add `ReadWritePaths=<that directory>` (commented in the unit). The
   server rewrites the anchor while it runs, and refuses to start if it cannot.
+- An audit witness (`GUARDCHANGE_WITNESS_FILE`, ADR-022) needs no writable path, only outbound HTTPS to the storage.
+  Keep its configuration file `root:guardchange`, mode 0640: it holds the storage credential.
+  `guardchange-rotate-credential` finds it as it finds the anchor file.
 - A port below 1024 needs a proxy in front, or both `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and
   `AmbientCapabilities=CAP_NET_BIND_SERVICE` in a drop-in (`systemctl edit guardchange`).
 

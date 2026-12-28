@@ -7,6 +7,7 @@ mod compat;
 mod metrics;
 mod oidc;
 mod server;
+mod witness;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -141,6 +142,10 @@ enum ServerCmd {
         /// Audit anchor file (ADR-015). Keep it where whoever can replace the database cannot.
         #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
         anchor_file: Option<PathBuf>,
+        /// Audit witness (ADR-022), instead of --anchor-file: a JSON file naming S3-compatible storage that the server's
+        /// credential can add to but not delete from.
+        #[arg(long, env = "GUARDCHANGE_WITNESS_FILE", conflicts_with = "anchor_file")]
+        witness_file: Option<PathBuf>,
     },
     /// Verify the audit chain and record its head in an anchor file outside the database (ADR-015). An existing anchor
     /// must be extended by the database; --reset accepts a database that does not (after a deliberate restore).
@@ -148,8 +153,12 @@ enum ServerCmd {
         #[command(flatten)]
         loc: DataLoc,
         /// Keep it where whoever can replace the database cannot.
-        #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
-        anchor_file: PathBuf,
+        #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE", required_unless_present = "witness_file")]
+        anchor_file: Option<PathBuf>,
+        /// Audit witness (ADR-022), instead of --anchor-file: a JSON file naming S3-compatible storage that the server's
+        /// credential can add to but not delete from.
+        #[arg(long, env = "GUARDCHANGE_WITNESS_FILE", conflicts_with = "anchor_file")]
+        witness_file: Option<PathBuf>,
         /// Accept the current database although it does not extend the anchor (server stopped). Audited.
         #[arg(long, requires = "reason")]
         reset: bool,
@@ -193,6 +202,10 @@ enum ServerCmd {
         /// Check this audit anchor before, and anchor the re-chained log after (ADR-015).
         #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
         anchor_file: Option<PathBuf>,
+        /// Audit witness (ADR-022), instead of --anchor-file: a JSON file naming S3-compatible storage that the server's
+        /// credential can add to but not delete from.
+        #[arg(long, env = "GUARDCHANGE_WITNESS_FILE", conflicts_with = "anchor_file")]
+        witness_file: Option<PathBuf>,
     },
 }
 
@@ -225,6 +238,10 @@ struct ServeArgs {
     /// Keep it where whoever can replace the database cannot. Create it first with `server anchor`.
     #[arg(long, env = "GUARDCHANGE_ANCHOR_FILE")]
     anchor_file: Option<PathBuf>,
+    /// Audit witness (ADR-022), instead of --anchor-file: a JSON file naming S3-compatible storage that the server's
+    /// credential can add to but not delete from.
+    #[arg(long, env = "GUARDCHANGE_WITNESS_FILE", conflicts_with = "anchor_file")]
+    witness_file: Option<PathBuf>,
     /// OIDC trust file (ADR-020): issuers whose workload tokens `POST /v1/auth/oidc` exchanges for short-lived
     /// tokens. Read at startup; keep it writable by root only.
     #[arg(long, env = "GUARDCHANGE_OIDC_TRUST_FILE")]
@@ -1620,9 +1637,11 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             tls_cert,
             tls_key,
             anchor_file,
+            witness_file,
             oidc_trust_file,
         }) => {
             init_logging();
+            let place = anchor::Place::from_args(anchor_file.as_ref(), witness_file.as_ref())?;
             let oidc = match oidc_trust_file {
                 Some(p) => {
                     Some(std::sync::Arc::new(oidc::Trust::load(p).map_err(|e| {
@@ -1646,8 +1665,11 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                     ),
                 ));
             }
-            let anchor = match anchor_file {
-                Some(p) => Some((p.clone(), anchor::require(&svc, p)?)),
+            let anchor = match place {
+                Some(p) => {
+                    let a = anchor::require(&svc, &p)?;
+                    Some((p, a))
+                }
                 None => None,
             };
             svc.record_system_event(
@@ -1659,7 +1681,7 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             let anchor = match anchor {
                 Some((p, a)) => {
                     let v = svc.check_anchor(&a, false)?;
-                    let a = anchor::write(&p, &v, false)?;
+                    let a = p.write(&v, false)?;
                     Some((p, a))
                 }
                 None => None,
@@ -1677,13 +1699,19 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             });
             Ok(())
         }
-        ServerCmd::Check { loc, anchor_file } => {
+        ServerCmd::Check {
+            loc,
+            anchor_file,
+            witness_file,
+        } => {
+            let place = anchor::Place::from_args(anchor_file.as_ref(), witness_file.as_ref())?;
             let svc = loc.open()?;
             let r = svc.check_integrity()?;
-            let anchored = match anchor_file {
-                Some(p) => Some(match anchor::read(p)? {
+            let anchored = match place {
+                Some(p) => Some(match p.read(svc.audit_head()?)? {
                     Some(a) => svc.check_anchor(&a, true)?.problem,
-                    None => Some(format!("{} does not exist", p.display())),
+                    None if p.is_witness() => Some(format!("{} holds no entry", p.describe())),
+                    None => Some(format!("{} does not exist", p.describe())),
                 }),
                 None => None,
             };
@@ -1742,9 +1770,12 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
         ServerCmd::Anchor {
             loc,
             anchor_file,
+            witness_file,
             reset,
             reason,
         } => {
+            let place = anchor::Place::from_args(anchor_file.as_ref(), witness_file.as_ref())?
+                .expect("clap requires one of them");
             let mut svc = loc.open()?;
             let chain = svc.verify_audit_chain()?;
             if !chain.ok {
@@ -1761,16 +1792,28 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 return Err(CliError::new(exit::USAGE, "--reason must say why the anchor is reset"));
             }
             let previous = if *reset {
+                // Before the reset is recorded: a witness that cannot go back refuses without leaving that event.
+                place.forward_from(chain.head_seq)?;
                 // Whatever the file holds, even nothing or garbage, is recorded with the reason, so that an accepted
                 // rollback or a lost anchor stays visible in the log.
-                let (old, problem) = match anchor::read(anchor_file) {
+                let (old, problem) = match place.read(chain.head_seq) {
                     Ok(Some(old)) => {
                         let problem = svc
                             .check_anchor(&old, false)
                             .map_or_else(|e| Some(e.to_string()), |v| v.problem);
                         (Some(old), problem)
                     }
-                    Ok(None) => (None, Some("no anchor file".to_owned())),
+                    Ok(None) => (
+                        None,
+                        Some(
+                            if place.is_witness() {
+                                "no witness entry"
+                            } else {
+                                "no anchor file"
+                            }
+                            .to_owned(),
+                        ),
+                    ),
                     Err(e) => (None, Some(e.message)),
                 };
                 svc.record_system_event(
@@ -1780,12 +1823,12 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 )?;
                 old
             } else {
-                let old = anchor::read(anchor_file)?;
+                let old = place.read(chain.head_seq)?;
                 match &old {
                     Some(a) => {
                         let v = svc.check_anchor(a, false)?;
                         if !v.ok {
-                            return Err(anchor::refused(anchor_file, &v));
+                            return Err(anchor::refused(&place, &v));
                         }
                     }
                     // A first anchor is on record too: one deleted and recreated without --reset shows up.
@@ -1793,10 +1836,11 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                 }
                 old
             };
-            let a = anchor::write(anchor_file, &svc.verify_audit_chain()?, *reset)?;
+            let a = place.write(&svc.verify_audit_chain()?, *reset)?;
             out.show(
-                &json!({"anchor_file": anchor_file, "seq": a.seq, "previous_seq": previous.map(|p| p.seq)}),
-                |_| format!("audit head {} anchored in {}", a.seq, anchor_file.display()),
+                &json!({"anchor": place.describe(), "anchor_file": anchor_file, "seq": a.seq,
+                        "previous_seq": previous.map(|p| p.seq)}),
+                |_| format!("audit head {} anchored in {}", a.seq, place.describe()),
             );
             Ok(())
         }
@@ -1804,13 +1848,15 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
             loc,
             new_master_key_file,
             anchor_file,
+            witness_file,
         } => {
+            let place = anchor::Place::from_args(anchor_file.as_ref(), witness_file.as_ref())?;
             let old = MasterKey::read(&loc.key())?;
             let new = MasterKey::generate();
             // One connection checks the anchor and rotates: a database swapped in between would otherwise be
             // re-chained and anchored, its rollback laundered.
             let mut svc = Service::open(&loc.db(), Keyring::new(&new, &[old]))?;
-            if let Some(p) = anchor_file {
+            if let Some(p) = &place {
                 anchor::require(&svc, p)?;
             }
             new.write_new(new_master_key_file)?;
@@ -1822,11 +1868,11 @@ fn server_cmd(cmd: &ServerCmd, out: &Out) -> Result<(), CliError> {
                     return Err(e.into());
                 }
             };
-            if let Some(p) = anchor_file {
+            if let Some(p) = &place {
                 // Rotation appends an event, so the re-chained head is past the old anchor; write refuses otherwise.
                 svc.verify_audit_chain()
                     .map_err(CliError::from)
-                    .and_then(|v| anchor::write(p, &v, false))
+                    .and_then(|v| p.write(&v, false))
                     .map_err(|e| {
                     CliError::new(
                         e.code,
@@ -1960,8 +2006,37 @@ fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
         }
     };
 
-    let anchor = match &a.anchor_file {
-        None => {
+    let anchor = match (&a.anchor_file, &a.witness_file) {
+        (None, Some(w)) => {
+            // It holds the witness credential.
+            if let Some((s, d)) = owner_only(w, "warn") {
+                add("anchor", s, d);
+            }
+            let found = anchor::Place::from_args(None, Some(w)).and_then(|place| {
+                let place = place.expect("a witness file was given");
+                let head = Service::audit_head_of(&a.loc.db())?;
+                Ok((place.read(head)?, place))
+            });
+            match found {
+                Err(e) => {
+                    add("anchor", "fail", e.message);
+                    None
+                }
+                Ok((None, place)) => {
+                    add(
+                        "anchor",
+                        "fail",
+                        format!(
+                            "{} holds no entry; create one with `guardchange server anchor`",
+                            place.describe()
+                        ),
+                    );
+                    None
+                }
+                Ok((Some(x), _)) => Some(x),
+            }
+        }
+        (None, None) => {
             add(
                 "anchor",
                 "warn",
@@ -1971,7 +2046,7 @@ fn check_config(out: &Out, a: &ServeArgs) -> Result<(), CliError> {
             );
             None
         }
-        Some(p) => {
+        (Some(p), _) => {
             if inside(p) {
                 add(
                     "anchor",
