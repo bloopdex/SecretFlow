@@ -38,7 +38,13 @@ printf 'oidc-ci-value\n' | as_root secret create ci/value --env ci --value-stdin
 as_root grant add ci --actions read --path ci/value >/dev/null
 
 jwt guardchange-ci >"$work/jwt"
-token=$("$bin" token exchange --jwt-file "$work/jwt")
+token=$("$bin" token exchange --jwt-file "$work/jwt") || {
+  # The reason is only in the server log. Claims are not a credential; the signature is not printed.
+  grep 'oidc' "$work/server.log" >&2 || true
+  echo "expected sub: $sub; claims:" >&2
+  cut -d. -f2 "$work/jwt" | tr '_-' '/+' | base64 -d 2>/dev/null | jq . >&2 || true
+  exit 1
+}
 [ "$(GUARDCHANGE_TOKEN=$token "$bin" secret get ci/value)" = oidc-ci-value ]
 echo "exchanged a GitHub Actions token for subject $sub and read with it"
 
