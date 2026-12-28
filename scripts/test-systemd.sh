@@ -51,7 +51,8 @@ systemctl daemon-reload
 systemctl start guardchange
 wait_ready
 value_is_intact
-systemctl start guardchange-backup.service
+sleep 1  # backup files are named to the second
+systemctl start guardchange-backup.service || { journalctl -u guardchange-backup --no-pager | tail -20; exit 1; }
 cred_score=$(systemd-analyze security guardchange.service --no-pager \
   | sed -n 's/.*Overall exposure level for [^:]*: \([0-9.]*\).*/\1/p')
 awk -v s="$cred_score" -v m="$max_exposure" 'BEGIN { exit !(s != "" && s <= m) }' \
