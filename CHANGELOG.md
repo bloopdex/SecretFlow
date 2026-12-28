@@ -5,6 +5,10 @@ promise covers from 1.0.0 is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- The master key can be an encrypted systemd credential (TPM2 or host key): `deploy/systemd/master-key-credential.conf`
+  and a rotation procedure in docs/deployment.md, tested in CI (ADR-021). No code or format change. No built-in KMS
+  client (ADR-021 says why).
+
 ## 1.5.0 - 2026-12-28
 
 Workload identity (evolution milestone M4). Schema 8: the upgrade is automatic, and a 1.4 binary refuses the
