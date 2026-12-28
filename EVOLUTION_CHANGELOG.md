@@ -55,3 +55,22 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   tags `1.4.0`, `1.4`, `1` and `latest` resolve anonymously to the pushed digest `sha256:40bfa145…c8ac4`.
 - Re-plan after M3 (EVOLUTION_MASTER_PLAN.md): M4 OIDC exchange, M5 key protection and fault injection, M6 external
   audit witness, M7 PostgreSQL leases, M8 policy model, M9 maturity release.
+- PR #17 merged: OIDC token exchange (ADR-020, schema 8, `jsonwebtoken` 12 on aws-lc-rs). The first CI run of the new
+  `oidc` job failed with "no rule matches": GitHub issues this repository's `sub` in the immutable-ID form
+  (`repo:bloopdex@76752393/guardchange@1513567103:…`). The CI script now accepts both forms and binds
+  `repository_id`, and the docs say so. An independent review found 8 issues, all fixed before merge (ffa42ed): a
+  replay window inside the expiry leeway, the CLI sending a JWT over plain HTTP, refusals outside the audit failure
+  budget, exchanged tokens counted against the 50-token self-issue cap, the key-cache lock held across a fetch, a
+  prune filter too wide, admin identities exchangeable, stale keys used forever (now at most 24 h).
+- PR #19 merged: second independent review, 5 findings fixed: an `exp + leeway` boundary re-check in the core, an
+  exchanged token minting for others after its identity later gained admin, error mapping and audit detail, a
+  cold-cache prefetch at startup, and the unsealed replay marker documented as a limitation.
+- PR #18 merged: release 1.5.0 preparation (changelog, versions, walkthrough record, upgrade matrix with 1.4.0).
+- Dry run 1 failed in the `oidc` job: "unknown key id", because requests arriving while the startup prefetch was in
+  flight were refused (a regression from #19). PR #20 merged: such requests wait at most 5 s on a condition variable;
+  a test with a slow local issuer covers it, and a mutation (wait 0) is caught.
+- **1.5.0 released**: dry run 52224367102 on `5dface8`, tag `v1.5.0` (annotated), release run 52225397366. Published
+  archives verified against `SHA256SUMS`; an independent hash of the Windows zip (`61566c23…b3b3`) matches; both
+  Windows binaries print `guardchange 1.5.0`; walkthrough 62/62 and an upgrade from published 1.4.0 on the published
+  binary. `ghcr.io/bloopdex/guardchange` tags `1.5.0`, `1.5`, `1` and `latest` resolve anonymously to the pushed
+  digest `sha256:02c81639…0160`.

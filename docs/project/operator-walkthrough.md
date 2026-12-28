@@ -71,3 +71,6 @@ installation made by the published 1.4.0 binary (`scripts/upgrade-from-release.s
 schema 8 file. The OIDC exchange itself is exercised against real GitHub Actions tokens by the CI job `oidc`.
 Repeated after the second OIDC review fixes (#19) on the merged release build: 62 passed, 0 failed, no leak, given a
 relative binary path this time; the 1.4.0 upgrade passed again.
+Repeated with the **published** 1.5.0 Windows binary (from the release archive, verified against `SHA256SUMS`): 62
+passed, 0 failed, no leak; it upgraded an installation made by the published 1.4.0 binary, and 1.4.0 then refused the
+upgraded file.

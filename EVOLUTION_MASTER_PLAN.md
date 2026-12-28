@@ -64,6 +64,8 @@ break. The version numbers below are the expected minors, not promises.
 
 ### M4, 1.5.0: workload identity (OIDC token exchange)
 
+- **Done, released as 1.5.0** (ADR-020, PRs #17, #19, #20). Evidence: EVOLUTION_CHANGELOG.md.
+
 - Problem: every CI job or workload needs a long-lived `sft_` token, stored as a CI secret. This is the most common
   way secrets managers leak credentials.
 - Plan:
