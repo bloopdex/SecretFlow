@@ -33,3 +33,6 @@ Programme-level log: one entry per milestone step, with its evidence. Product ch
   `v1.3.0` (annotated, `ef38de8`), release run 52197225894 with every CI gate. Published archives verified against
   `SHA256SUMS`; both Windows binaries print `guardchange 1.3.0`; walkthrough 62/62 and an upgrade from the published
   1.2.0 on the published binary.
+- PR #13 merged: `/v1/ready` and `/v1/metrics` (ADR-017). Independent review: no code issue; documentation overstatements
+  (labels, audit of token-less scrapes) fixed before merge. Mutation: readiness without the seal check is caught. Three
+  CodeQL log-injection alerts on e2e assertion messages dismissed as test-only (same as #6).

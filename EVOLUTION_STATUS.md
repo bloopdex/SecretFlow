@@ -6,7 +6,7 @@ Read this first when resuming. Plan: EVOLUTION_MASTER_PLAN.md. Decisions: EVOLUT
 |---|---|
 | Current release | **1.3.0** (annotated tag `v1.3.0` on `ef38de8`, release run 52197225894, Latest) |
 | Current milestone | M3: Stage H, operational maturity, for 1.4.0 |
-| Current objective | Readiness endpoint and Prometheus metrics (no secret-bearing labels); config validation command |
+| Current objective | Configuration validation command (readiness and metrics done: PR #13, ADR-017) |
 | Last verified commit | `ef38de8` (main): PR #12 CI and the release run green on Linux, Windows and macOS |
 | Repository | github.com/bloopdex/guardchange (renamed from bloopdex/SecretFlow, which redirects) |
 | Known defects | none open (F-M1-1 fixed before release: EVOLUTION_CHANGELOG.md) |
